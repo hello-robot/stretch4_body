@@ -1,3 +1,4 @@
+import inspect
 import threading
 from enum import Enum
 import time
@@ -420,11 +421,32 @@ class EndOfArm(FeetechSMChain):
         self.cancel_homing_event.set()
         self.logger.warning(f"Feetech homing cancelled for: {self.name}")
 
-    def _home_all_joints(self):
+    WRIST_JOINTS = ('wrist_yaw', 'wrist_roll', 'wrist_pitch') # In homing order
+
+    def _needs_homing(self, joints) -> bool:
+        """True if any of the joints present needs homing (eg. it went offline and was reconnected)"""
+        return any(self.motors[j].is_calibration_required() for j in joints if j in self.motors)
+
+    def _home_all_joints(self, only_unhomed:bool=False):
+        """
+        only_unhomed: home only what needs it, eg. after a tool swap over the quick connect only the
+        gripper needs homing. The wrist is homed as a unit whenever any of its joints needs it, as
+        pre-homing drives pitch in PWM mode (invalidating its calibration) and the homing order keeps
+        the joints clear of each other.
+        """
         self.logger.info(f'Homing {self.name}')
+
+        wrist_joints = [name for name in self.WRIST_JOINTS if name in self.motors] # Remove yaw/roll/pitch if they aren't in self.motors.
+        tool_joints = [name for name in self.motors if name not in wrist_joints]
+
+        if only_unhomed:
+            if not self._needs_homing(wrist_joints):
+                wrist_joints = []
+            tool_joints = [name for name in tool_joints if self._needs_homing([name])]
+
         self.status['is_homing'] = True
 
-        if 'wrist_pitch' in self.motors:
+        if 'wrist_pitch' in wrist_joints:
             success = self.motors['wrist_pitch'].pre_home(pwm_val=175,negative_vel=-0.66,positive_vel=0.7)
 
             if not success or self.cancel_homing_event.is_set():
@@ -436,12 +458,10 @@ class EndOfArm(FeetechSMChain):
 
             self.motors['wrist_pitch'].motor.set_overcurrent(self.motors['wrist_pitch'].params['eeprom_cfg']['overcurrent'])
 
-        joints = ['wrist_yaw', 'wrist_roll', 'wrist_pitch']
-
-        joints = [name for name in joints if name in self.motors] # Remove yaw/roll/pitch if they aren't in self.motors.
-        joints += [name for name in self.motors if name not in joints]
+        joints = wrist_joints + tool_joints
 
         self.logger.info(f"Homing joints: {joints}")
+        success = True
         for joint_name in joints:
             success = self.home_joint(joint_name, set_homing_status=False)
             if not success:
@@ -454,18 +474,29 @@ class EndOfArm(FeetechSMChain):
 
         return success
 
-    def home(self, wait_on_completion:bool=True) -> bool|None:
+    def home(self, wait_on_completion:bool=True, only_unhomed:bool=False) -> bool|None:
         """
         Homes the wrist joints. Warning: self-collision detection is usually disabled during homing! If you are implementing a new tool, be sure to update the homing parameters for the joints, so that your tool does not collide with the robot.
+        only_unhomed: home only the joints that need it (see _home_all_joints).
         """
         if wait_on_completion:
-            return self._home_all_joints()
+            return self._home_all_joints(only_unhomed)
         
-        thread = threading.Thread(target=self._home_all_joints)
+        thread = threading.Thread(target=self._home_all_joints, args=(only_unhomed,))
 
         thread.start()
 
         return None
+
+    def home_unhomed(self, wait_on_completion=True):
+        """
+        Homes only the joints that need it, eg. the ones that went offline when a tool was swapped
+        over the quick connect (see FeetechSMChain._step_reconnect).
+        Tools whose home() does not take only_unhomed are fully homed instead.
+        """
+        if 'only_unhomed' in inspect.signature(self.home).parameters:
+            return self.home(wait_on_completion=wait_on_completion, only_unhomed=True)
+        return self.home(wait_on_completion=wait_on_completion)
 
     def home_joint(self, joint_name:str,end_pos:float|None=None, set_homing_status:bool=True, wait_on_completion:bool=True) -> bool|None:
         """
