@@ -494,9 +494,9 @@ SE4_eoa_wrist_dw4_tool_nil={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 95.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 95.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_roll': {
                 'py_class_name': 'WristRoll',
@@ -506,9 +506,9 @@ SE4_eoa_wrist_dw4_tool_nil={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_yaw': {
                 'py_class_name': 'WristYaw',
@@ -518,9 +518,9 @@ SE4_eoa_wrist_dw4_tool_nil={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             }
             }
             }
@@ -568,9 +568,9 @@ SE4_eoa_wrist_dw4_tool_sg4={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 90.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 90.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_roll': {
                 'py_class_name': 'WristRoll',
@@ -580,9 +580,9 @@ SE4_eoa_wrist_dw4_tool_sg4={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_yaw': {
                 'py_class_name': 'WristYaw',
@@ -592,9 +592,9 @@ SE4_eoa_wrist_dw4_tool_sg4={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'stretch_gripper': {
                 'py_class_name': 'StretchGripper4',
@@ -633,9 +633,9 @@ SE4_eoa_wrist_dw4_tool_sg4_v2={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 90.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 90.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_roll': {
                 'py_class_name': 'WristRoll',
@@ -645,9 +645,9 @@ SE4_eoa_wrist_dw4_tool_sg4_v2={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_yaw': {
                 'py_class_name': 'WristYaw',
@@ -657,9 +657,9 @@ SE4_eoa_wrist_dw4_tool_sg4_v2={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'stretch_gripper': {
                 'py_class_name': 'StretchGripper4',
@@ -708,9 +708,9 @@ SE4_eoa_wrist_dw4_tool_pg4={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 90.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 90.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_roll': {
                 'py_class_name': 'WristRoll',
@@ -720,9 +720,9 @@ SE4_eoa_wrist_dw4_tool_pg4={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_yaw': {
                 'py_class_name': 'WristYaw',
@@ -732,9 +732,9 @@ SE4_eoa_wrist_dw4_tool_pg4={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'parallel_gripper': {
                 'py_class_name': 'ParallelGripper',
@@ -775,9 +775,9 @@ SE4_eoa_wrist_dw4_tool_tablet={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 95.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 95.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_roll': {
                 'py_class_name': 'WristRoll',
@@ -787,9 +787,9 @@ SE4_eoa_wrist_dw4_tool_tablet={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_yaw': {
                 'py_class_name': 'WristYaw',
@@ -799,9 +799,9 @@ SE4_eoa_wrist_dw4_tool_tablet={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             }
             }
             }
@@ -834,9 +834,9 @@ SE4_eoa_wrist_dw4_tool_calibration={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 95.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 95.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_roll': {
                 'py_class_name': 'WristRoll',
@@ -846,9 +846,9 @@ SE4_eoa_wrist_dw4_tool_calibration={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             },
             'wrist_yaw': {
                 'py_class_name': 'WristYaw',
@@ -858,9 +858,9 @@ SE4_eoa_wrist_dw4_tool_calibration={
                     'enable_guarded_mode': 1,
                     'drive_deadband_rad': 0.01,  # Goal must lead the joint by this much for it to count as driven
                     'release_after_s': 0.2,  # Event clears once no command arrives for this long (teleop sends every ~67 ms)
-                    'sensitivity_default': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
-                    'sensitivity_high': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
-                    'sensitivity_low': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
+                    'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                    'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 65.0, 'contact_s': 0.1},
+                    'high_strength': {'contact_mA_pos': 500.0, 'contact_mA_neg': 500.0, 'contact_s': 0.5}}  # Hard jams only: near the 48% PWM cap
             }
             }
             }
@@ -1074,15 +1074,15 @@ nominal_params={
         'guarded_contact':{
             # Guarded contact sensitivities. Lower coefficients make the robot stop more easily upon contact.
             'off': 0,
-          'sensitivity_default':{
+          'medium_strength':{
               'coeff_sensitivity_pos': 0.5,
               'coeff_sensitivity_neg': 0.5
           },
-            'sensitivity_high':{
+            'low_strength':{
               'coeff_sensitivity_pos': 0.0,
               'coeff_sensitivity_neg': 0.0
           },
-            'sensitivity_low':{
+            'high_strength':{
               'coeff_sensitivity_pos': 1.0,
               'coeff_sensitivity_neg': 1.0
           }
@@ -1141,15 +1141,15 @@ nominal_params={
         'guarded_contact':{
             # Guarded contact sensitivities. Lower coefficients make the robot stop more easily upon contact.
             'off':0,
-          'sensitivity_default':{
+          'medium_strength':{
               'coeff_sensitivity_pos': 0.5,
               'coeff_sensitivity_neg': 0.5
           },
-            'sensitivity_high':{
+            'low_strength':{
               'coeff_sensitivity_pos': 0.0,
               'coeff_sensitivity_neg': 0.0
           },
-            'sensitivity_low':{
+            'high_strength':{
               'coeff_sensitivity_pos': 1.0,
               'coeff_sensitivity_neg': 1.0
           }
@@ -1207,15 +1207,15 @@ nominal_params={
         'guarded_contact':{
             # Guarded contact sensitivities. Lower coefficients make the robot stop more easily upon contact.
             'off':0,
-          'sensitivity_default':{
+          'medium_strength':{
               'coeff_sensitivity_pos': 0.5,
               'coeff_sensitivity_neg': 0.5
           },
-            'sensitivity_high':{
+            'low_strength':{
               'coeff_sensitivity_pos': 0.0,
               'coeff_sensitivity_neg': 0.0
           },
-            'sensitivity_low':{
+            'high_strength':{
               'coeff_sensitivity_pos': 1.0,
               'coeff_sensitivity_neg': 1.0
           }
@@ -1282,15 +1282,15 @@ nominal_params={
         'guarded_contact':{
             # Guarded contact sensitivities. Lower coefficients make the robot stop more easily upon contact.
             'off': 0,
-          'sensitivity_default':{
+          'medium_strength':{
               'coeff_sensitivity_pos': 0.5,
               'coeff_sensitivity_neg': 0.5
           },
-            'sensitivity_high':{
+            'low_strength':{
               'coeff_sensitivity_pos': 0.0,
               'coeff_sensitivity_neg': 0.0
           },
-            'sensitivity_low':{
+            'high_strength':{
               'coeff_sensitivity_pos': 1.0,
               'coeff_sensitivity_neg': 1.0
           }
@@ -1348,15 +1348,15 @@ nominal_params={
         'guarded_contact':{
             # Guarded contact sensitivities. Lower coefficients make the robot stop more easily upon contact.
             'off': 0,
-          'sensitivity_default':{
+          'medium_strength':{
               'coeff_sensitivity_pos': 0.5,
               'coeff_sensitivity_neg': 0.5
           },
-            'sensitivity_high':{
+            'low_strength':{
               'coeff_sensitivity_pos': 0.0,
               'coeff_sensitivity_neg': 0.0
           },
-            'sensitivity_low':{
+            'high_strength':{
               'coeff_sensitivity_pos': 1.0,
               'coeff_sensitivity_neg': 1.0
           }
@@ -1630,29 +1630,23 @@ nominal_params={
         'guarded_contact':{
             # Profiles defining how sensitive the robot should be to unexpected forces (collisions) during different activities
             'off':0,
-            'default':{
-                    'lift':'sensitivity_default',
-                    'arm':'sensitivity_default',
-                    'omnibase':'sensitivity_default',
-                    'end_of_arm':'sensitivity_default'  # Wrist yaw, pitch, roll
+            'low_strength':{
+                    'lift':'low_strength',
+                    'arm':'low_strength',
+                    'omnibase':'low_strength',
+                    'end_of_arm':'low_strength'
             },
-            'high_sensitivity_nav':{
-                    'lift':'sensitivity_default',
-                    'arm':'sensitivity_default',
-                    'omnibase':'sensitivity_high',
-                    'end_of_arm':'sensitivity_default'
+            'medium_strength':{
+                    'lift':'medium_strength',
+                    'arm':'medium_strength',
+                    'omnibase':'medium_strength',
+                    'end_of_arm':'medium_strength'  # Wrist yaw, pitch, roll
             },
-            'high_sensitivity_manipulation':{
-                    'lift':'sensitivity_high',
-                    'arm':'sensitivity_high',
-                    'omnibase':'sensitivity_high',
-                    'end_of_arm':'sensitivity_high'
-            },
-            'strong_manipulation':{
-                    'lift':'sensitivity_low',
-                    'arm':'sensitivity_low',
-                    'omnibase':'sensitivity_default',
-                    'end_of_arm':'sensitivity_low'
+            'high_strength':{
+                    'lift':'high_strength',
+                    'arm':'high_strength',
+                    'omnibase':'medium_strength',
+                    'end_of_arm':'high_strength'
             },
         },
         'direct':{
