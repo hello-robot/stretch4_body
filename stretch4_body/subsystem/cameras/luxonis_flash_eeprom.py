@@ -9,7 +9,7 @@ import depthai as dai
 import datetime
 import argparse
 
-from stretch4_body.subsystem.cameras.adapters.luxonis_camera_adapter import LuxonisCameraAdapter
+from stretch4_body.subsystem.cameras.adapters.luxonis_camera_adapter import LuxonisCameraAdapter, clear_device_cache, get_device_port_by_product_name
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 def read_calibration_and_write_to_eeprom(camera_type: RGBCameras, clear_eeprom: bool):
     logger.info(f"Connecting to device to retrieve calibration for {camera_type}...")
@@ -20,7 +20,15 @@ def read_calibration_and_write_to_eeprom(camera_type: RGBCameras, clear_eeprom: 
 
     camera_calibration = camera_type.load_calibration()
     
-    with dai.Device(dai.UsbSpeed.SUPER_PLUS) as device:
+    # Open the board this camera lives on, not whichever Luxonis device enumerates first: the head (OAK-FFC-3P) and
+    # gripper (OAK-D-SR) both use CAM_B/CAM_C, so flashing the wrong board silently replaces its calibration.
+    product_name = camera_type.config.camera_device
+    device_port = get_device_port_by_product_name(product_name)
+    with dai.Device(maxUsbSpeed=dai.UsbSpeed.SUPER_PLUS, nameOrDeviceId=device_port) as device:
+        if device.getProductName() != product_name:
+            clear_device_cache()
+            raise RuntimeError(f"Expected a {product_name} at {device_port}, found a {device.getProductName()}. Cleared the device cache, please retry.")
+        logger.info(f"Flashing {camera_type.name} on {product_name} {device.getDeviceInfo().getDeviceId()} at {device_port}.")
 
         if clear_eeprom:
             logger.info("Clearing EEPROM before writing...")

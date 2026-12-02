@@ -392,13 +392,7 @@ def stream_gripper_rgbd(*, is_rotate=True, use_ros_for_cameras:bool=False) -> Ge
         )
         camera_matrix = calib.camera_matrix
     except Exception as e:
-        import logging
-        logging.warning(f"Could not load calibration for gripper_right: {e}. Using fallback default intrinsics.")
-        camera_matrix = np.array([
-            [251.0758, 0.0, 201.3269],
-            [0.0, 250.9491, 319.2119],
-            [0.0, 0.0, 1.0]
-        ])
+        raise RuntimeError(f"Could not load calibration for gripper_right: {e}. Please run `REx_camera_calibrate --gripper` first.")
 
     # Over ROS 2 the camera node publishes MJPEG color and PNG-compressed depth, so ask for the
     # compressed variant instead of subscribing to raw topics the node never publishes.
