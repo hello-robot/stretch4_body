@@ -1491,6 +1491,10 @@ def check_audio():
     return res.returncode == 0
 
 
+CAMERA_PRINCIPAL_POINT_MAX_OFFSET = 0.05
+"""Largest distance of a camera's principal point (cx, cy) from the image center, as a fraction of the width/height."""
+
+
 def check_calibrations():
     print_section('Calibrations Present')
     all_pass = True
@@ -1526,7 +1530,21 @@ def check_calibrations():
     ):
         try:
             calibration = camera_type.load_calibration()
-            print_result(True, f'{label}  ({calibration.width}x{calibration.height})', indent=6)
+            # The principal point of a calibration made for (or cropped to) the requested size sits near the
+            # center of the image; far from it, the intrinsics are for another resolution or another camera.
+            height, width = camera_type.config.image_size
+            cx, cy = calibration.camera_matrix[0, 2], calibration.camera_matrix[1, 2]
+            cx_offset = (cx - (width - 1) / 2) / width
+            cy_offset = (cy - (height - 1) / 2) / height
+            ok = (calibration.width, calibration.height) == (width, height) \
+                and abs(cx_offset) <= CAMERA_PRINCIPAL_POINT_MAX_OFFSET \
+                and abs(cy_offset) <= CAMERA_PRINCIPAL_POINT_MAX_OFFSET
+            print_result(ok, f'{label}  ({calibration.width}x{calibration.height}, cx {cx:.1f}, cy {cy:.1f})', indent=6)
+            if not ok:
+                print_info(f'expected a {width}x{height} calibration with cx within {CAMERA_PRINCIPAL_POINT_MAX_OFFSET:.0%} of {(width - 1) / 2:.1f} '
+                           f'and cy within {CAMERA_PRINCIPAL_POINT_MAX_OFFSET:.0%} of {(height - 1) / 2:.1f}; '
+                           f'cx is off by {cx_offset:+.1%}, cy by {cy_offset:+.1%}', indent=8)
+                all_pass = False
         except Exception as e:
             print_result(False, label, indent=6)
             print_info(str(e).strip(), indent=8)
