@@ -21,14 +21,6 @@ configuration_params_template={
     'hello-motor-omni-0':{'serial_no': 'NA'},
     'hello-motor-omni-1':{'serial_no': 'NA'},
     'hello-motor-omni-2': {'serial_no': 'NA'},
-    'power-periph':{
-         'firebase':{
-           'url': "NA",
-           'api_key': "NA",
-           'user_email': "NA",
-           'user_password': "NA",
-           'network_ssid': "NA",
-           'network_password': "NA"}},
     'robot':{
         'batch_name': 'NA',
         'serial_no': 'NA',
@@ -230,8 +222,8 @@ SE4_parallel_gripper_DW4={
         'pid': [32,32,0],
         'return_delay_time': 0,
         'angular_resolution': 1.0,
-        'phase': 45,#61, #61 for multi-turn, 45 for normal
-        'max_pos_limit': 4095,#0 for multi-turn, 4095 for normal
+        'phase': 61,#61, #61 for multi-turn, 45 for normal
+        'max_pos_limit': 0,#0 for multi-turn, 4095 for normal
         'min_pos_limit': 0,
         'max_load_limit_pct': 48.0,
         'overload_safe': 25.0,
@@ -873,7 +865,8 @@ nominal_params={
         # Absolute hardstop limits. Tune carefully to prevent physical damage.
         'range_m': [0.0, 0.55],#0.555], clipp last 5mm to protect hardstops
         # Homing procedure settings. contact_sensitivity adjusts how hard the arm hits the hardstop.
-        'homing': {'contact_sensitivity': 0.3, 'end_pos': 0.1, 'v_m': 0.2, 'a_m': 0.3, 'to_positive_stop': False,'safety_hold':1,'safety_stiffness':1.0},
+        'homing': {'contact_sensitivity': 0.3, 'end_pos': 0.1, 'v_m': 0.2, 'a_m': 0.3, 'to_positive_stop': False,'safety_hold':1,'safety_stiffness':1.0,
+        'controller': 'gc', 'iMax_pos': 2.0, 'iMax_neg': -3.0},
         'motion':{
             # Predefined motion profiles (m/s, m/s^2)
             'default':{
@@ -1243,7 +1236,8 @@ nominal_params={
         # Absolute hardstop limits. Tune carefully to prevent physical damage.
         'range_m' : [0.0, 1.20], #Calder no shells, [0.0, 1.21], #Dali w/ shells, [0.0, 1.20]
         # Homing procedure settings. contact_sensitivity adjusts how hard the lift hits the hardstop.
-        'homing': {'contact_sensitivity': 0.5,'end_pos':0.5,'v_m':0.15,'a_m':0.3,'to_positive_stop':True,'safety_hold':1,'safety_stiffness':0.2},
+        'homing': {'contact_sensitivity': 0.5,'end_pos':0.5,'v_m':0.15,'a_m':0.3,'to_positive_stop':True,'safety_hold':1,'safety_stiffness':0.2,
+                   'controller': 'imax', 'iMax_pos': 4.0, 'iMax_neg': -4.0},  # controller: imax | gc
         #'homing': {'contact_sensitivity': 0.2,'end_pos':0.5,'v_m':0.15,'a_m':0.3,'to_positive_stop':True,'safety_hold':1,'safety_stiffness':0.7},
         'belt_pitch_m': 0.005,
           'motion':{
@@ -1294,14 +1288,19 @@ nominal_params={
         'stop_at_runstop': 1,
         'temp_LPF': 1.0,
         'voltage_LPF': 1.0,
-        'nuc_safe_shutdown':1},
-      'firebase':{
-        'url': 'NA',
-        'api_key':'NA',
-        'user_email':'NA',
-        'user_password': 'NA',
-        'network_ssid': 'NA',
-        'network_password':'NA'}},
+        'nuc_safe_shutdown':1}},
+    'esp32':{
+      # ESP32 (hello_esp firmware v0.2.0p1+). Not part of the robot server: used only through
+      # the direct API (stretch4_body.subsystem.esp32.Esp32) and stretch_esp32_jog
+      'usb_name': '/dev/hello-esp32',
+      'config':{                    # Pushed to the ESP32 when Esp32 starts
+        'firebase_publish_period_ms': 5000,
+        'wifi_retry_ms': 5000,
+        'wifi_enable': 1,
+        'firebase_enable': 1,
+        'log_level': 1},            # 0 DEBUG, 1 INFO, 2 WARN, 3 ERROR
+      # No Wi-Fi or Firebase credentials here: they are secrets, kept only on the ESP32 (stretch_esp32_jog)
+      },
     'robot_server':{
         # 'control_loop_rate_Hz': 100,
         # 'network_loop_rate_Hz':50,
@@ -1527,6 +1526,12 @@ nominal_params={
             'control_loop_rate_Hz': 100,
             'max_push_command_rate_Hz':     100,
             'subsystems': [],#'line_sensor_loop'],
+            # Lets RobotClient(ip_address=...) connect from another machine over TCP ports 23114-23116.
+            #   None             -> local IPC only (default)
+            #   '*'              -> listen on all network interfaces
+            #   '192.168.1.20'   -> listen only on the interface with that IP address
+            # Any host that can reach the listening address can command the robot.
+            'enable_network_access': None,
         },
     },
     'robot_monitor':{

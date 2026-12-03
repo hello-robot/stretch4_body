@@ -55,7 +55,8 @@ class RobotServer(RobotCore):
             self.status[k] = self.subsystems[k].status
             self.status_aux[k] = self.subsystems[k].status_aux
 
-        self.server = StretchBodyServer()
+        self.server = StretchBodyServer(
+            enable_network_access=self.params['server'].get('enable_network_access', None))
 
         self.do_exit = False
         self.state = LOOP_STATE_INVALID
@@ -201,8 +202,8 @@ class RobotServer(RobotCore):
                 cmd_ids_dispatched.append(cmd_id)
                 continue
 
-            if is_routine_active:
-                # Reject non-routine commands while a routine is executing
+            if is_routine_active and not (subsystem == 'power_periph' and method == 'trigger_runstop'):
+                # Reject non-routine commands while a routine is executing, except the runstop
                 continue
 
             # Handle robot commands:
