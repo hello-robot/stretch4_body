@@ -246,7 +246,19 @@ def flash_firmware_update(device_name, version_str, port, verbose, dummy=False):
         dd.push_command()
         dd.stop()
 
-        
+        # Entering the bootloader re-enumerates the ESP32-S3's native USB, and it can come back
+        # on a different ttyACM number. Wait for the old port to drop, then re-resolve the udev
+        # symlink (it matches 303a:1001 in both app and bootloader mode).
+        ts = time.time()
+        while os.path.exists(port) and time.time() - ts < 3.0:
+            time.sleep(0.05)
+        if not wait_on_device(device_name, timeout=10.0):
+            click.secho(f"{device_name} did not return to the bus in bootloader mode.", fg="red")
+            return False
+        time.sleep(0.5)  # let udev finish setting up the new port
+        port = os.path.realpath('/dev/' + device_name)
+        click.secho(f"{device_name} is in bootloader mode on {port}", fg="cyan")
+
         esptools = glob.glob(os.path.expanduser("~/.arduino15/packages/esp32/tools/esptool_py/*/esptool"))
         if not esptools:
             click.secho("esptool not found! Please run 'arduino-cli core install esp32:esp32' first.", fg="red")
