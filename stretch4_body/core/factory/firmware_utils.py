@@ -255,7 +255,7 @@ def flash_firmware_update(device_name, version_str, port, verbose, dummy=False):
         if not wait_on_device(device_name, timeout=10.0):
             click.secho(f"{device_name} did not return to the bus in bootloader mode.", fg="red")
             return False
-        time.sleep(0.5)  # let udev finish setting up the new port
+        subprocess.run(['udevadm', 'settle', '--timeout=5'], check=False)  # let udev finish setting up the new port
         port = os.path.realpath('/dev/' + device_name)
         click.secho(f"{device_name} is in bootloader mode on {port}", fg="cyan")
 
