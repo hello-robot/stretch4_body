@@ -209,7 +209,8 @@ class Esp32Defn:
     FIRST_RPC_FIRMWARE = 'hello-esp.v0.2.0p1'
     # Firebase set-up (the robot key, FMT_FIREBASE_CONFIG) needs this firmware or later. Earlier
     # p1 firmware has a different Firebase config layout, from before Firebase was used
-    FIRST_FIREBASE_FIRMWARE = 'hello-esp.v0.2.6p1'
+    # The layout under robots/<fleet ID>/power/<robot key> (Esp32Firebase) came in v0.2.7p1
+    FIRST_FIREBASE_FIRMWARE = 'hello-esp.v0.2.7p1'
     # Protocols the firmware tools may install: p0 is the firmware before RPC
     FIRMWARE_PROTOCOLS = ['p0', 'p1']
 
@@ -344,10 +345,9 @@ class Esp32Base(Esp32Defn, Device):
         """
         Set the Firebase database, the robot's fleet ID (its data is under robots/<fleet_id>)
         and its robot key (sent on the next push_command). All empty clears Firebase. The
-        sign-in (api_key, user_email, user_password) is all three, or none; the database rules
-        (Esp32Firebase.rules) need it.
+        sign-in (api_key, user_email, user_password) is optional: all three, or none.
         persist: save to the ESP32's flash. apply_now: restart Firebase now.
-        Needs firmware hello-esp.v0.2.6p1 or later (supports_firebase).
+        Needs firmware hello-esp.v0.2.7p1 or later (supports_firebase).
         """
         fields = (url or '', fleet_id or '', robot_key or '', api_key or '', user_email or '', user_password or '')
         self.validate_firebase_config(*fields)
@@ -789,21 +789,20 @@ class Esp32Firebase:
     Firebase set-up for the ESP32's remote sleep and wake: the database rules, and the
     Firebase CLI steps that stretch_esp32_jog can run for the user.
 
-    Each robot keeps its data in a Realtime Database under robots/<fleet ID> (its
-    $HELLO_FLEET_ID; hello_esp firmware v0.2.6p1 on; the layout is in
+    Each robot keeps its data in a Realtime Database under robots/<fleet ID>/power/<robot key>
+    (<fleet ID> is its $HELLO_FLEET_ID; hello_esp firmware v0.2.7p1 on; the layout is in
     stretch_firmware_ii/arduino/hello_esp/README.md, "Firebase"):
 
-        robots/<fleet ID>/robot_key              the key, set in the console or with the CLI
-        robots/<fleet ID>/power_system_status    written by the robot
-        robots/<fleet ID>/power_system_requests  power_command (the app), power_command_ack (the robot)
+        .../power/<robot key>/power_system_status    written by the robot
+        .../power/<robot key>/power_system_requests  power_command (the app), power_command_ack (the robot)
 
-    The rules (rules()) let in only a signed-in user assigned to the robot, for reads and
-    writes, and a write only if it also carries robot_key and that matches
-    robots/<fleet ID>/robot_key, which the rules let no one read. Reads can't be open: the
-    status and the commands carry the key, so whoever could read them could write.
+    The key is in the path, and nothing else holds it. The rules (rules()) let a read or a
+    write in at power/<robot key>, but give no read on robots, robots/<fleet ID> or
+    robots/<fleet ID>/power, so nobody can list the keys: reading or writing a robot's data
+    needs its key. With sign_in, it also needs a signed-in user assigned to the robot.
     """
-    # A write is let in if it carries the robot's key
-    KEY_CHECK = "newData.child('robot_key').val() === root.child('robots').child($fleetId).child('robot_key').val()"
+    # The key is the path: only one shaped like a robot key (Esp32Base.validate_robot_key)
+    KEY_SHAPE = "$robotKey.matches(/^[A-Za-z0-9_-]{%d,%d}$/)" % (Esp32Base.FB_KEY_MIN_LEN, Esp32Base.FB_KEY_LEN - 1)
     # A signed-in user assigned to the robot, as web teleop assigns them: an operator or
     # app user (assignments/<uid>/robots/<fleet ID> true, directly or through uids/<uid>), or
     # the robot's own account (assignments/<uid> with role "robot" and name <fleet ID>)
@@ -813,6 +812,10 @@ class Esp32Firebase:
                 "root.child('assignments').child(auth.uid).child('name').val() === $fleetId) || "
                 "(root.child('uids').child(auth.uid).exists() && root.child('assignments')"
                 ".child(root.child('uids').child(auth.uid).val()).child('robots').child($fleetId).val() === true))")
+    # What the robot's data is under, from robots/<fleet ID>
+    POWER = 'power'
+    # The data of this tool's earlier rules (robots/<fleet ID>/robot_key, checked in every write)
+    OLD_LAYOUT = ('robot_key', 'power_system_status', 'power_system_requests')
     DATABASE_HOST_SUFFIXES = ('.firebaseio.com', '.firebasedatabase.app')
     # How the CLI says it can't authenticate. With --json it often says only "Failed to ...",
     # and the reason is in firebase-debug.log
@@ -824,26 +827,28 @@ class Esp32Firebase:
     # ###########  Rules #############
 
     @staticmethod
-    def rules():
+    def rules(sign_in=False):
         """
-        The rules for the robots' power data. Reads are denied unless the user is signed in
-        and assigned to the robot (ASSIGNED, as web teleop assigns users); writes need that
-        and the robot key (KEY_CHECK). robot_key itself has no rule, so no one can read or
-        write it through the rules (the console and the CLI can), and neither can anyone
-        write assignments.
+        The rules for the robots' power data: a read or a write at
+        robots/<fleet ID>/power/<robot key> is let in, and nothing above it can be read, so
+        nobody can list the keys. With sign_in, reads and writes also need a signed-in user
+        assigned to the robot (ASSIGNED, as web teleop assigns users). Nobody can write
+        assignments through these rules.
         """
-        read = Esp32Firebase.ASSIGNED
-        write = '%s && %s' % (Esp32Firebase.ASSIGNED, Esp32Firebase.KEY_CHECK)
-        return {'rules': {'robots': {'$fleetId': {
-            'power_system_status': {'.read': read, '.write': write},
-            'power_system_requests': {'.read': read,
-                                      'power_command': {'.write': write},
-                                      'power_command_ack': {'.write': write}}}}}}
+        access = '%s && %s' % (Esp32Firebase.ASSIGNED, Esp32Firebase.KEY_SHAPE) if sign_in else \
+            Esp32Firebase.KEY_SHAPE
+        return {'rules': {'robots': {'$fleetId': {Esp32Firebase.POWER: {'$robotKey': {
+            '.read': access, '.write': access}}}}}}
 
     @staticmethod
-    def rules_json():
+    def rules_json(sign_in=False):
         """The rules as the text to paste into the console's Rules tab."""
-        return json.dumps(Esp32Firebase.rules(), indent=2)
+        return json.dumps(Esp32Firebase.rules(sign_in), indent=2)
+
+    @staticmethod
+    def signs_in(rules):
+        """Whether rules (parsed) are rules(sign_in=True)."""
+        return rules == Esp32Firebase.rules(True)
 
     @staticmethod
     def strip_comments(source):
@@ -879,7 +884,7 @@ class Esp32Firebase:
             parsed = json.loads(Esp32Firebase.strip_comments(source))
         except (TypeError, ValueError):
             return 'other'
-        if parsed == Esp32Firebase.rules():
+        if parsed in (Esp32Firebase.rules(False), Esp32Firebase.rules(True)):
             return 'ours'
         inner = parsed.get('rules') if isinstance(parsed, dict) else None
         if not isinstance(inner, dict):
@@ -887,8 +892,9 @@ class Esp32Firebase:
         if set(inner) == {'robots'} and '$robot_key' in (inner['robots'] or {}):
             return 'ours'  # The earlier robots/<key> rules
         fleet = (inner.get('robots') or {}).get('$fleetId') if set(inner) == {'robots'} else None
-        if isinstance(fleet, dict) and set(fleet) == {'power_system_status', 'power_system_requests'}:
-            return 'ours'  # An earlier version of these (open reads, or auth != null only)
+        if isinstance(fleet, dict) and set(fleet) in ({'power_system_status', 'power_system_requests'},
+                                                      {Esp32Firebase.POWER}):
+            return 'ours'  # An earlier version of these (robot_key checked in every write, say)
         if set(inner) <= {'.read', '.write'} and all(
                 v is False or v == 'auth != null' or (isinstance(v, str) and v.replace(' ', '').startswith('now<'))
                 for v in inner.values()):
@@ -896,14 +902,14 @@ class Esp32Firebase:
         return 'other'
 
     @staticmethod
-    def merge_rules(source):
+    def merge_rules(source, sign_in=False):
         """
-        Someone's rules (source) with the robot rules added, everything else kept:
-        power_system_status and power_system_requests go under their "robots" > "$<wildcard>"
-        (renamed to their wildcard, replacing earlier versions of those two), or a
-        "robots" > "$fleetId" is added if there is none. Comments are not kept (the rules are
-        read as JSON). Returns (merged rules, a list of what was changed). Raises ValueError if
-        source can't be read as rules.
+        Someone's rules (source) with the robot rules added, everything else kept: "power"
+        goes under their "robots" > "$<wildcard>" (renamed to their wildcard, replacing an
+        earlier version of it, and of this tool's earlier power_system_status and
+        power_system_requests), or a "robots" > "$fleetId" is added if there is none.
+        Comments are not kept (the rules are read as JSON). Returns (merged rules, a list of
+        what was changed). Raises ValueError if source can't be read as rules.
         """
         try:
             parsed = json.loads(Esp32Firebase.strip_comments(source))
@@ -912,22 +918,26 @@ class Esp32Firebase:
         if not isinstance(parsed, dict) or not isinstance(parsed.get('rules'), dict):
             raise ValueError('the rules have no "rules" object')
         inner = parsed['rules']
-        ours = Esp32Firebase.rules()['rules']['robots']['$fleetId']
+        ours = Esp32Firebase.rules(sign_in)['rules']['robots']['$fleetId']
         robots = inner.get('robots')
         if robots is None:
             inner['robots'] = {'$fleetId': ours}
-            return parsed, ['added "robots" > "$fleetId", with power_system_status and power_system_requests']
+            return parsed, ['added "robots" > "$fleetId" > "%s"' % Esp32Firebase.POWER]
         if not isinstance(robots, dict):
             raise ValueError('"robots" in the rules is not an object')
         wildcard = next((k for k in robots if k.startswith('$')), None)
         if wildcard is None:
             robots['$fleetId'] = ours
-            return parsed, ['added "$fleetId" to "robots", with power_system_status and power_system_requests']
+            return parsed, ['added "$fleetId" > "%s" to "robots"' % Esp32Firebase.POWER]
         node = robots[wildcard]
         if not isinstance(node, dict):
             raise ValueError('"robots" > "%s" in the rules is not an object' % wildcard)
-        renamed = json.loads(json.dumps(ours).replace('$fleetId', wildcard))
         changes = []
+        for key in Esp32Firebase.OLD_LAYOUT[1:]:
+            if key in node:
+                del node[key]
+                changes.append('removed "robots" > "%s" > "%s" (this tool\'s earlier rules)' % (wildcard, key))
+        renamed = json.loads(json.dumps(ours).replace('$fleetId', wildcard))
         for key, value in renamed.items():
             changes.append('%s "robots" > "%s" > "%s"' % ('replaced' if key in node else 'added', wildcard, key))
             node[key] = value
@@ -1072,7 +1082,7 @@ class Esp32Firebase:
 
     @staticmethod
     def sign_in(api_key, email, password, timeout=10):
-        """A Firebase ID token for email and password (the ESP32's sign-in). Raises ValueError if refused."""
+        """A Firebase ID token for email and password (the ESP32's optional sign-in). Raises ValueError if refused."""
         return Esp32Firebase.sign_in_account(api_key, email, password, timeout)['idToken']
 
     @staticmethod
@@ -1101,35 +1111,40 @@ class Esp32Firebase:
             raise ValueError('Firebase sign-in failed: %s' % e)
 
     @staticmethod
-    def rules_work(url, fleet_id, robot_key, id_token):
+    def data_url(url, fleet_id, robot_key):
+        """The robot's data: <database URL>/robots/<fleet ID>/power/<robot key>."""
+        return '%s/robots/%s/%s/%s' % (url, fleet_id, Esp32Firebase.POWER, robot_key)
+
+    @staticmethod
+    def rules_work(url, fleet_id, robot_key, id_token=None):
         """
         Whether the rules in force do what the robot needs, checked by what they do, from this
-        computer, the way the ESP32 connects (signed in as its user, with id_token): without
-        signing in, robots/<fleet_id>/robot_key, the status and the commands can't be read
-        (they carry the key); signed in, a write with another key is refused, a write with
-        robot_key is let in, and the commands can be read.
+        computer, the way the ESP32 connects (signed in with id_token, or not without one):
+        robots/<fleet_id>/power can't be read (the keys can't be listed), the robot can write
+        its data and read its commands, and with id_token, none of that works without signing in.
         Returns (True, '') or (False, what failed).
         """
-        base = '%s/robots/%s' % (url, fleet_id)
-        auth = '?auth=' + id_token
-        status_url = base + '/power_system_status.json' + auth
-        wrong = 'not-' + robot_key if len(robot_key) < 60 else robot_key[::-1]
-        # Without signing in, nothing: users the rules let in may read the key (web teleop's
-        # robots/$fleetId read rule covers everything under a robot), but nobody else
-        if Esp32Firebase.http_status(base + '/robot_key.json') != 401:
-            return False, 'robots/%s/robot_key can be read without signing in' % fleet_id
-        for name in ('power_system_status', 'power_system_requests'):
-            if Esp32Firebase.http_status('%s/%s.json' % (base, name)) != 401:
-                return False, 'robots/%s/%s can be read without signing in, and with it the robot key' \
-                    % (fleet_id, name)
-        if Esp32Firebase.http_status(status_url, 'PATCH', {'robot_key': wrong}) != 401:
-            return False, 'a write without the robot key is let in'
-        code = Esp32Firebase.http_status(status_url, 'PATCH', {'robot_key': robot_key})
+        power = '%s/robots/%s/%s' % (url, fleet_id, Esp32Firebase.POWER)
+        data = Esp32Firebase.data_url(url, fleet_id, robot_key)
+        auth = '?auth=' + id_token if id_token else ''
+        # A write that changes nothing: deleting a node that isn't there
+        probe = data + '/rules_check.json'
+        # Without signing in: users the rules let in may list it (web teleop's robots/$fleetId
+        # read rule covers everything under a robot), but nobody else
+        if Esp32Firebase.http_status(power + '.json') != 401:
+            return False, 'robots/%s/%s can be read without signing in: the robot keys can be listed' \
+                % (fleet_id, Esp32Firebase.POWER)
+        if id_token:
+            if Esp32Firebase.http_status(data + '/power_system_requests.json') != 401:
+                return False, 'the robot\'s data can be read without signing in (rules without sign-in)'
+            if Esp32Firebase.http_status(probe, 'DELETE') != 401:
+                return False, 'the robot\'s data can be written without signing in (rules without sign-in)'
+        code = Esp32Firebase.http_status(probe + auth, 'DELETE')
         if code != 200:
-            return False, 'a write with the robot key is refused (HTTP %d)' % code
-        code = Esp32Firebase.http_status(base + '/power_system_requests.json' + auth)
+            return False, 'the robot can\'t write its data (HTTP %d)' % code
+        code = Esp32Firebase.http_status(data + '/power_system_requests.json' + auth)
         if code != 200:
-            return False, 'the commands can\'t be read (HTTP %d)' % code
+            return False, 'the robot can\'t read its commands (HTTP %d)' % code
         return True, ''
 
     @staticmethod
@@ -1175,12 +1190,15 @@ class Esp32Firebase:
         return 'https://console.firebase.google.com/project/%s/authentication/%s' % (project, page)
 
     @staticmethod
-    def get_value(project, instance, path):
-        """The JSON at path in the database (None if nothing is there), read with the CLI."""
+    def get_value(project, instance, path, shallow=False):
+        """
+        The JSON at path in the database (None if nothing is there), read with the CLI.
+        shallow: only its keys, each with true for an object.
+        """
         with tempfile.TemporaryDirectory(prefix='stretch_firebase_') as d:
             out = os.path.join(d, 'value.json')
-            Esp32Firebase.run_cli(['database:get', path, '--output', out, '--instance', instance],
-                                  project=project, cwd=d, timeout=60)
+            Esp32Firebase.run_cli(['database:get', path, '--output', out, '--instance', instance] +
+                                  (['--shallow'] if shallow else []), project=project, cwd=d, timeout=60)
             try:
                 with open(out) as f:
                     return json.load(f)
@@ -1210,13 +1228,25 @@ class Esp32Firebase:
                               project=project, timeout=60)
 
     @staticmethod
-    def set_robot_key(project, instance, fleet_id, robot_key):
+    def old_layout(project, instance, fleet_id):
         """
-        Write robots/<fleet_id>/robot_key, that key alone (the CLI isn't held to the rules). Read
-        it first (get_value): it may hold another key that apps use.
+        What this tool's earlier layout left under robots/<fleet_id> (OLD_LAYOUT: the key in
+        robot_key, checked in every write): (the paths there, the key in robot_key or None).
+        Reads only.
         """
-        Esp32Firebase.run_cli(['database:set', '/robots/%s/robot_key' % fleet_id, '--data', json.dumps(robot_key),
-                               '--instance', instance, '--force'], project=project, timeout=60)
+        children = Esp32Firebase.get_value(project, instance, '/robots/%s' % fleet_id, shallow=True)
+        paths = ['/robots/%s/%s' % (fleet_id, k) for k in Esp32Firebase.OLD_LAYOUT
+                 if isinstance(children, dict) and k in children]
+        key = None
+        if isinstance(children, dict) and 'robot_key' in children:
+            key = Esp32Firebase.get_value(project, instance, '/robots/%s/robot_key' % fleet_id)
+        return paths, key if isinstance(key, str) else None
+
+    @staticmethod
+    def remove_value(project, instance, path):
+        """Delete path in the database, and everything under it (the CLI isn't held to the rules)."""
+        Esp32Firebase.run_cli(['database:remove', path, '--instance', instance, '--force'], project=project,
+                              timeout=60)
 
 if __name__ == '__main__':
     e = Esp32()
