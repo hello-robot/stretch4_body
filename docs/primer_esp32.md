@@ -40,7 +40,7 @@ Without `CDCOnBoot=cdc` the RPC is not on the USB port.
 | Wi-Fi status | state, SSID, RSSI, channel, BSSID, IP/gateway/netmask/DNS, MAC, hostname, attempts, disconnects, last disconnect reason |
 | Firebase status | state, publish counts, last error, command stream health (events, age, restarts), whether the clock is set, the last power command (id, action, result) |
 | Wi-Fi config (get/set) | SSID and password, saved to flash or not, applied now or not |
-| Firebase config (get/set) | database URL, fleet ID and robot key, and optionally a user to sign in as (API key, email, password). Needs `hello-esp.v0.2.6p1` or later |
+| Firebase config (get/set) | database URL, fleet ID and robot key, and optionally a user to sign in as (API key, email, password). Needs `hello-esp.v0.2.7p1` or later |
 | config | publish period, Wi-Fi retry period, Wi-Fi/Firebase enable, log level. Pushed at startup, not saved |
 | trigger | Wi-Fi reconnect/disconnect/forget, Firebase restart/forget, Wi-Fi scan, reboot, clear log |
 | Wi-Fi scan | up to 20 networks, strongest first |
@@ -105,8 +105,9 @@ has, with no ESP32 code in the server:
 ### Remote sleep and wake
 
 An app sleeps and wakes the robot through the Realtime Database. Each robot's data
-is under `robots/<fleet ID>/` (its `HELLO_FLEET_ID`): the app writes a command with a
-unique id and the robot key to `power_system_requests/power_command`, and the ESP32
+is under `robot_power/<fleet ID>/<robot key>/` (its `HELLO_FLEET_ID` and its key; the
+key is in the path, never in the data): the app writes a command with a unique id to
+`power_system_requests/power_command`, and the ESP32
 writes the outcome to `power_system_requests/power_command_ack` and the robot's
 status, with a `last_seen` heartbeat, to `power_system_status`. The contract is in
 `stretch_firmware_ii/arduino/hello_esp/README.md`, "Firebase". `stretch_esp32_jog`
@@ -117,13 +118,12 @@ arrive yet.
 #### Trying it from the Firebase console
 
 Without an app, write the command in the console's **Data** tab, under
-`robots/<fleet ID>/`. Sleep shuts down the NUC.
+`robot_power/<fleet ID>/<robot key>/`. Sleep shuts down the NUC.
 
-* **Sleep:** add `power_system_requests/power_command` with four children,
-  `robot_key` = the robot key, `action` = `sleep`, `id` = `s1` and `acknowledged` =
-  `false`, in one **Add**. The ESP32 ignores a command without its key.
-* **Wake:** delete `power_command`, then add it again with `robot_key`, `action` =
-  `wake`, `id` = `w1` and `acknowledged` = `false`. The robot acts only on a new write
+* **Sleep:** add `power_system_requests/power_command` with three children,
+  `action` = `sleep`, `id` = `s1` and `acknowledged` = `false`, in one **Add**.
+* **Wake:** delete `power_command`, then add it again with `action` = `wake`, `id` =
+  `w1` and `acknowledged` = `false`. The robot acts only on a new write
   of the whole node with a new `id` (`s2`, `w2`, ...): editing one field of a command
   is ignored. Once it has seen a command, the robot sets its `acknowledged` to `true`,
   and ignores a command that is already acknowledged. Setting it back to `false`
@@ -145,15 +145,16 @@ Remote sleep and wake needs a Firebase project with a Realtime Database. The
 customer guide is "Remote Power Management" in stretch4_docs; this is the same for
 developers.
 
-Each robot's data is under `robots/<fleet ID>`, and its key is in
-`robots/<fleet ID>/robot_key`: 32 random URL-safe characters (192 bits) that
-`stretch_esp32_jog` makes. Every write carries `robot_key`, and the rules
-(`Esp32Firebase.rules()`) let it in only if it matches; no rule lets anyone read or
-write `robot_key` itself (the console and the CLI can). The ESP32 also ignores a
-command without its key. Reads are open, so the key keeps out blind writes, not
-someone who reads the database first; with a Firebase user to sign in as, reads and
-writes also need a signed-in user. The ESP32 checks Google's TLS certificates, so the
-key can't be read in transit.
+Each robot's key is in `robot_keys/<fleet ID>`: 32 random URL-safe characters (192
+bits) that `stretch_esp32_jog` makes. Its data is under
+`robot_power/<fleet ID>/<robot key>`, so the key is in the path and never in the data.
+The rules (`Esp32Firebase.rules()`) let a path in, to read or to write, only if its key
+matches `robot_keys/<fleet ID>`. No rule covers `robot_keys` (only the console and the
+CLI can read or write it), and none lets anyone list `robot_power/<fleet ID>`. So
+someone who knows the fleet ID but not the key can neither read nor write the robot's
+data. With a Firebase user to sign in as, reads and writes also need a signed-in user
+assigned to the robot. The ESP32 checks Google's TLS certificates, so the key (in every
+request's path) can't be read in transit.
 
 `stretch_esp32_jog`, `f`, then `n` ("set up Firebase"):
 
@@ -175,26 +176,27 @@ key can't be read in transit.
    asking, adds only `assignments/<uid>/robots/<fleet ID>` = true if it is missing.
 
    The tool writes only what is missing, since the database may be shared (with web
-   teleop, say): it reads `robots/<fleet ID>/robot_key` first, and if that holds
-   another key it asks to use it (the default), replace it, or stop.
+   teleop, say): it reads `robot_keys/<fleet ID>` first, and if that holds another key
+   it asks to use it (the default), replace it, or stop.
 3. Sets up the database:
    * **With the [Firebase CLI](https://firebase.google.com/docs/cli)** installed
      (recommended: `curl -sL https://firebase.tools | bash`, or with Node.js 20+
      `sudo npm install -g firebase-tools`, then `firebase login`), it offers to do it
      all: pick or create a project, find its Realtime Database, write
-     `robots/<fleet ID>/robot_key`, and get the rules in force. It checks the rules
-     by what they do, from the robot's computer the way the ESP32 connects
-     (`Esp32Firebase.rules_work`): `robot_key` unreadable without signing in, a write with another key
-     refused, a write with the key let in, the commands readable. If that fails, it
+     `robot_keys/<fleet ID>`, and get the rules in force. It checks the rules by what they do, from the robot's computer the way the ESP32
+     connects (`Esp32Firebase.rules_work`): `robot_keys/<fleet ID>` unreadable and
+     `robot_power/<fleet ID>` unlistable (without signing in and, with sign-in, as the
+     robot's user), a path with another key refused, the robot's path let in for a write
+     (a `setup_check` timestamp in the status, which the robot's next status replaces)
+     and for reading the commands. If that fails, it
      reads the rules in force (`database:get /.settings/rules`, comments included):
      * a new database's default rules (locked, or a test-mode date) or this tool's
        own: it asks, then publishes the robot rules in their place;
      * other rules: it keeps them, and merges the robot rules in
-       (`Esp32Firebase.merge_rules`). If they have a `robots` > `$<wildcard>` entry
-       (web teleop's `$fleetId`, say), it adds `power_system_status` and
-       `power_system_requests` under it, renamed to that wildcard, replacing earlier
-       versions of those two; if not, it adds `robots` > `$fleetId`. Nothing else
-       changes, but comments in the rules are lost, so it saves the current rules to
+       (`Esp32Firebase.merge_rules`): it adds a top-level `robot_power` (or replaces
+       one). It refuses rules with a `.read` at the root, or with rules on `robot_keys`, since
+       those would let the keys be read. Nothing else changes, but comments in the
+       rules are lost, so it saves the current rules to
        `firebase_rules_<database>_<time>.json` in the robot's fleet folder first,
        shows what it adds, and asks. Rules that can't be read as JSON are left to you
        (the by-hand steps).
@@ -211,8 +213,8 @@ key can't be read in transit.
      by hand instead (the default goes back to the menu). By hand, it prints the
      steps for the console: create the project and the database (locked mode),
      publish the rules over the defaults or merge them into other rules (`p` in the
-     menu prints them), and add `robots/<fleet ID>/robot_key`. Then it asks for the
-     database URL, and checks the rules the same way.
+     menu prints them), and add `robot_keys/<fleet ID>`. Then it asks for the database
+     URL, and checks the rules the same way.
 
    The suggested project ID is `$HELLO_FLEET_ID-pwr-mgmt`, lowercase (e.g.
    `stretch-se4-4024-pwr-mgmt`). The URL prompts default to that project's default
@@ -220,22 +222,23 @@ key can't be read in transit.
    database; other locations use `<name>.<region>.firebasedatabase.app`).
 4. Tries the settings, and saves them to the ESP32's flash if Firebase comes up
    (`READY`).
-5. Prints what the app needs: the database URL, the fleet ID and the robot key. `a`
-   in the menu shows them again.
+5. Prints what the app needs: the database URL, the fleet ID and the robot key, and
+   the path of the robot's data. `a` in the menu shows them again.
 
 `c` in the Firebase menu prints curl commands and a Python example that sleep and
 wake this robot through the database, with its URL, fleet ID and robot key filled in
 (and a sign-in step, with `<password>` to fill in, if the robot signs in as a user).
-The Python `power('sleep')` / `power('wake')` writes the command with the robot key, a
-new id and `acknowledged: false`, and waits for `power_command_ack`. They are made by
+The robot key is in their URL. The Python `power('sleep')` / `power('wake')` writes
+the command with a new id and `acknowledged: false`, and waits for
+`power_command_ack`. They are made by
 `command_snippets()` in `stretch_esp32_jog`.
 
 Several robots can share a database: run `n` on each. Each uses its fleet ID and its
 own key, and the rules are put in force once.
 
 If Firebase doesn't come up, the last error says why. `401 unauthorized`: the rules
-refused the robot (are the robot rules in force, and does
-`robots/<fleet ID>/robot_key` hold its key?).
+refused the robot (are the robot rules in force, and does `robot_keys/<fleet ID>`
+hold its key?).
 
 The rules and the CLI steps are in `subsystem/esp32.py`, class `Esp32Firebase`.
 `test/test_esp32_protocol.py` checks the rules in the Realtime Database emulator

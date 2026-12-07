@@ -5,7 +5,8 @@ ESP32 status, and set-up of its Wi-Fi and Firebase.
 Prints the status, then offers a menu:
   w  configure Wi-Fi: pick a network and connect, as in a desktop Wi-Fi menu
   f  configure Firebase (remote sleep and wake): makes a robot key, and sets up the
-     database under robots/$HELLO_FLEET_ID, with the Firebase CLI if it is installed
+     database (robot_keys/$HELLO_FLEET_ID, and the data under
+     robot_power/$HELLO_FLEET_ID/<robot key>), with the Firebase CLI if it is installed
      (Esp32Firebase, in subsystem/esp32.py)
   s  print the status
   q  quit
@@ -17,7 +18,7 @@ Settings that work are saved to the ESP32's flash, and only there: they are secr
 they are not written to the robot's configuration files.
 
 Needs ESP32 firmware hello-esp.v0.2.0p1 or later (earlier firmware has no RPC), and
-hello-esp.v0.2.6p1 or later for Firebase.
+hello-esp.v0.2.7p1 or later for Firebase (the robot key in the path, not in the data).
 """
 import argparse
 import getpass
@@ -647,7 +648,7 @@ def firebase_failure_hint(err):
     e = (err or '').lower()
     if '401' in e or 'unauthorized' in e or 'permission' in e:
         return ('the database rules refused the robot. Are the robot rules in force (p prints them), and does '
-                'robots/<fleet ID>/robot_key hold this robot\'s key?')
+                'robot_keys/<fleet ID> hold this robot\'s key?')
     if any(w in e for w in ('credential', 'password', 'email', 'api key', 'api_key')):
         return 'the sign-in was refused: check the Web API key, the email and the password'
     return ''
@@ -722,7 +723,7 @@ def ask_database_url(default=None):
 
 
 def ask_fleet_id(default=None):
-    """The robot's fleet ID (its data is under robots/<fleet ID>), typed. None if left empty."""
+    """The robot's fleet ID (its data is under robot_power/<fleet ID>/<robot key>), typed. None if left empty."""
     while True:
         fleet_id = ask('Fleet ID', default).strip()
         if not fleet_id:
@@ -790,16 +791,16 @@ def setup_database_by_hand(fleet_id, robot_key, sign_in, default_url):
                % ('\n     For this robot\'s own project, use the project ID %s.' % project if project else ''))
     click.echo('  2. Build > Realtime Database > Create Database: any location, start in locked mode.\n'
                '  3. Rules tab. If it has only the default rules (".read" and ".write" false, or a\n'
-               '     "now < ..." test-mode date), replace them with these, then Publish. If it has other\n'
-               '     rules, merge these into them instead: add the "robots" entry, or add\n'
-               '     "power_system_status" and "power_system_requests" to an existing "robots" > "$fleetId".\n'
-               '     Skip this if another robot set up this database already.\n')
+               '     "now < ..." test-mode date), or this tool\'s own, replace them with these, then\n'
+               '     Publish. If it has other rules, merge these into them instead: add the "robot_power"\n'
+               '     entry. No rule may let anyone read "robot_keys" (so no ".read" at the root). Skip\n'
+               '     this if a robot set up this database with these rules already.\n')
     print_rules(bool(sign_in))
-    click.echo('\n  4. Data tab: add robots > %s > robot_key, with the value (in quotes), and nothing else.\n'
-               '     If robot_key is there already with another value, apps may be using it: leave it, quit,\n'
-               '     and use that key instead (e in the Firebase menu), or replace it knowing they stop working.'
+    click.echo('\n  4. Data tab: add robot_keys > %s, with the value (in quotes), and nothing else.\n'
+               '     If it is there already with another value, apps may be using it: leave it, quit, and\n'
+               '     use that key instead (e in the Firebase menu), or replace it knowing they stop working.'
                % fleet_id)
-    row('     robot_key', '"%s"' % robot_key, fg='cyan')
+    row('     %s' % Esp32Firebase.key_path(fleet_id), '"%s"' % robot_key, fg='cyan')
     click.echo('  5. Copy the database URL from the top of the Data tab.\n')
     return ask_database_url(default_url)
 
@@ -897,8 +898,8 @@ def check_rules_by_hand(url, fleet_id, robot_key, sign_in):
         if ok:
             return True
         click.secho('  Not yet: %s. Check steps 3 and 4: the robot rules in force, and\n'
-                    '  robots/%s/robot_key = "%s"%s.' % (why, fleet_id, robot_key,
-                                                       ', and step 6, the assignment' if uid else ''), fg='yellow')
+                    '  %s = "%s"%s.' % (why, Esp32Firebase.key_path(fleet_id), robot_key,
+                                       ', and step 6, the assignment' if uid else ''), fg='yellow')
         if not confirm('Check again?', default=True):
             return False
 
@@ -949,19 +950,19 @@ def merge_into_rules(project, instance, url, fleet_id, robot_key, id_token, sign
 
 def settle_robot_key(project, instance, fleet_id, robot_key):
     """
-    Make robots/<fleet_id>/robot_key hold the robot key, without overwriting one that apps may
-    use: create it if missing; if it holds another key, use that one (the default) or replace
-    it, as the user says. Returns the key the robot will use, or None to stop.
+    Make robot_keys/<fleet_id> hold the robot key, without overwriting one that apps may use:
+    create it if missing; if it holds another key, use that one (the default) or replace it,
+    as the user says. Returns the key the robot will use, or None to stop.
     """
     fb = Esp32Firebase
-    existing = fb.get_value(project, instance, '/robots/%s/robot_key' % fleet_id)
+    path = fb.key_path(fleet_id)
+    existing = fb.get_value(project, instance, '/' + path)
     if existing == robot_key:
-        click.secho('  robots/%s/robot_key holds this robot key already.' % fleet_id, fg='green')
+        click.secho('  %s holds this robot key already.' % path, fg='green')
         return robot_key
     if existing is None:
         fb.set_robot_key(project, instance, fleet_id, robot_key)
-        click.secho('  Robot key written to robots/%s/robot_key (a new key; nothing else changed).' % fleet_id,
-                    fg='green')
+        click.secho('  Robot key written to %s (a new key; nothing else changed).' % path, fg='green')
         return robot_key
     usable = isinstance(existing, str)
     if usable:
@@ -969,18 +970,18 @@ def settle_robot_key(project, instance, fleet_id, robot_key):
             Esp32Base.validate_robot_key(existing)
         except ValueError:
             usable = False
-    click.secho('  robots/%s/robot_key already holds a different key%s. It may have been set up from another\n'
+    click.secho('  %s already holds a different key%s. It may have been set up from another\n'
                 '  computer or by another user, and apps may be using it.'
-                % (fleet_id, ': %s' % existing if usable else ' (not one this robot can use)'), fg='yellow')
+                % (path, ': %s' % existing if usable else ' (not one this robot can use)'), fg='yellow')
     if usable:
         click.echo('    u: use that key (the default: apps that use it keep working)')
     click.echo('    r: replace it with this robot\'s key (apps that use the old key stop working)\n'
                '    q: stop, and change nothing')
     k = input('> ').strip().lower()
     if usable and k in ('', 'u'):
-        click.secho('  Using the key in robots/%s/robot_key.' % fleet_id, fg='green')
+        click.secho('  Using the key in %s.' % path, fg='green')
         return existing
-    if k == 'r' and confirm('Replace robots/%s/robot_key? Apps that use the old key stop working.' % fleet_id):
+    if k == 'r' and confirm('Replace %s? Apps that use the old key stop working.' % path):
         fb.set_robot_key(project, instance, fleet_id, robot_key)
         click.secho('  Robot key replaced.', fg='green')
         return robot_key
@@ -1086,7 +1087,7 @@ def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
                 return None  # By hand: the steps say how to merge
             return (url, sign_in, robot_key) if merged else BACK_TO_MENU
         click.echo('  It has %s rules: the robot rules%s replace them.'
-                   % ('a new database\'s default' if fb.classify_rules(source) == 'default' else 'this tool\'s earlier',
+                   % ('a new database\'s default' if fb.classify_rules(source) == 'default' else 'this tool\'s own',
                       ' with sign-in' if sign_in else ''))
         if sign_in and fb.classify_rules(source) == 'ours':
             # Rules cover the whole database: a robot here that doesn't sign in stops working
@@ -1100,8 +1101,8 @@ def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
         # Before the ESP32 tries them: its first connection would fail while the rules take effect
         ok, why = wait_for_rules(url, fleet_id, robot_key, id_token)
         if not ok:
-            click.secho('  The rules still don\'t work (%s). Check the Rules tab and robots/%s/robot_key in the '
-                        'console.' % (why, fleet_id), fg='red')
+            click.secho('  The rules still don\'t work (%s). Check the Rules tab and %s in the '
+                        'console.' % (why, fb.key_path(fleet_id)), fg='red')
             return BACK_TO_MENU
         return url, sign_in, robot_key
     except fb.AuthError:
@@ -1119,21 +1120,23 @@ def print_app_settings(cfg):
     row('Robot key', cfg['robot_key'], fg='cyan')
     if cfg.get('user_email'):
         row('Sign in', 'as a user assigned to the robot', fg='cyan')
-    click.echo('  The robot\'s data is under robots/%s. Every command the app writes must carry this robot_key.\n'
-               '  To revoke the key, change robots/%s/robot_key in the Firebase console, then set the new\n'
-               '  key on the robot (e) and in the app.' % (cfg['fleet_id'], cfg['fleet_id']))
+    row('Robot\'s data', Esp32Firebase.data_path(cfg['fleet_id'], cfg['robot_key']), fg='cyan')
+    click.echo('  The robot key is in the path of the robot\'s data: only a path with it can be read or written,\n'
+               '  so keep it secret. Commands don\'t carry it. To revoke the key, change\n'
+               '  %s in the Firebase console, then set the new key on the robot (e) and in the app.'
+               % Esp32Firebase.key_path(cfg['fleet_id']))
 
 
 def command_snippets(cfg):
     """
     curl and Python to sleep and wake the robot through its database, from cfg (the ESP32's
-    Firebase settings). Every command carries the robot key. With a user to sign in as, they
-    sign in first (the password left out).
+    Firebase settings). The robot key is in the URL (robot_power/<fleet ID>/<robot key>).
+    With a user to sign in as, they sign in first (the password left out).
     """
-    url = '%s/robots/%s' % (cfg['url'], cfg['fleet_id'])
+    url = '%s/%s' % (cfg['url'], Esp32Firebase.data_path(cfg['fleet_id'], cfg['robot_key']))
     sign_in = bool(cfg.get('user_email'))
     sign_in_url = 'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=%s' % cfg.get('api_key')
-    curl = ['URL=%s' % url, 'KEY=%s' % cfg['robot_key']]
+    curl = ['# The robot key is in the URL: keep it secret', 'URL=%s' % url]
     if sign_in:
         curl += ['# Sign in as a user assigned to this robot (assignments/<uid>/robots/<fleet ID> = true)',
                  'TOKEN=$(curl -s "%s" -H "Content-Type: application/json" \\' % sign_in_url,
@@ -1143,14 +1146,14 @@ def command_snippets(cfg):
     for action in ('sleep', 'wake'):
         curl += ['', '# %s (a new id for every command)' % action.capitalize(),
                  'curl -X PUT "$URL/power_system_requests/power_command.json%s" \\' % auth,
-                 '  -d \'{"robot_key": "\'$KEY\'", "action": "%s", "id": "%s-\'$(date +%%s)\'", '
+                 '  -d \'{"action": "%s", "id": "%s-\'$(date +%%s)\'", '
                  '"acknowledged": false, "ts": {".sv": "timestamp"}}\'' % (action, action)]
     curl += ['', '# The robot\'s answer (pending, then done; the command\'s acknowledged turns true), and its status',
              'curl "$URL/power_system_requests/power_command_ack.json%s"' % auth,
              'curl "$URL/power_system_status.json%s"' % auth]
 
-    py = ['import json', 'import time', 'import urllib.request', '', "URL = '%s'" % url,
-          "KEY = '%s'" % cfg['robot_key']]
+    py = ['import json', 'import time', 'import urllib.request', '',
+          '# The robot key is in the URL: keep it secret', "URL = '%s'" % url]
     if sign_in:
         py += ['', '# Sign in as a user assigned to this robot (assignments/<uid>/robots/<fleet ID> = true)',
                "req = urllib.request.Request('%s'," % sign_in_url,
@@ -1166,8 +1169,8 @@ def command_snippets(cfg):
            '', '',
            'def power(action):',
            '    """Sleep or wake the robot: action is \'sleep\' or \'wake\'. Returns the robot\'s answer."""',
-           "    cmd = {'robot_key': KEY, 'action': action, 'id': '%s-%d' % (action, time.time() * 1000),",
-           "           'acknowledged': False, 'ts': {'.sv': 'timestamp'}}",
+           "    cmd = {'action': action, 'id': '%s-%d' % (action, time.time() * 1000), 'acknowledged': False,",
+           "           'ts': {'.sv': 'timestamp'}}",
            "    urllib.request.urlopen(urllib.request.Request(URL + '/power_system_requests/power_command.json' + AUTH,",
            "                                                  data=json.dumps(cmd).encode(), method='PUT'))",
            '    for _ in range(150):  # A wake while going to sleep waits for the sleep to finish',
@@ -1191,7 +1194,8 @@ def print_command_snippets(cfg):
     for line in py:
         click.secho('  ' + line, fg='cyan')
     click.echo('\n  Sleep shuts down the robot\'s computer. A robot that is shut down can\'t be woken this way:\n'
-               '  press its power button. The robot key in these lets whoever has them sleep and wake it.')
+               '  press its power button. The robot key in these lets whoever has them read the robot\'s status,\n'
+               '  and sleep and wake it.')
 
 
 def setup_firebase(known, previous):
@@ -1208,12 +1212,13 @@ def setup_firebase(known, previous):
         robot_key = generate_robot_key()
         click.secho('  New robot key made.', fg='green')
 
-    click.echo('  Writes need the robot key. Signing in as a Firebase user as well is optional: it also\n'
-               '  keeps people who aren\'t signed in from reading the robot\'s data.')
+    click.echo('  Reading or writing the robot\'s data needs the robot key, which is in its path. Signing in as\n'
+               '  a Firebase user as well is optional: then it also needs a signed-in user assigned to the\n'
+               '  robot, so access can be given and taken away per user, without changing the key.')
     # Only whether, here: the user and the project's Web API key are taken once the project is known
-    want_sign_in = confirm('Also sign in as a Firebase user? This is optional, prevents unauthenticated reads, and '
-                           'requires extra setup in Firebase Console. Note: Writes are already secured by the robot '
-                           'key without auth.', default=False)
+    want_sign_in = confirm('Also sign in as a Firebase user? Optional: it needs extra set-up in the Firebase console '
+                           '(Email/Password sign-in, a user for the robot, and an assignment for each app user).',
+                           default=False)
 
     url, sign_in = None, None
     if Esp32Firebase.cli_path():
@@ -1313,8 +1318,9 @@ def config_firebase():
             sign_in = bool(previous and previous.get('user_email'))
             header('Database rules%s' % (' (with sign-in)' if sign_in else ''))
             click.echo(Esp32Firebase.rules_json(sign_in))
-            click.echo('  Over a new database\'s default rules, publish these as they are. If the database has\n'
-                       '  other rules, merge these into them.')
+            click.echo('  Over a new database\'s default rules, or this tool\'s own, publish these as they are. If\n'
+                       '  the database has other rules, merge these into them, and let no rule read %s.'
+                       % Esp32Firebase.KEYS)
         elif k == 'r':
             init0 = firebase_inits()
             backend.command('trigger_firebase_restart')
@@ -1326,8 +1332,8 @@ def config_firebase():
             if confirm('Erase the Firebase settings saved on the ESP32 and stop Firebase?'):
                 backend.command('forget_firebase')
                 if previous:
-                    click.echo('  The robot key still works until you change robots/%s/robot_key in the Firebase '
-                               'console.' % previous['fleet_id'])
+                    click.echo('  The robot key still works until you change %s in the Firebase console.'
+                               % Esp32Firebase.key_path(previous['fleet_id']))
                 time.sleep(1.0)
         else:
             click.echo('  Unknown choice')
