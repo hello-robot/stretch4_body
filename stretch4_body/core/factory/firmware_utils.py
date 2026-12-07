@@ -164,6 +164,30 @@ def print_tty_mapping():
     print('')
 
 
+def wait_for_reenumerated_port(symlink, drop_timeout=5.0, return_timeout=15.0):
+    """
+    Wait for the device behind symlink (e.g. /dev/hello-esp32) to drop off the bus and come back
+    after a reset, then return the /dev/ttyACMx it now resolves to (its current port if it never
+    drops off within drop_timeout seconds). Return None if it drops off and does not come back
+    within return_timeout seconds.
+    """
+    import os
+    import subprocess
+    import time
+    ts_end = time.time() + drop_timeout
+    while time.time() < ts_end and os.path.exists(symlink):
+        time.sleep(0.1)
+    if os.path.exists(symlink):
+        return os.path.realpath(symlink)
+    ts_end = time.time() + return_timeout
+    while time.time() < ts_end and not os.path.exists(symlink):
+        time.sleep(0.2)
+    if not os.path.exists(symlink):
+        return None
+    subprocess.run(['udevadm', 'settle', '--timeout=5'], check=False)
+    return os.path.realpath(symlink)
+
+
 def flash_firmware_update(device_name, version_str, port, verbose, dummy=False):
     import time
     import subprocess
@@ -246,6 +270,13 @@ def flash_firmware_update(device_name, version_str, port, verbose, dummy=False):
         dd.push_command()
         dd.stop()
 
+        # Bootloader entry resets the USB hub the ESP32 shares with other devices, so they all
+        # re-enumerate and the ESP32 usually comes back on a different /dev/ttyACMx. Wait for it
+        # to leave and rejoin the bus, then flash through its current port, not the stale one.
+        port = wait_for_reenumerated_port(f"/dev/{device_name}")
+        if port is None:
+            click.secho(f"/dev/{device_name} did not reappear after entering bootloader mode.", fg="red")
+            return False
         
         esptools = glob.glob(os.path.expanduser("~/.arduino15/packages/esp32/tools/esptool_py/*/esptool"))
         if not esptools:
