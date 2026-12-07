@@ -40,7 +40,7 @@ Without `CDCOnBoot=cdc` the RPC is not on the USB port.
 | Wi-Fi status | state, SSID, RSSI, channel, BSSID, IP/gateway/netmask/DNS, MAC, hostname, attempts, disconnects, last disconnect reason |
 | Firebase status | state, publish counts, last error, command stream health (events, age, restarts), whether the clock is set, the last power command (id, action, result) |
 | Wi-Fi config (get/set) | SSID and password, saved to flash or not, applied now or not |
-| Firebase config (get/set) | database URL, fleet ID and robot key, and optionally a user to sign in as (API key, email, password). Needs `hello-esp.v0.2.6p1` or later |
+| Firebase config (get/set) | database URL, fleet ID and robot key, and the user to sign in as (API key, email, password; the firmware takes none, but the database rules need one). Needs `hello-esp.v0.2.6p1` or later |
 | config | publish period, Wi-Fi retry period, Wi-Fi/Firebase enable, log level. Pushed at startup, not saved |
 | trigger | Wi-Fi reconnect/disconnect/forget, Firebase restart/forget, Wi-Fi scan, reboot, clear log |
 | Wi-Fi scan | up to 20 networks, strongest first |
@@ -147,32 +147,31 @@ developers.
 
 Each robot's data is under `robots/<fleet ID>`, and its key is in
 `robots/<fleet ID>/robot_key`: 32 random URL-safe characters (192 bits) that
-`stretch_esp32_jog` makes. Every write carries `robot_key`, and the rules
-(`Esp32Firebase.rules()`) let it in only if it matches; no rule lets anyone read or
-write `robot_key` itself (the console and the CLI can). The ESP32 also ignores a
-command without its key. Reads are open, so the key keeps out blind writes, not
-someone who reads the database first; with a Firebase user to sign in as, reads and
-writes also need a signed-in user. The ESP32 checks Google's TLS certificates, so the
-key can't be read in transit.
+`stretch_esp32_jog` makes. The rules (`Esp32Firebase.rules()`) deny reads unless the
+user is signed in and assigned to the robot, the way web teleop assigns users
+(`Esp32Firebase.ASSIGNED`: `assignments/<uid>/robots/<fleet ID>` true, directly or
+through `uids/<uid>`, or the fleet's robot account). Writes need that too, and must
+also carry `robot_key` and match; no rule lets anyone read or write `robot_key` itself
+(the console and the CLI can). Reads can't be open: the status and the commands carry
+the key, so anyone who could read them could write. So the robot, and every app, signs
+in as a Firebase user. The ESP32 also ignores a command without its key, and checks
+Google's TLS certificates, so the key can't be read in transit.
 
 `stretch_esp32_jog`, `f`, then `n` ("set up Firebase"):
 
 1. Takes the fleet ID from `$HELLO_FLEET_ID`, and keeps the robot's key, or makes one.
-2. Asks whether to sign in as a Firebase user as well. The default is no. The user
-   is asked for once the project is known: with the CLI, the tool reads the project's
+2. Takes the Firebase user the robot signs in as, once the project is known: with the
+   CLI, the tool reads the project's
    Web API key from its web app (`Esp32Firebase.web_api_key`, via `apps:list WEB` and
    `apps:sdkconfig WEB`; it offers to add a "Stretch power" web app if there is none),
    links to the project's Authentication pages, and asks only for the email and
    password. By hand, it asks for the API key too. Sign-in goes through Google's
    Identity Toolkit (`accounts:signInWithPassword`), which needs the key to find the
-   project. With sign-in, `rules_work` also checks that the data can't be read
-   without signing in, so rules without sign-in fail it and the tool offers the sign-in
-   version (`rules(sign_in=True)`). Rules cover the whole database: every robot on it
-   must then sign in. Those rules let in only users assigned to the robot, the way web
-   teleop assigns them (`Esp32Firebase.ASSIGNED`: `assignments/<uid>/robots/<fleet ID>`
-   true, directly or through `uids/<uid>`, or the fleet's robot account). The tool
-   reads `assignments/<uid>` for the robot's user (its UID from the sign-in) and, after
-   asking, adds only `assignments/<uid>/robots/<fleet ID>` = true if it is missing.
+   project. Rules cover the whole database: every robot on it must sign in, and one set
+   up with this tool's earlier open-read rules stops working until it is set up again.
+   The tool reads `assignments/<uid>` for the robot's user (its UID from the sign-in)
+   and, after asking, adds only `assignments/<uid>/robots/<fleet ID>` = true if it is
+   missing.
 
    The tool writes only what is missing, since the database may be shared (with web
    teleop, say): it reads `robots/<fleet ID>/robot_key` first, and if that holds
@@ -184,7 +183,8 @@ key can't be read in transit.
      all: pick or create a project, find its Realtime Database, write
      `robots/<fleet ID>/robot_key`, and get the rules in force. It checks the rules
      by what they do, from the robot's computer the way the ESP32 connects
-     (`Esp32Firebase.rules_work`): `robot_key` unreadable without signing in, a write with another key
+     (`Esp32Firebase.rules_work`): without signing in, `robot_key`, the status and the
+     commands unreadable; signed in as the robot's user, a write with another key
      refused, a write with the key let in, the commands readable. If that fails, it
      reads the rules in force (`database:get /.settings/rules`, comments included):
      * a new database's default rules (locked, or a test-mode date) or this tool's
@@ -224,8 +224,8 @@ key can't be read in transit.
    in the menu shows them again.
 
 `c` in the Firebase menu prints curl commands and a Python example that sleep and
-wake this robot through the database, with its URL, fleet ID and robot key filled in
-(and a sign-in step, with `<password>` to fill in, if the robot signs in as a user).
+wake this robot through the database, with its URL, fleet ID and robot key filled in,
+and a sign-in step first, as a user assigned to the robot, with `<password>` to fill in.
 The Python `power('sleep')` / `power('wake')` writes the command with the robot key, a
 new id and `acknowledged: false`, and waits for `power_command_ack`. They are made by
 `command_snippets()` in `stretch_esp32_jog`.
@@ -234,8 +234,8 @@ Several robots can share a database: run `n` on each. Each uses its fleet ID and
 own key, and the rules are put in force once.
 
 If Firebase doesn't come up, the last error says why. `401 unauthorized`: the rules
-refused the robot (are the robot rules in force, and does
-`robots/<fleet ID>/robot_key` hold its key?).
+refused the robot (are the robot rules in force, does `robots/<fleet ID>/robot_key`
+hold its key, and is the robot's user assigned to it?).
 
 The rules and the CLI steps are in `subsystem/esp32.py`, class `Esp32Firebase`.
 `test/test_esp32_protocol.py` checks the rules in the Realtime Database emulator
@@ -243,7 +243,7 @@ where Java and the emulator are installed (`firebase setup:emulators:database`).
 
 ### Credentials
 
-The Wi-Fi and Firebase credentials (Wi-Fi password, robot key, and the optional
+The Wi-Fi and Firebase credentials (Wi-Fi password, robot key, and the
 Firebase password) are secrets, so they are kept only in the ESP32's flash. Nothing
 writes them to the robot parameters or `stretch_configuration_params.yaml`.
 `Esp32.get_wifi_config()` and `get_firebase_config()` read them back, passwords

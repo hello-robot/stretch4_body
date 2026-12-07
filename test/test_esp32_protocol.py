@@ -317,22 +317,21 @@ fb = esp32.Esp32Firebase
 
 class TestRules:
     def test_paths_and_key_check(self):
-        for sign_in in (False, True):
-            rules = fb.rules(sign_in)['rules']
-            # Nothing at the root, on robots/, on robots/<fleet> or on robot_key: no listing,
-            # and the key can be read or written only from the console or the CLI
-            assert list(rules) == ['robots'] and list(rules['robots']) == ['$fleetId']
-            fleet = rules['robots']['$fleetId']
-            assert sorted(fleet) == ['power_system_requests', 'power_system_status']
-            req = fleet['power_system_requests']
-            writes = [fleet['power_system_status']['.write'], req['power_command']['.write'],
-                      req['power_command_ack']['.write']]
-            assert all(fb.KEY_CHECK in w for w in writes) and '.write' not in req
-            assert ("root.child('robots').child($fleetId).child('robot_key').val()" in fb.KEY_CHECK and
-                    "newData.child('robot_key')" in fb.KEY_CHECK)
-            read = fleet['power_system_status']['.read']
-            assert read == req['.read'] == (fb.ASSIGNED if sign_in else True)
-            assert all(w.startswith(fb.ASSIGNED + ' && ') == sign_in for w in writes)
+        rules = fb.rules()['rules']
+        # Nothing at the root, on robots/, on robots/<fleet> or on robot_key: no listing,
+        # and the key can be read or written only from the console or the CLI
+        assert list(rules) == ['robots'] and list(rules['robots']) == ['$fleetId']
+        fleet = rules['robots']['$fleetId']
+        assert sorted(fleet) == ['power_system_requests', 'power_system_status']
+        req = fleet['power_system_requests']
+        writes = [fleet['power_system_status']['.write'], req['power_command']['.write'],
+                  req['power_command_ack']['.write']]
+        assert all(w == fb.ASSIGNED + ' && ' + fb.KEY_CHECK for w in writes) and '.write' not in req
+        assert ("root.child('robots').child($fleetId).child('robot_key').val()" in fb.KEY_CHECK and
+                "newData.child('robot_key')" in fb.KEY_CHECK)
+        # Reads only by assigned users: the status and the commands carry the key
+        assert fleet['power_system_status']['.read'] == req['.read'] == fb.ASSIGNED
+        assert fb.ASSIGNED.startswith('auth != null && ')
         # Assigned the way web teleop assigns users
         for part in ("child('robots').child($fleetId).val() === true", "child('role').val() === 'robot'",
                      "child('name').val() === $fleetId", "root.child('uids').child(auth.uid)"):
@@ -345,12 +344,15 @@ class TestRules:
     def test_classify(self):
         assert fb.classify_rules(self.LOCKED) == fb.classify_rules(self.TEST_MODE) == 'default'
         assert fb.classify_rules('{"rules": {".read": "auth != null", ".write": "auth != null"}}') == 'default'
-        assert fb.classify_rules(fb.rules_json()) == fb.classify_rules(fb.rules_json(True)) == 'ours'
+        assert fb.classify_rules(fb.rules_json()) == 'ours'
         assert fb.classify_rules('/* a comment */\n' + fb.rules_json()) == 'ours'
         assert fb.classify_rules(json.dumps({'rules': {'robots': {'$robot_key': {}}}})) == 'ours'  # The earlier rules
         earlier_sign_in = {'rules': {'robots': {'$fleetId': {'power_system_status': {'.read': 'auth != null'},
                                                              'power_system_requests': {'.read': 'auth != null'}}}}}
         assert fb.classify_rules(json.dumps(earlier_sign_in)) == 'ours'
+        earlier_open = {'rules': {'robots': {'$fleetId': {'power_system_status': {'.read': True},
+                                                          'power_system_requests': {'.read': True}}}}}
+        assert fb.classify_rules(json.dumps(earlier_open)) == 'ours'
         assert fb.classify_rules(json.dumps({'rules': {'robots': {'$fleetId': {'status': {}}}}})) == 'other'
         assert fb.classify_rules(self.OTHER) == 'other'
         assert fb.classify_rules('{"rules": {".read": true, ".write": true}}') == 'other'  # Open to all: not ours to take
@@ -375,7 +377,7 @@ class TestRules:
 
     def test_merge_replaces_its_own_and_renames_the_wildcard(self):
         theirs = {'rules': {'robots': {'$robot': {'power_system_status': {'.read': 'auth != null'}, 'x': {}}}}}
-        merged, changes = fb.merge_rules(json.dumps(theirs), sign_in=True)
+        merged, changes = fb.merge_rules(json.dumps(theirs))
         node = merged['rules']['robots']['$robot']
         assert set(node) == {'power_system_status', 'power_system_requests', 'x'}
         text = json.dumps(node)
@@ -577,30 +579,31 @@ class TestCli:
         assert seen['cmd'][1:4] == ['deploy', '--only', 'database']
 
     def test_rules_work(self):
-        # Checked by what the rules do: the key unreadable, a wrong key refused, the right one
-        # let in, the commands readable
+        # Checked by what the rules do: without signing in, the key, the status and the commands
+        # unreadable; signed in, a wrong key refused, the right one let in, the commands readable
         url = 'https://x.firebaseio.com'
-        for statuses, ok in (([401, 401, 200, 200], True), ([200], False), ([401, 200], False),
-                             ([401, 401, 401], False), ([401, 401, 200, 401], False), ([0], False)):
-            with mock.patch.object(fb, 'http_status', side_effect=statuses) as st:
-                assert fb.rules_work(url, FLEET, KEY)[0] == ok, statuses
-        with mock.patch.object(fb, 'http_status', side_effect=[401, 401, 200, 200]) as st:
-            fb.rules_work(url, FLEET, KEY)
+        for statuses, ok in (([401, 401, 401, 401, 200, 200], True), ([200], False), ([401, 200], False),
+                             ([401, 401, 200], False), ([401, 401, 401, 200], False),
+                             ([401, 401, 401, 401, 401], False), ([401, 401, 401, 401, 200, 401], False),
+                             ([0], False)):
+            with mock.patch.object(fb, 'http_status', side_effect=statuses):
+                assert fb.rules_work(url, FLEET, KEY, 'TOK')[0] == ok, statuses
+        with mock.patch.object(fb, 'http_status', side_effect=[401, 401, 401, 401, 200, 200]) as st:
+            assert fb.rules_work(url, FLEET, KEY, 'TOK') == (True, '')
         asked = [c[0] for c in st.call_args_list]
         base = url + '/robots/' + FLEET
+        # Without the token: users let in may read these, nobody else
         assert asked[0] == (base + '/robot_key.json',)
-        assert asked[1][:2] == (base + '/power_system_status.json', 'PATCH') and asked[1][2]['robot_key'] != KEY
-        assert asked[2] == (base + '/power_system_status.json', 'PATCH', {'robot_key': KEY})
-        assert asked[3] == (base + '/power_system_requests.json',)
-        # With sign-in, the last check reads without the token, and must be refused
-        with mock.patch.object(fb, 'http_status', side_effect=[401, 401, 200, 200, 401]) as st:
-            assert fb.rules_work(url, FLEET, KEY, id_token='TOK') == (True, '')
-        # The key is checked without signing in (users let in may read it); the rest as the robot
-        assert st.call_args_list[0][0] == (base + '/robot_key.json',)
-        assert all(c[0][0].endswith('?auth=TOK') for c in st.call_args_list[1:4])
-        assert st.call_args_list[4][0] == (base + '/power_system_requests.json',)
-        with mock.patch.object(fb, 'http_status', side_effect=[401, 401, 200, 200, 200]):
-            ok, why = fb.rules_work(url, FLEET, KEY, id_token='TOK')  # Rules without sign-in
+        assert asked[1] == (base + '/power_system_status.json',)
+        assert asked[2] == (base + '/power_system_requests.json',)
+        # The rest as the robot
+        assert asked[3][:2] == (base + '/power_system_status.json?auth=TOK', 'PATCH') and \
+            asked[3][2]['robot_key'] != KEY
+        assert asked[4] == (base + '/power_system_status.json?auth=TOK', 'PATCH', {'robot_key': KEY})
+        assert asked[5] == (base + '/power_system_requests.json?auth=TOK',)
+        # Open reads (this tool's earlier rules) leak the key, which the commands carry
+        with mock.patch.object(fb, 'http_status', side_effect=[401, 200]):
+            ok, why = fb.rules_work(url, FLEET, KEY, 'TOK')
         assert not ok and 'without signing in' in why
 
     def test_sign_in(self):
@@ -699,34 +702,40 @@ def command(key, cid='c1'):
     return {'robot_key': key, 'action': 'sleep', 'id': cid, 'acknowledged': False, 'ts': {'.sv': 'timestamp'}}
 
 
-def make_db(base, sign_in):
-    assert request(base, 'PUT', '.settings/rules', fb.rules(sign_in), admin=True) == 200
-    assert request(base, 'PUT', '', {'robots': {F1: {'robot_key': K1}, F2: {'robot_key': K2}}}, admin=True) == 200
-    return base
-
-
 @pytest.fixture
 def db(emulator):
-    return make_db(emulator, sign_in=False)
-
-
-@pytest.fixture
-def db_sign_in(emulator):
-    return make_db(emulator, sign_in=True)
+    # UID1 is assigned to F1, as web teleop assigns operators; UID2 to F2
+    assert request(emulator, 'PUT', '.settings/rules', fb.rules(), admin=True) == 200
+    assert request(emulator, 'PUT', '', {'robots': {F1: {'robot_key': K1}, F2: {'robot_key': K2}},
+                                         'assignments': {'UID1': {'robots': {F1: True}},
+                                                         'UID2': {'robots': {F2: True}}}}, admin=True) == 200
+    return emulator
 
 
 class TestRulesInEmulator:
     def test_robot_and_app_with_the_key(self, db):
-        assert request(db, 'PUT', 'robots/%s/power_system_status' % F1, dict(STATUS, robot_key=K1)) == 200
-        assert request(db, 'PUT', 'robots/%s/power_system_requests/power_command' % F1, command(K1)) == 200
-        assert request(db, 'GET', 'robots/%s/power_system_requests/power_command' % F1) == 200
+        S = 'robots/%s/power_system_status' % F1
+        C = 'robots/%s/power_system_requests/power_command' % F1
+        assert request(db, 'PUT', S, dict(STATUS, robot_key=K1), uid='UID1') == 200
+        assert request(db, 'PUT', C, command(K1), uid='UID1') == 200
+        assert request(db, 'GET', C, uid='UID1') == 200
         # The robot marks the command, writing that field alone: the command carries the key
-        assert request(db, 'PUT', 'robots/%s/power_system_requests/power_command/acknowledged' % F1, True) == 200
+        assert request(db, 'PUT', C + '/acknowledged', True, uid='UID1') == 200
         ack = {'robot_key': K1, 'id': 'c1', 'action': 'sleep', 'result': 'done'}
-        assert request(db, 'PUT', 'robots/%s/power_system_requests/power_command_ack' % F1, ack) == 200
-        # Two robots, one database, each with its own key
-        assert request(db, 'PUT', 'robots/%s/power_system_status' % F2, dict(STATUS, robot_key=K2)) == 200
-        assert request(db, 'GET', 'robots/%s/power_system_status' % F1) == 200  # Reads are open
+        assert request(db, 'PUT', 'robots/%s/power_system_requests/power_command_ack' % F1, ack, uid='UID1') == 200
+        # Two robots, one database, each with its own key and users
+        assert request(db, 'PUT', 'robots/%s/power_system_status' % F2, dict(STATUS, robot_key=K2), uid='UID2') == 200
+        assert request(db, 'GET', S, uid='UID1') == 200
+
+    @pytest.mark.parametrize('path', ['robots/%s/power_system_status' % F1,
+                                      'robots/%s/power_system_requests' % F1,
+                                      'robots/%s/power_system_requests/power_command' % F1])
+    def test_reads_need_an_assigned_user(self, db, path):
+        # They carry the robot key: whoever could read them could write
+        assert request(db, 'GET', path) == 401                       # Not signed in
+        assert request(db, 'GET', path, uid='UID3') == 401           # Signed in, not assigned
+        assert request(db, 'GET', path, uid='UID2') == 401           # Assigned to another robot
+        assert request(db, 'GET', path, uid='UID1') == 200
 
     @pytest.mark.parametrize('path,data', [
         ('robots/%s/power_system_status' % F1, STATUS),                                # No key
@@ -739,47 +748,41 @@ class TestRulesInEmulator:
         ('robots/stretch-se4-9999/power_system_status', dict(STATUS, robot_key=K1)),   # A fleet without a key
     ])
     def test_writes_refused(self, db, path, data):
-        assert request(db, 'PUT', path, data) == 401
+        assert request(db, 'PUT', path, data, uid='UID1') == 401
 
-    @pytest.mark.parametrize('path', ['robots/%s/robot_key' % F1, 'robots/%s' % F1, 'robots', ''])
+    @pytest.mark.parametrize('path,data', [
+        ('robots/%s/power_system_status' % F1, dict(STATUS, robot_key=K1)),
+        ('robots/%s/power_system_requests/power_command' % F1, command(K1)),
+    ])
+    def test_key_alone_is_not_enough(self, db, path, data):
+        assert request(db, 'PUT', path, data) == 401                 # Not signed in
+        assert request(db, 'PUT', path, data, uid='UID3') == 401     # Signed in, not assigned
+        assert request(db, 'PUT', path, data, uid='UID2') == 401     # Assigned to another robot
+
+    @pytest.mark.parametrize('path', ['robots/%s/robot_key' % F1, 'robots/%s' % F1, 'robots', '', 'assignments'])
     def test_key_and_listing_unreadable(self, db, path):
         assert request(db, 'GET', path) == 401
         assert request(db, 'GET', path, uid='UID1') == 401
 
-    def test_sign_in(self, db_sign_in):
-        db = db_sign_in
-        # UID1 is assigned to F1, as web teleop assigns operators; UID2 is a user of the project, not assigned
-        assert request(db, 'PUT', 'assignments/UID1/robots/%s' % F1, True, admin=True) == 200
-        status = 'robots/%s/power_system_status' % F1
-        cmd_path = 'robots/%s/power_system_requests/power_command' % F1
-        assert request(db, 'GET', status) == 401                                    # Not signed in
-        assert request(db, 'GET', status, uid='UID2') == 401                        # Signed in, not assigned
-        assert request(db, 'GET', status, uid='UID1') == 200
-        assert request(db, 'GET', 'robots/%s/power_system_status' % F2, uid='UID1') == 401  # Not this robot
-        assert request(db, 'PUT', cmd_path, command(K1)) == 401
-        assert request(db, 'PUT', cmd_path, command(K1), uid='UID2') == 401
-        assert request(db, 'PUT', cmd_path, command(K1), uid='UID1') == 200
-        assert request(db, 'PUT', cmd_path, command(K2, 'c2'), uid='UID1') == 401  # Assigned, wrong key
-        assert request(db, 'GET', 'robots/%s/robot_key' % F1, uid='UID1') == 401
-        assert request(db, 'GET', 'assignments', uid='UID1') == 401
-        assert request(db, 'PUT', 'assignments/UID2/robots/%s' % F1, True, uid='UID2') == 401  # Can't assign oneself
+    def test_cant_assign_oneself(self, db):
+        assert request(db, 'PUT', 'assignments/UID3/robots/%s' % F1, True, uid='UID3') == 401
 
-    def test_sign_in_web_teleop_forms(self, db_sign_in):
-        db = db_sign_in
+    def test_web_teleop_forms(self, db):
         status = 'robots/%s/power_system_status' % F1
         # Web teleop's robot account for F1 (role robot, name F1)
         assert request(db, 'PUT', 'assignments/ROBOT1', {'role': 'robot', 'name': F1}, admin=True) == 200
         assert request(db, 'PUT', status, dict(STATUS, robot_key=K1), uid='ROBOT1') == 200
         assert request(db, 'PUT', 'robots/%s/power_system_status' % F2, dict(STATUS, robot_key=K2), uid='ROBOT1') == 401
         # An operator through web teleop's uids alias
-        assert request(db, 'PUT', 'uids/UID3', 'alice', admin=True) == 200
+        assert request(db, 'PUT', 'uids/UID4', 'alice', admin=True) == 200
         assert request(db, 'PUT', 'assignments/alice/robots/%s' % F1, True, admin=True) == 200
-        assert request(db, 'GET', status, uid='UID3') == 200
+        assert request(db, 'GET', status, uid='UID4') == 200
 
     def test_change_key(self, db):
+        S = 'robots/%s/power_system_status' % F1
         assert request(db, 'PUT', 'robots/%s/robot_key' % F1, 'N' * 32, admin=True) == 200  # In the console
-        assert request(db, 'PUT', 'robots/%s/power_system_status' % F1, dict(STATUS, robot_key=K1)) == 401
-        assert request(db, 'PUT', 'robots/%s/power_system_status' % F1, dict(STATUS, robot_key='N' * 32)) == 200
+        assert request(db, 'PUT', S, dict(STATUS, robot_key=K1), uid='UID1') == 401
+        assert request(db, 'PUT', S, dict(STATUS, robot_key='N' * 32), uid='UID1') == 200
 
     def test_merged_rules_work(self, emulator):
         # Someone's rules (shaped like web teleop's), with the robot rules merged in
@@ -788,9 +791,14 @@ class TestRulesInEmulator:
         merged, _ = fb.merge_rules(json.dumps(theirs))
         assert request(emulator, 'PUT', '.settings/rules', merged, admin=True) == 200
         assert request(emulator, 'PUT', 'robots/%s/robot_key' % F1, K1, admin=True) == 200
-        assert request(emulator, 'PUT', 'robots/%s/power_system_status' % F1, dict(STATUS, robot_key=K1)) == 200
-        assert request(emulator, 'PUT', 'robots/%s/power_system_status' % F1, dict(STATUS, robot_key=K2)) == 401
-        assert request(emulator, 'PUT', 'robots/%s/power_system_requests/power_command' % F1, command(K1)) == 200
+        assert request(emulator, 'PUT', 'assignments/UID1/robots/%s' % F1, True, admin=True) == 200
+        S = 'robots/%s/power_system_status' % F1
+        assert request(emulator, 'PUT', S, dict(STATUS, robot_key=K1), uid='UID1') == 200
+        assert request(emulator, 'PUT', S, dict(STATUS, robot_key=K1)) == 401  # The key alone
+        assert request(emulator, 'PUT', S, dict(STATUS, robot_key=K2), uid='UID1') == 401
+        assert request(emulator, 'PUT', 'robots/%s/power_system_requests/power_command' % F1, command(K1),
+                       uid='UID1') == 200
+        assert request(emulator, 'GET', S) == 401
         # Theirs still apply
         assert request(emulator, 'PUT', 'robots/%s/status' % F1, 'online') == 401
         assert request(emulator, 'PUT', 'robots/%s/status' % F1, 'online', uid='UID1') == 200
@@ -802,7 +810,7 @@ class TestRulesInEmulator:
         # tool's check must still pass for the robot's assigned user
         if not os.path.exists(TestRules.WEB_TELEOP_RULES):
             pytest.skip('stretch4_web_teleop is not checked out')
-        merged, _ = fb.merge_rules(open(TestRules.WEB_TELEOP_RULES).read(), sign_in=True)
+        merged, _ = fb.merge_rules(open(TestRules.WEB_TELEOP_RULES).read())
         assert request(emulator, 'PUT', '.settings/rules', merged, admin=True) == 200
         assert request(emulator, 'PUT', 'robots/%s/robot_key' % F1, K1, admin=True) == 200
         assert request(emulator, 'PUT', 'assignments/ROBOTUSER/robots/%s' % F1, True, admin=True) == 200

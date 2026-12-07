@@ -612,7 +612,8 @@ def print_firebase_connection(esp_fb):
         row('Database URL', esp_fb.get('url') or '-')
         row('Fleet ID', esp_fb.get('fleet_id') or '-')
         row('Robot key', esp_fb.get('robot_key') or '-')
-        row('Signs in as', esp_fb.get('user_email') or 'no one (robot key only)')
+        row('Signs in as', esp_fb.get('user_email') or 'no one: the database rules need a user (n or e)',
+            fg=None if esp_fb.get('user_email') else 'yellow')
     row('Last publish', age(f['last_publish_age_s']))
     if f['last_error']:
         row('Last error', '%d %s' % (f['last_error_code'], f['last_error']), fg='yellow')
@@ -655,8 +656,8 @@ def firebase_failure_hint(err):
 
 def connect_firebase(cfg, previous):
     """
-    Use cfg (url, fleet_id, robot_key, and api_key, user_email, user_password, empty for no
-    sign-in). Save it if Firebase comes up. Returns True on success.
+    Use cfg (url, fleet_id, robot_key, api_key, user_email, user_password). Save it if
+    Firebase comes up. Returns True on success.
     """
     fields = tuple(cfg.get(k) or '' for k in FIREBASE_FIELDS)
     try:
@@ -736,7 +737,7 @@ def ask_fleet_id(default=None):
 
 def ask_sign_in(known, project=None, api_key=None):
     """
-    The optional Firebase user: {'api_key', 'user_email', 'user_password'}, or None to cancel.
+    The Firebase user the robot signs in as: {'api_key', 'user_email', 'user_password'}, or None to cancel.
     project: the Firebase project, when known, for direct links. api_key: the project's Web
     API key when the CLI read it; else it is asked for (sign-in goes through Google's Identity
     Toolkit, which needs the key to know the project).
@@ -777,12 +778,12 @@ def cli_sign_in(project, known):
     return ask_sign_in(known, project, api_key)
 
 
-def print_rules(sign_in):
-    for line in Esp32Firebase.rules_json(sign_in).splitlines():
+def print_rules():
+    for line in Esp32Firebase.rules_json().splitlines():
         click.secho('       ' + line, fg='cyan')
 
 
-def setup_database_by_hand(fleet_id, robot_key, sign_in, default_url):
+def setup_database_by_hand(fleet_id, robot_key, default_url):
     """Walk the user through the console. Returns the database URL, or None."""
     header('Set up the database in the Firebase console')
     project = Esp32Firebase.default_project_id()
@@ -794,7 +795,7 @@ def setup_database_by_hand(fleet_id, robot_key, sign_in, default_url):
                '     rules, merge these into them instead: add the "robots" entry, or add\n'
                '     "power_system_status" and "power_system_requests" to an existing "robots" > "$fleetId".\n'
                '     Skip this if another robot set up this database already.\n')
-    print_rules(bool(sign_in))
+    print_rules()
     click.echo('\n  4. Data tab: add robots > %s > robot_key, with the value (in quotes), and nothing else.\n'
                '     If robot_key is there already with another value, apps may be using it: leave it, quit,\n'
                '     and use that key instead (e in the Firebase menu), or replace it knowing they stop working.'
@@ -844,12 +845,7 @@ def firebase_cli_sign_in_error(expired):
 
 
 def robot_sign_in(sign_in):
-    """
-    Sign in as the optional user, as the ESP32 does: (ID token, UID), (None, None) without
-    one, or False if refused.
-    """
-    if not sign_in:
-        return None, None
+    """Sign in as the robot's user, as the ESP32 does: (ID token, UID), or False if refused."""
     try:
         account = Esp32Firebase.sign_in_account(sign_in['api_key'], sign_in['user_email'], sign_in['user_password'])
         return account['idToken'], account['localId']
@@ -888,17 +884,16 @@ def check_rules_by_hand(url, fleet_id, robot_key, sign_in):
     if signed_in is False:
         return False
     id_token, uid = signed_in
-    if uid:
-        click.echo('  6. ', nl=False)
-        assignment_step(uid, fleet_id)
-        input('  Enter when it is added: ')
+    click.echo('  6. ', nl=False)
+    assignment_step(uid, fleet_id)
+    input('  Enter when it is added: ')
     while True:
         ok, why = wait_for_rules(url, fleet_id, robot_key, id_token, timeout=10.0)
         if ok:
             return True
         click.secho('  Not yet: %s. Check steps 3 and 4: the robot rules in force, and\n'
-                    '  robots/%s/robot_key = "%s"%s.' % (why, fleet_id, robot_key,
-                                                       ', and step 6, the assignment' if uid else ''), fg='yellow')
+                    '  robots/%s/robot_key = "%s", and step 6, the assignment.' % (why, fleet_id, robot_key),
+                    fg='yellow')
         if not confirm('Check again?', default=True):
             return False
 
@@ -912,7 +907,7 @@ def rules_backup_path(instance):
     return os.path.join(folder, 'firebase_rules_%s_%s.json' % (instance, time.strftime('%Y%m%d-%H%M%S')))
 
 
-def merge_into_rules(project, instance, url, fleet_id, robot_key, id_token, sign_in, source):
+def merge_into_rules(project, instance, url, fleet_id, robot_key, id_token, source):
     """
     The database has its own rules: keep them, and add the robot rules to them
     (Esp32Firebase.merge_rules), after a backup and the user's yes. Returns True once the
@@ -920,7 +915,7 @@ def merge_into_rules(project, instance, url, fleet_id, robot_key, id_token, sign
     """
     fb = Esp32Firebase
     try:
-        merged, changes = fb.merge_rules(source, sign_in)
+        merged, changes = fb.merge_rules(source)
     except ValueError as e:
         click.secho('  This database has its own rules, and they can\'t be merged automatically (%s).' % e,
                     fg='yellow')
@@ -989,7 +984,7 @@ def settle_robot_key(project, instance, fleet_id, robot_key):
 
 def settle_assignment(project, instance, uid, fleet_id, email):
     """
-    With sign-in: make sure the robot's user is assigned to the robot, adding the one key
+    Make sure the robot's user is assigned to the robot, adding the one key
     assignments/<uid>/robots/<fleet_id> = true if it isn't, after asking.
     """
     fb = Esp32Firebase
@@ -997,20 +992,20 @@ def settle_assignment(project, instance, uid, fleet_id, email):
     if path is None:
         click.secho('  %s is assigned to %s already.' % (email, fleet_id), fg='green')
         return
-    click.echo('  The rules with sign-in let in users assigned to the robot, as web teleop assigns them.\n'
+    click.echo('  The rules let in only users assigned to the robot, as web teleop assigns them.\n'
                '  %s isn\'t yet. This adds one key, %s = true; nothing else changes.' % (email, path))
     if confirm('Add it?', default=True):
         fb.set_true(project, instance, path)
         click.secho('  Added.', fg='green')
     else:
-        click.secho('  Not added: the robot can\'t use its data under the rules with sign-in until it is.',
+        click.secho('  Not added: the robot can\'t use its data until it is.',
                     fg='yellow')
 
 
-def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
+def setup_database_with_cli(fleet_id, robot_key, known):
     """
     With the Firebase CLI: pick or create a project, find its database, write the robot key,
-    take the user to sign in as (with the project's Web API key, if want_sign_in), and get
+    take the user to sign in as (with the project's Web API key), and get
     the rules in force (published over a new database's defaults, or merged by the user into
     rules that are there). It writes only what is missing (the robot key, the user's
     assignment, power_system_* data), and asks before replacing a key that is there.
@@ -1063,17 +1058,14 @@ def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
         robot_key = settle_robot_key(project, instance, fleet_id, robot_key)
         if robot_key is None:
             return BACK_TO_MENU
-        sign_in = None
-        if want_sign_in:
-            sign_in = cli_sign_in(project, known)
-            if sign_in is None:
-                return BACK_TO_MENU
+        sign_in = cli_sign_in(project, known)
+        if sign_in is None:
+            return BACK_TO_MENU
         signed_in = robot_sign_in(sign_in)
         if signed_in is False:
             return BACK_TO_MENU
         id_token, uid = signed_in
-        if uid:
-            settle_assignment(project, instance, uid, fleet_id, sign_in['user_email'])
+        settle_assignment(project, instance, uid, fleet_id, sign_in['user_email'])
         ok, why = fb.rules_work(url, fleet_id, robot_key, id_token)
         if ok:
             click.secho('  %s already has the robot rules.' % url, fg='green')
@@ -1081,21 +1073,20 @@ def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
         click.echo('  The rules %s has now don\'t do what the robot needs (%s).' % (url, why))
         source = fb.current_rules(project, instance)
         if fb.classify_rules(source) == 'other':
-            merged = merge_into_rules(project, instance, url, fleet_id, robot_key, id_token, bool(sign_in), source)
+            merged = merge_into_rules(project, instance, url, fleet_id, robot_key, id_token, source)
             if merged is None:
                 return None  # By hand: the steps say how to merge
             return (url, sign_in, robot_key) if merged else BACK_TO_MENU
-        click.echo('  It has %s rules: the robot rules%s replace them.'
-                   % ('a new database\'s default' if fb.classify_rules(source) == 'default' else 'this tool\'s earlier',
-                      ' with sign-in' if sign_in else ''))
-        if sign_in and fb.classify_rules(source) == 'ours':
+        click.echo('  It has %s rules: the robot rules replace them.'
+                   % ('a new database\'s default' if fb.classify_rules(source) == 'default' else 'this tool\'s earlier'))
+        if fb.classify_rules(source) == 'ours':
             # Rules cover the whole database: a robot here that doesn't sign in stops working
             click.secho('  With these rules, every robot on this database must sign in: one set up without a\n'
                         '  Firebase user stops publishing and taking commands until it is set up again with one.',
                         fg='yellow')
-        if not confirm('Publish the robot rules%s?' % (' with sign-in' if sign_in else ''), default=True):
+        if not confirm('Publish the robot rules?', default=True):
             return None
-        fb.deploy_rules(project, instance, fb.rules_json(bool(sign_in)))
+        fb.deploy_rules(project, instance, fb.rules_json())
         click.secho('  Rules published', fg='green')
         # Before the ESP32 tries them: its first connection would fail while the rules take effect
         ok, why = wait_for_rules(url, fleet_id, robot_key, id_token)
@@ -1117,9 +1108,9 @@ def print_app_settings(cfg):
     row('Database URL', cfg['url'], fg='cyan')
     row('Fleet ID', cfg['fleet_id'], fg='cyan')
     row('Robot key', cfg['robot_key'], fg='cyan')
-    if cfg.get('user_email'):
-        row('Sign in', 'as a user assigned to the robot', fg='cyan')
-    click.echo('  The robot\'s data is under robots/%s. Every command the app writes must carry this robot_key.\n'
+    row('Sign in', 'as a user assigned to the robot', fg='cyan')
+    click.echo('  The robot\'s data is under robots/%s. The app must sign in as a user assigned to the robot\n'
+               '  (assignments/<uid>/robots/<fleet ID> = true), and every command it writes must carry this robot_key.\n'
                '  To revoke the key, change robots/%s/robot_key in the Firebase console, then set the new\n'
                '  key on the robot (e) and in the app.' % (cfg['fleet_id'], cfg['fleet_id']))
 
@@ -1127,19 +1118,19 @@ def print_app_settings(cfg):
 def command_snippets(cfg):
     """
     curl and Python to sleep and wake the robot through its database, from cfg (the ESP32's
-    Firebase settings). Every command carries the robot key. With a user to sign in as, they
-    sign in first (the password left out).
+    Firebase settings). They sign in first, as a user assigned to the robot (the password
+    left out), and every command carries the robot key.
     """
     url = '%s/robots/%s' % (cfg['url'], cfg['fleet_id'])
-    sign_in = bool(cfg.get('user_email'))
-    sign_in_url = 'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=%s' % cfg.get('api_key')
-    curl = ['URL=%s' % url, 'KEY=%s' % cfg['robot_key']]
-    if sign_in:
-        curl += ['# Sign in as a user assigned to this robot (assignments/<uid>/robots/<fleet ID> = true)',
-                 'TOKEN=$(curl -s "%s" -H "Content-Type: application/json" \\' % sign_in_url,
-                 '  -d \'{"email": "%s", "password": "<password>", "returnSecureToken": true}\' \\' % cfg['user_email'],
-                 '  | python3 -c \'import json, sys; print(json.load(sys.stdin)["idToken"])\')']
-    auth = '?auth=$TOKEN' if sign_in else ''
+    email = cfg.get('user_email') or '<email>'
+    sign_in_url = 'https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=%s' % \
+        (cfg.get('api_key') or '<Web API key>')
+    curl = ['URL=%s' % url, 'KEY=%s' % cfg['robot_key'],
+            '# Sign in as a user assigned to this robot (assignments/<uid>/robots/<fleet ID> = true)',
+            'TOKEN=$(curl -s "%s" -H "Content-Type: application/json" \\' % sign_in_url,
+            '  -d \'{"email": "%s", "password": "<password>", "returnSecureToken": true}\' \\' % email,
+            '  | python3 -c \'import json, sys; print(json.load(sys.stdin)["idToken"])\')']
+    auth = '?auth=$TOKEN'
     for action in ('sleep', 'wake'):
         curl += ['', '# %s (a new id for every command)' % action.capitalize(),
                  'curl -X PUT "$URL/power_system_requests/power_command.json%s" \\' % auth,
@@ -1150,17 +1141,13 @@ def command_snippets(cfg):
              'curl "$URL/power_system_status.json%s"' % auth]
 
     py = ['import json', 'import time', 'import urllib.request', '', "URL = '%s'" % url,
-          "KEY = '%s'" % cfg['robot_key']]
-    if sign_in:
-        py += ['', '# Sign in as a user assigned to this robot (assignments/<uid>/robots/<fleet ID> = true)',
-               "req = urllib.request.Request('%s'," % sign_in_url,
-               "                             data=json.dumps({'email': '%s', 'password': '<password>',"
-               % cfg['user_email'],
-               "                                              'returnSecureToken': True}).encode(),",
-               "                             headers={'Content-Type': 'application/json'})",
-               "AUTH = '?auth=' + json.load(urllib.request.urlopen(req))['idToken']"]
-    else:
-        py += ["AUTH = ''"]
+          "KEY = '%s'" % cfg['robot_key'],
+          '', '# Sign in as a user assigned to this robot (assignments/<uid>/robots/<fleet ID> = true)',
+          "req = urllib.request.Request('%s'," % sign_in_url,
+          "                             data=json.dumps({'email': '%s', 'password': '<password>'," % email,
+          "                                              'returnSecureToken': True}).encode(),",
+          "                             headers={'Content-Type': 'application/json'})",
+          "AUTH = '?auth=' + json.load(urllib.request.urlopen(req))['idToken']"]
     py += ['', '', 'def get(path):',
            "    return json.load(urllib.request.urlopen(URL + '/' + path + '.json' + AUTH))",
            '', '',
@@ -1195,7 +1182,7 @@ def print_command_snippets(cfg):
 
 
 def setup_firebase(known, previous):
-    """Set up Firebase from scratch: fleet ID, robot key, optional sign-in, database, then connect. Returns True on success."""
+    """Set up Firebase from scratch: fleet ID, robot key, database, sign-in, then connect. Returns True on success."""
     fleet_id = known['fleet_id'] if known['fleet_id'] else ask_fleet_id()
     if not fleet_id:
         click.secho('  The fleet ID is needed ($HELLO_FLEET_ID is not set).', fg='red')
@@ -1208,18 +1195,15 @@ def setup_firebase(known, previous):
         robot_key = generate_robot_key()
         click.secho('  New robot key made.', fg='green')
 
-    click.echo('  Writes need the robot key. Signing in as a Firebase user as well is optional: it also\n'
-               '  keeps people who aren\'t signed in from reading the robot\'s data.')
-    # Only whether, here: the user and the project's Web API key are taken once the project is known
-    want_sign_in = confirm('Also sign in as a Firebase user? This is optional, prevents unauthenticated reads, and '
-                           'requires extra setup in Firebase Console. Note: Writes are already secured by the robot '
-                           'key without auth.', default=False)
+    click.echo('  The robot signs in as a Firebase user assigned to it: the database rules let only such\n'
+               '  users read the robot\'s data (which carries the robot key), and writes also need the key.\n'
+               '  The user, and the project\'s Web API key, are asked for once the project is known.')
 
     url, sign_in = None, None
     if Esp32Firebase.cli_path():
         if confirm('The Firebase CLI is installed. Use it to set up the database (pick or create a project, '
                    'write the robot key, get the rules in force)? It must be logged in (firebase login)', default=True):
-            done = setup_database_with_cli(fleet_id, robot_key, want_sign_in, known)
+            done = setup_database_with_cli(fleet_id, robot_key, known)
             if done == BACK_TO_MENU:
                 return False
             if done is None:
@@ -1231,18 +1215,16 @@ def setup_firebase(known, previous):
         if not confirm('Set up the database by hand in the Firebase console instead?', default=False):
             return False
     if url is None:
-        url = setup_database_by_hand(fleet_id, robot_key, want_sign_in, known['url'])
+        url = setup_database_by_hand(fleet_id, robot_key, known['url'])
         if url is None:
             return False
-        if want_sign_in:
-            sign_in = ask_sign_in(known)
-            if sign_in is None:
-                return False
+        sign_in = ask_sign_in(known)
+        if sign_in is None:
+            return False
         if not check_rules_by_hand(url, fleet_id, robot_key, sign_in):
             return False
 
-    cfg = dict(url=url, fleet_id=fleet_id, robot_key=robot_key,
-               **{k: (sign_in or {}).get(k, '') for k in SIGN_IN_FIELDS})
+    cfg = dict(url=url, fleet_id=fleet_id, robot_key=robot_key, **{k: sign_in[k] for k in SIGN_IN_FIELDS})
     if connect_firebase(cfg, previous):
         print_app_settings(cfg)
         return True
@@ -1250,7 +1232,7 @@ def setup_firebase(known, previous):
 
 
 def enter_firebase(known, previous):
-    """Use a database set up already: its URL, the fleet ID and the robot key. Returns True on success."""
+    """Use a database set up already: its URL, the fleet ID, the robot key and the user. Returns True on success."""
     click.echo('  Press Enter to keep a value in [brackets].')
     url = ask_database_url(known['url'])
     fleet_id = ask_fleet_id(known['fleet_id'])
@@ -1258,12 +1240,14 @@ def enter_firebase(known, previous):
     if not url or not fleet_id or not robot_key:
         click.secho('  The database URL, the fleet ID and the robot key are needed.', fg='red')
         return False
-    cfg = {'url': url, 'fleet_id': fleet_id, 'robot_key': robot_key, 'api_key': '', 'user_email': '',
-           'user_password': ''}
-    if confirm('Sign in as a Firebase user as well?', default=bool(known['user_email'])):
-        cfg['api_key'] = ask('Web API key', known['api_key'], secret=True)
-        cfg['user_email'] = ask('User email', known['user_email'])
-        cfg['user_password'] = ask('User password', known['user_password'], secret=True)
+    click.echo('  The robot signs in as a Firebase user assigned to it (assignments/<uid>/robots/<fleet ID> = true).')
+    cfg = {'url': url, 'fleet_id': fleet_id, 'robot_key': robot_key,
+           'api_key': ask('Web API key', known['api_key'], secret=True),
+           'user_email': ask('User email', known['user_email']),
+           'user_password': ask('User password', known['user_password'], secret=True)}
+    if not cfg['api_key'] or not cfg['user_email'] or not cfg['user_password']:
+        click.secho('  The Web API key, the email and the password are needed.', fg='red')
+        return False
     return connect_firebase(cfg, previous)
 
 
@@ -1287,7 +1271,7 @@ def config_firebase():
         click.echo('  n: set up Firebase (makes a robot key, and sets up the database%s)'
                    % (' with the Firebase CLI' if Esp32Firebase.cli_path() else
                       '; installing the Firebase CLI first is recommended'))
-        click.echo('  e: enter the settings (a database set up already, the fleet ID and the robot key)')
+        click.echo('  e: enter the settings (a database set up already, the fleet ID, the robot key and the user)')
         if previous:
             click.echo('  a: show what the app needs (database URL, fleet ID and robot key)\n'
                        '  c: commands to sleep and wake the robot (curl and Python)')
@@ -1310,9 +1294,8 @@ def config_firebase():
         elif k == 'a' and previous:
             print_app_settings(previous)
         elif k == 'p':
-            sign_in = bool(previous and previous.get('user_email'))
-            header('Database rules%s' % (' (with sign-in)' if sign_in else ''))
-            click.echo(Esp32Firebase.rules_json(sign_in))
+            header('Database rules')
+            click.echo(Esp32Firebase.rules_json())
             click.echo('  Over a new database\'s default rules, publish these as they are. If the database has\n'
                        '  other rules, merge these into them.')
         elif k == 'r':
