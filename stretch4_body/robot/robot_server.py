@@ -3,7 +3,7 @@ from stretch4_body.core.device import Device
 import time
 import stretch4_body.core.hello_utils as hello_utils
 from stretch4_body.robot.robot_core import RobotCore
-from stretch4_body.core.client_server import StretchBodyServer
+from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, StretchBodyServer
 from stretch4_body.behavior.safe_motions.safe_motion_manager import SafeMotionManager
 from stretch4_body.behavior.sentries.sentry_manager import SentryManager
 from stretch4_body.behavior.routines.routine_manager import RoutineManager
@@ -11,6 +11,7 @@ from stretch4_body.subsystem.line_sensor.line_sensor_loop import LineSensorLoop
 from stretch4_body.subsystem.power_periph import PowerPeriphDefn
 from stretch4_body.utils.freeable_file_lock import FreeableFileLock
 
+import json
 import logging
 import importlib
 from colorama import Fore, Back, Style, init
@@ -133,7 +134,55 @@ class RobotServer(RobotCore):
     def unpause_sentry(self, sentry_name):
         self.sentry_manager.unpause([sentry_name])
 
-    def _cb_admin_dispatch(self,message):
+    def get_firmware_info(self) -> dict[str, dict]:
+        """
+        Report the firmware of every board this server owns, as read at startup.
+
+        Covers the lift and arm steppers, the omni wheel steppers and the power board.
+        Boards that failed to start, or never reported their board info, are left out.
+        The ESP32 and PixArt J3 are not owned by the server and never appear here.
+
+        Returns:
+            A mapping from device name (e.g. 'hello-motor-lift') to a dict with
+            'board_info' (the board's board_info dict) and 'supported_protocols' (the
+            firmware protocols this stretch4_body can talk to).
+        """
+        devices = {}
+        for name in ('lift', 'arm'):
+            joint = self.get_subsystem(name)
+            if joint is not None:
+                devices[joint.motor.name] = joint.motor
+        omnibase = self.get_subsystem('omnibase')
+        if omnibase is not None:
+            for wheel in omnibase.wheels:
+                devices[wheel.name] = wheel
+        power_periph = self.get_subsystem('power_periph')
+        if power_periph is not None:
+            devices['hello-power-periph'] = power_periph
+
+        info = {}
+        for device_name, device in devices.items():
+            if not getattr(device, 'hw_valid', False) or device.board_info.get('firmware_version') is None:
+                continue
+            info[device_name] = {
+                'board_info': dict(device.board_info),
+                'supported_protocols': list(getattr(device, '_supported_protocols', {}).keys()),
+            }
+        return info
+
+    def _cb_admin_dispatch(self, message: bytes) -> bytes | None:
+        """
+        Act on one admin request from a client.
+
+        Args:
+            message: The raw admin request, e.g. b"ping" or b"firmware_info".
+
+        Returns:
+            The reply payload for a query (firmware_info returns JSON), the message itself
+            for a handled command, or None when the message is not recognized.
+        """
+        if message == ADMIN_FIRMWARE_INFO:
+            return json.dumps(self.get_firmware_info()).encode('utf-8')
 
         if message == b"ping":
             print("RobotServer PING!")

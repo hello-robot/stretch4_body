@@ -16,6 +16,10 @@ SERVER_ZMQ_SOCKET_DIR = "/tmp/stretch_zmq"
 PORT_ADMIN = f"{SERVER_ZMQ_SOCKET_DIR}/port_admin"
 PORT_COMMAND = f"{SERVER_ZMQ_SOCKET_DIR}/port_command"
 PORT_STATUS = f"{SERVER_ZMQ_SOCKET_DIR}/port_status"
+
+# Admin query answered with a JSON map of the server's board firmware. Servers that
+# predate it echo the request back unchanged.
+ADMIN_FIRMWARE_INFO = b"firmware_info"
 LEASE_TIMEOUT = 1.1 # Writers at >=1hz (0.909hz actually) keep control
 
 
@@ -194,12 +198,27 @@ class StretchBodyServer:
         cmd_dict = message['cmd_dict']
         result = cb_dispatch(cmd_dict) # result(arr) is the ids of the commands that got dispatched to hardware
 
-    def dispatch_admin_messages(self,cb_dispatch):
+    def dispatch_admin_messages(self, cb_dispatch) -> None:
+        """
+        Handle every pending admin request and send one reply to each.
+
+        A callback that returns bytes answers the request with that payload, which is how
+        queries such as firmware_info return data. Any other return value acks the request
+        by echoing the message back, so a client can tell an unsupported query (its own
+        message comes back) from an answered one.
+
+        Args:
+            cb_dispatch: Called with each raw admin message. Returns the reply payload as
+                bytes, or None to echo the message.
+
+        Returns:
+            None.
+        """
         while True:
             try:
                 message = self.socket_admin.recv(flags=zmq.NOBLOCK)
-                cb_dispatch(message)
-                self.socket_admin.send_string(message.decode('utf-8')) #send str back as an ack
+                reply = cb_dispatch(message)
+                self.socket_admin.send(reply if isinstance(reply, bytes) else message)
             except zmq.Again:
                 break
 

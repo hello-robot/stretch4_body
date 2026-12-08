@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import json
 import time
 from functools import partial
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, require_connection
 from stretch4_body.core.feetech.feetech_SM_hello import FeetechSMHelloStatus
 from stretch4_body.core.hello_utils import rad_to_deg
 from stretch4_body.core.prismatic_joint import PrismaticJointStatus
@@ -112,6 +114,36 @@ class RobotClient(SubsystemClient):
     def __exit__(self, exc_type, exc, tb):
         if self.is_server_active():
             self.stop()
+
+    @require_connection
+    def get_firmware_info(self, timeout: float = 3.0) -> dict[str, dict] | None:
+        """
+        Ask the server for the firmware of the boards it owns, without stopping it.
+
+        Covers the lift, arm, omni wheel and power board firmware. The ESP32 and PixArt J3
+        are not owned by the server; query the ESP32 directly with
+        stretch4_body.subsystem.esp32.Esp32.
+
+        Args:
+            timeout: Seconds to wait for the server's reply.
+
+        Returns:
+            A mapping from device name (e.g. 'hello-power-periph') to a dict with
+            'board_info' and 'supported_protocols', or None if the server did not answer
+            or predates this query.
+        """
+        reply = self.client.do_send_recv_admin_str(ADMIN_FIRMWARE_INFO, timeout=timeout)
+        if reply is None:
+            # A REQ socket that missed its reply can't send again; reconnect it
+            self.client._connect_admin_socket()
+            return None
+        if reply == ADMIN_FIRMWARE_INFO:
+            return None  # Older server: echoed the unknown request back
+        try:
+            return json.loads(reply.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.logger.warning('Server sent an unreadable firmware_info reply.')
+            return None
 
     def home(self, do_push=True,wait_on_completion=True,timeout=60, do_pull=True):
         """
@@ -1637,132 +1669,11 @@ class EndOfArmClient(SubsystemClient):
 # #####################################################################
 
 if __name__ == '__main__':
-    if 1:
-        r = RobotClient()
-        if r.startup():
-            ts=time.time()
-            for i in range(1000):
-                r.pull_status()
-                print(i)
-                # print('-------------%d--------------'%r.status['server']['status_id'])
-                # print(r.status['server'])
-                #time.sleep(0.1)
-            print('RATE',1000/(time.time()-ts))
-            r.stop()
-    if 0:
-        r = RobotClient()
-        if r.startup():
-            for i in range(1000):
-                r.pull_status()
-                for j in r.end_of_arm.joints:
-                    print(r.end_of_arm.status[j]['pos'])
-                    r.end_of_arm.move_to(j,-0.1)
-                r.push_command()
-                for j in r.end_of_arm.joints:
-                    print(r.end_of_arm.status[j]['pos'])
-                    r.end_of_arm.move_to(j, 0.1)
-                r.push_command()
-                time.sleep(.02)
-            r.stop()
-
-    if 0:
-        e=EndOfArmClient()
-        e.startup()
-        e.pull_status()
-        print(e.status)
-        e.stop()
-
-    if 0:
-        r = RobotClient()
-        if r.startup():
-            r.power_periph.trigger_beep()
-            for i in range(100):
-                print('Voltage CPU',r.status['power_periph']['voltage_cpu'])
-                time.sleep(.01)
-            r.stop()
-    # if 1:
-    #     r = RobotClient()
-    #     if r.startup():
-    #         r.power_periph.trigger_beep()
-    #         r.push_command()
-    #         r.stop()
-    if 0:
-        r = RobotClient()
-        if r.startup():
-            ts=time.time()
-            try:
-                while(True): #time.time()-ts<3.0):
-                    #print('----------',time.time()-ts,'--------')
-                    # s=r.pull_status()
-                    # sa = r.pull_status_aux()
-                    s=r.status
-                    print('RobotServer : Runtime %.8f (s) | Rate %.2f (Hz): '%(s['control_loop']['execution_time_s'],s['control_loop']['curr_rate_hz']))
-                    #print(r.power_periph.status)
-                    #r.worker_thread.stats.pretty_print()
-                    time.sleep(0.1)
-            except KeyboardInterrupt:
-                pass
-            r.stop()
-        #r.shutdown_server()
-        # print('RobotServer state: ', r.get_server_state())
-        # time.sleep(0.5)
-
-        #r.stop()
-    if 0:
-        r = RobotClient()
-        if r.startup():
-            if 0:
-                print('Control loop state: ',r.get_control_loop_state())
-                time.sleep(0.5)
-                r.pause_control_loop()
-                print('Control loop state: ', r.get_control_loop_state())
-                time.sleep(0.5)
-                r.unpause_control_loop()
-                print('Control loop state: ', r.get_control_loop_state())
-                time.sleep(0.5)
-            ts=time.time()
-            try:
-                while(True): #time.time()-ts<3.0):
-                    #print('----------',time.time()-ts,'--------')
-                    s=r.pull_status()
-                    sa = r.pull_status_aux()
-                    print('S',s)
-                    if s is not None:
-                        print('RobotServer : Runtime %.2f (s) | Rate %.2f (Hz): ' % (s['control_loop']['loop_clock'], s['control_loop']['loop_rate_actual']))
-                    else:
-                        time.sleep(0.1)
-            except:
-                pass
-        #r.shutdown_server()
-        # print('RobotServer state: ', r.get_server_state())
-        # time.sleep(0.5)
-
-        #r.stop()
-
-    if 0:
-        r = RobotDirectClient()
-        r.startup()
-        time.sleep(1.0)
-        r.power_periph.trigger_beep()
-        r.push_command()
-        #time.sleep(1.0)
-        s=r.get_status()
-        print(s['line_sensors'])
-        # r.pause_server()
-        # time.sleep(2.0)
-        # r.unpause_server()
-        # time.sleep(2.0)
+    r = RobotClient()
+    if r.startup():
+        ts=time.time()
+        for i in range(1000):
+            r.pull_status()
+            print(i)
+        print('RATE',1000/(time.time()-ts))
         r.stop()
-
-    #
-    # cmd={'power_periph':[['STREAM_set_buzzer_on']]}
-    #
-    # s.push_command(cmd)
-    # time.sleep(1.0)
-    # cmd = {'power_periph': [['STREAM_set_buzzer_off']]}
-    # s.push_command(cmd)
-    # for i in range(100):
-    #     status=s.pull_status()
-    #     print(status)
-    #     time.sleep(.01)
-    # s.stop()
