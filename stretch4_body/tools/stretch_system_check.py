@@ -1597,13 +1597,27 @@ def _check_lidar_ptc(ip):
     These settings are advisory: a deviation is worth flagging but does not fail the sensor check,
     unlike the lidar being unreachable.
     """
+    import socket
     from stretch4_pyhesai_wrapper.ptc_client import (
         FILTER_NAMES, FILTER_STRONG,
         PTP_LOCK_OFFSET_US, PTP_STATUS_LOCKED, PTP_STATUS_NAMES,
         RETURN_MODE_LAST_AND_STRONGEST, RETURN_MODE_NAMES,
-        get_lidar_ptp_status, get_point_cloud_config,
+        get_destination, get_lidar_ptp_status, get_point_cloud_config,
         get_ptp_lock_offset_us, get_return_mode,
     )
+
+    dest_val, err = _ptc_call(get_destination, ip)
+    if err:
+        print_warn(f'Destination query failed: {err}')
+    else:
+        dest_ip, dest_port = dest_val
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((ip, dest_port))
+            host_ip = s.getsockname()[0]
+        if dest_ip in ('255.255.255.255', host_ip):
+            print_result(True, f'Destination = {dest_ip}:{dest_port}')
+        else:
+            print_warn(f'Destination = {dest_ip}:{dest_port}  (expected: 255.255.255.255 or {host_ip})')
 
     mode_val, err = _ptc_call(get_return_mode, ip)
     if err:
