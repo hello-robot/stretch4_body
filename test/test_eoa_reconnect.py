@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
 """
 Hardware-free tests for reconnecting end of arm servos that went offline (eg. a tool swapped over the
-quick connect), and for homing only the joints that need it afterwards.
+quick connect).
 """
 import time
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from stretch4_body.core.feetech import feetech_SM_chain
 from stretch4_body.core.feetech.feetech_SM_chain import FeetechSMChain
 from stretch4_body.core.feetech.feetech_SM_servo import FeetechCommError
-from stretch4_body.subsystem.end_of_arm import end_of_arm
-from stretch4_body.subsystem.end_of_arm.end_of_arm import EndOfArm
 from stretch4_body.subsystem.end_of_arm.wrist_yaw import WristYaw
 
 
@@ -184,62 +180,3 @@ def test_servo_mark_offline_and_reconnect():
     with patch.object(servo, 'startup', side_effect=FeetechCommError('lost mid-startup')):
         assert not servo.reconnect()
     assert not servo.hw_valid
-
-
-@pytest.fixture(autouse=True)
-def no_homing_sleep():
-    with patch.object(end_of_arm.time, 'sleep'):
-        yield
-
-
-def make_eoa(uncalibrated):
-    eoa = EndOfArm.__new__(EndOfArm)
-    eoa.name = 'eoa_wrist_dw4_tool_sg4'
-    eoa.logger = MagicMock()
-    eoa.status = {}
-    eoa.cancel_homing_event = MagicMock()
-    eoa.cancel_homing_event.is_set.return_value = False
-    eoa.params = {}
-    eoa.motors = {j: FakeServo(j) for j in ('wrist_pitch', 'wrist_roll', 'wrist_yaw', 'stretch_gripper')}
-    for j in uncalibrated:
-        eoa.motors[j].status['pos_calibrated'] = False
-    return eoa
-
-
-def n_homed(eoa):
-    return {j: m.n_homed for j, m in eoa.motors.items()}
-
-
-def test_home_only_unhomed_gripper():
-    eoa = make_eoa(['stretch_gripper'])
-    assert eoa.home(only_unhomed=True)
-    assert n_homed(eoa) == {'wrist_pitch': 0, 'wrist_roll': 0, 'wrist_yaw': 0, 'stretch_gripper': 1}
-
-
-def test_home_only_unhomed_wrist_homes_wrist_as_unit():
-    eoa = make_eoa(['wrist_roll'])
-    assert eoa.home(only_unhomed=True)
-    assert n_homed(eoa) == {'wrist_pitch': 1, 'wrist_roll': 1, 'wrist_yaw': 1, 'stretch_gripper': 0}
-
-
-def test_home_all():
-    eoa = make_eoa([])
-    assert eoa.home()
-    assert n_homed(eoa) == {'wrist_pitch': 1, 'wrist_roll': 1, 'wrist_yaw': 1, 'stretch_gripper': 1}
-
-
-def test_home_unhomed_falls_back_for_user_tools():
-    class UserTool(EndOfArm):
-        def home(self, wait_on_completion=True):
-            self.homed_with = {'wait_on_completion': wait_on_completion}
-    class UserToolPartial(EndOfArm):
-        def home(self, wait_on_completion=True, only_unhomed=False):
-            self.homed_with = {'wait_on_completion': wait_on_completion, 'only_unhomed': only_unhomed}
-
-    tool = UserTool.__new__(UserTool)
-    tool.home_unhomed(wait_on_completion=False)
-    assert tool.homed_with == {'wait_on_completion': False}
-
-    tool = UserToolPartial.__new__(UserToolPartial)
-    tool.home_unhomed(wait_on_completion=False)
-    assert tool.homed_with == {'wait_on_completion': False, 'only_unhomed': True}
