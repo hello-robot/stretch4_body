@@ -77,6 +77,8 @@ For an in-depth understanding of how specific parts of the system are designed, 
 
  *Note: The C++ shared libraries for `transport` and `SCSerial` will compile automatically via Meson during the `pip install`.*
 
+ `pip3 install -e .` is the supported editable install command. An editable install rebuilds the C++ libraries on import, so `meson` and `ninja` (installed as dependencies) must stay on your `PATH`.
+
  If you want to install the object detection dependencies:
 
  ```bash
