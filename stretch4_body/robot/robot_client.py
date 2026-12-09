@@ -554,13 +554,13 @@ class PowerPeriphClient(SubsystemClient):
         Returns
         -------
         bool
-            True if the server acknowledged the request. False if it could not be delivered.
+            True if the server answered that it triggered the run-stop. False if it did not.
         """
         self._queue_command(subsystem="power_periph", command="trigger_runstop")
         # A command can be refused by another client's lease or replaced by a newer command, so also ask on the admin socket
         delivered = self.client.trigger_runstop()
         if not delivered:
-            self.logger.error('Run-stop request was not acknowledged by the Stretch Body Server.')
+            self.logger.error('The Stretch Body Server did not confirm the run-stop request.')
         return delivered
 
     def is_runstopped(self):

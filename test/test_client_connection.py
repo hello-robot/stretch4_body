@@ -471,7 +471,9 @@ class RunstopServer:
 
     def wait_cycles(self, n):
         target = self.cycles + n
+        deadline = time.monotonic() + 5.0
         while self.cycles < target:
+            assert time.monotonic() < deadline, "The test server stopped cycling"
             time.sleep(0.001)
 
     def stop(self):
@@ -510,7 +512,9 @@ def test_runstop_reaches_the_server_while_another_client_holds_the_lease(runstop
     r = RobotClient(client_id="runstop_client")
     try:
         assert r.startup(verbose=False) is True
+        deadline = time.monotonic() + 5.0
         while runstop_server.server.lease_holder_id != "lease_holder":
+            assert time.monotonic() < deadline, "The lease holder never got the lease"
             time.sleep(0.01)
 
         acted_on = 0
@@ -579,6 +583,32 @@ def test_runstop_that_cannot_be_delivered_is_reported_within_a_second(runstop_se
         before = runstop_server.runstops
         assert r.trigger_runstop() is True
         assert runstop_server.runstops > before
+    finally:
+        r.stop()
+
+
+def test_runstop_that_the_server_did_not_act_on_is_reported(runstop_server):
+    """
+    A server that answers but does not trigger the run-stop (it is paused, or has no
+    power board) must not be reported as a delivered run-stop.
+    """
+    from stretch4_body.robot.robot_server import LOOP_STATE_PAUSED, LOOP_STATE_RUNNING
+
+    r = RobotClient(client_id="runstop_client")
+    try:
+        assert r.startup(verbose=False) is True
+
+        runstop_server.robot.state = LOOP_STATE_PAUSED
+        assert r.trigger_runstop() is False
+        runstop_server.robot.state = LOOP_STATE_RUNNING
+
+        power_periph = runstop_server.robot.subsystems.pop('power_periph')
+        assert r.trigger_runstop() is False
+        runstop_server.robot.subsystems['power_periph'] = power_periph
+
+        assert runstop_server.runstops == 0
+        assert r.trigger_runstop() is True
+        assert runstop_server.runstops == 1
     finally:
         r.stop()
 

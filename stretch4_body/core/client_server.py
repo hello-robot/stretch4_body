@@ -17,6 +17,7 @@ PORT_ADMIN = f"{SERVER_ZMQ_SOCKET_DIR}/port_admin"
 PORT_COMMAND = f"{SERVER_ZMQ_SOCKET_DIR}/port_command"
 PORT_STATUS = f"{SERVER_ZMQ_SOCKET_DIR}/port_status"
 LEASE_TIMEOUT = 1.1 # Writers at >=1hz (0.909hz actually) keep control
+RUNSTOP_TRIGGERED_ACK = b"runstop_triggered" # Admin answer to b"trigger_runstop" when the server triggered the run-stop
 
 
 class NotConnectedError(Exception):
@@ -198,8 +199,11 @@ class StretchBodyServer:
         while True:
             try:
                 message = self.socket_admin.recv(flags=zmq.NOBLOCK)
-                cb_dispatch(message)
-                self.socket_admin.send_string(message.decode('utf-8')) #send str back as an ack
+                reply = cb_dispatch(message)
+                if isinstance(reply, bytes) and reply != message:
+                    self.socket_admin.send(reply) # the dispatcher's own answer
+                else:
+                    self.socket_admin.send_string(message.decode('utf-8')) #send str back as an ack
             except zmq.Again:
                 break
 
@@ -258,16 +262,16 @@ class StretchBodyClient:
     def trigger_runstop(self, timeout=0.9):
         """
         Ask the server for the run-stop on the admin socket, which has no command lease and
-        keeps every message. Returns True if the server acknowledged it within `timeout` seconds.
+        keeps every message. Returns True if the server answered within `timeout` seconds that
+        it triggered the run-stop. A server that only echoes the request did not act on it.
         """
         if not self.connected:
             return False
         ack = self._do_send_recv_admin_str(b"trigger_runstop", timeout=timeout)
-        if ack != b"trigger_runstop":
+        if ack is None:
             # A REQ socket with an unanswered request can't send again, so start fresh for the next request
             self._connect_admin_socket()
-            return False
-        return True
+        return ack == RUNSTOP_TRIGGERED_ACK
 
     def client_id(self): 
         pid = os.getpid()

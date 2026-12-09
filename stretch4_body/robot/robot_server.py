@@ -3,7 +3,7 @@ from stretch4_body.core.device import Device
 import time
 import stretch4_body.core.hello_utils as hello_utils
 from stretch4_body.robot.robot_core import RobotCore
-from stretch4_body.core.client_server import StretchBodyServer
+from stretch4_body.core.client_server import StretchBodyServer, RUNSTOP_TRIGGERED_ACK
 from stretch4_body.behavior.safe_motions.safe_motion_manager import SafeMotionManager
 from stretch4_body.behavior.sentries.sentry_manager import SentryManager
 from stretch4_body.behavior.routines.routine_manager import RoutineManager
@@ -162,7 +162,8 @@ class RobotServer(RobotCore):
             self.logger.warning('RobotServer RUNSTOP requested on the admin socket!')
             if self.get_subsystem('power_periph') is not None:
                 self.power_periph.trigger_runstop()
-            return message
+                return RUNSTOP_TRIGGERED_ACK
+            return None
 
         if message == b"free_up_control":
             lock = FreeableFileLock('pusher_client')
