@@ -31,6 +31,7 @@ def _cb_end_of_arm_unpause(eoa):
 def _cb_end_of_arm_loop_step(eoa, q_cmd_in, status_out):
     eoa.pull_status()
     status_out.update(eoa.status)
+    status_out['offline_ids'] = [eoa.motors[m].params['id'] for m in eoa.offline_motors] # See SentryToolSwap
     while q_cmd_in.qsize():
         try:
             cmd=q_cmd_in.get_nowait()
