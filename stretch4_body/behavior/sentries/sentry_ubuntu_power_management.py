@@ -75,20 +75,29 @@ class SentryUbuntuPowerManagement(Sentry):
             self.watcher_process.start()
 
     def do_startup_check(self):
+        """Returns False if powerprofilesctl cannot be used, so there is nothing to watch."""
         output = get_ubuntu_power_mode()
 
+        if output is None:
+            self.logger.warning(
+                "'powerprofilesctl get' is missing or failed, so the Ubuntu Power Management Mode "
+                f"will not be kept at {self.power_profile}. Install the power-profiles-daemon package to enable this."
+            )
+            return False
+
         if output == self.power_profile:
-            return 
+            return True
 
         self.logger.warning(
             f"Changing Ubuntu Power Management Mode from {output} to {self.power_profile}"
         )
         if not set_power_profile(self.power_profile, logger=self.logger):
             raise RuntimeError(f"Failed to set Ubuntu Power Management Mode to {self.power_profile}, please do this manually before starting Stretch Body Server.")
+        return True
 
     def startup(self):
-        self.do_startup_check()
-        self.unpause()
+        if self.do_startup_check():
+            self.unpause()
         return super().startup()
 
     def step(self):
@@ -102,7 +111,7 @@ def watcher_subprocess_step(instance:SentryUbuntuPowerManagement, cmd_in, status
 
     output = get_ubuntu_power_mode()
 
-    if output != instance.power_profile:
+    if output is not None and output != instance.power_profile:
         instance.logger.warning(
             f"Changing Ubuntu Power Management Mode from {output} to {instance.power_profile}"
         )
@@ -116,7 +125,11 @@ def watcher_subprocess_step(instance:SentryUbuntuPowerManagement, cmd_in, status
 
 
 def get_ubuntu_power_mode():
-    output = subprocess.check_output(["powerprofilesctl", "get"], text=True).strip()
+    """Returns the current power profile, or None if powerprofilesctl is missing or fails."""
+    try:
+        output = subprocess.check_output(["powerprofilesctl", "get"], text=True).strip()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return None
 
     return output
 
