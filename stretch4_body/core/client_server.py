@@ -255,6 +255,20 @@ class StretchBodyClient:
         ack = self._do_send_recv_admin_str(b"free_up_control", timeout=3.0)
         self._server_connected = (ack == b"free_up_control")
     
+    def trigger_runstop(self, timeout=0.9):
+        """
+        Ask the server for the run-stop on the admin socket, which has no command lease and
+        keeps every message. Returns True if the server acknowledged it within `timeout` seconds.
+        """
+        if not self.connected:
+            return False
+        ack = self._do_send_recv_admin_str(b"trigger_runstop", timeout=timeout)
+        if ack != b"trigger_runstop":
+            # A REQ socket with an unanswered request can't send again, so start fresh for the next request
+            self._connect_admin_socket()
+            return False
+        return True
+
     def client_id(self): 
         pid = os.getpid()
         pname = psutil.Process(pid).name()

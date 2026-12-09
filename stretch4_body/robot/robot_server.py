@@ -158,6 +158,12 @@ class RobotServer(RobotCore):
                 self.unpause_transport()
             return message
 
+        if message == b"trigger_runstop" and self.state == LOOP_STATE_RUNNING:
+            self.logger.warning('RobotServer RUNSTOP requested on the admin socket!')
+            if self.get_subsystem('power_periph') is not None:
+                self.power_periph.trigger_runstop()
+            return message
+
         if message == b"free_up_control":
             lock = FreeableFileLock('pusher_client')
             lock.free()

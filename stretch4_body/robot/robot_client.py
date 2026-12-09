@@ -548,7 +548,20 @@ class PowerPeriphClient(SubsystemClient):
         self._queue_command(subsystem="power_periph", command="clear_runstop")
 
     def trigger_runstop(self):
+        """
+        Trigger the robot runstop, stopping motion.
+
+        Returns
+        -------
+        bool
+            True if the server acknowledged the request. False if it could not be delivered.
+        """
         self._queue_command(subsystem="power_periph", command="trigger_runstop")
+        # A command can be refused by another client's lease or replaced by a newer command, so also ask on the admin socket
+        delivered = self.client.trigger_runstop()
+        if not delivered:
+            self.logger.error('Run-stop request was not acknowledged by the Stretch Body Server.')
+        return delivered
 
     def is_runstopped(self):
         return self.status['runstop_event']
