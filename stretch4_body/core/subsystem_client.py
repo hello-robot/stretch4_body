@@ -122,6 +122,9 @@ class SubsystemClient(Device):
                 self.subsystems[sn].status['routines'] = status_server['routines']
                 self.subsystems[sn].status['safety_layer'] = status_server['safety_layer']
                 if sn in status_server:
+                    # Drop what the server no longer reports, eg. a tool joint that fell off the bus
+                    for k in self.subsystems[sn].status.keys() - status_server[sn].keys() - {'server', 'routines', 'safety_layer'}:
+                        del self.subsystems[sn].status[k]
                     self.subsystems[sn].status.update(status_server[sn])
         return status_server is not None
 

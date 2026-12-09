@@ -1615,7 +1615,7 @@ class EndOfArmClient(SubsystemClient):
     def is_moving(self, joint_names:list[str]|None = None):
         req = False
         for j in joint_names or self.joints:
-            req = req or self.status[j]['is_moving']
+            req = req or self.status.get(j, {}).get('is_moving', False) # A joint is missing while its tool is off the bus
         return req
     
     def is_tool_present(self,class_name):

@@ -75,6 +75,7 @@ class RobotServer(RobotCore):
         self.routine_manager=RoutineManager(self)
 
         self.status['server']={'control_loop':self.loop_mgmt.status, 
+                                'tool': self.params.get('tool'), # Lets clients notice the server was reinitialized with another tool
                                 'state': self.state, 
                                 'lease_holder': self.server.lease_holder_id, 
                                 'lease_holder_priority': self.server.lease_holder_priority,

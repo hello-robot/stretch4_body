@@ -1463,7 +1463,8 @@ nominal_params={
         'py_class_name': 'SentryToolSwap',
         'required_subsystems': ['end_of_arm'],
         'enabled': 1,
-        'poll_period_s': 0.5 # How often the end of arm bus is polled for a tool, once it fell off
+        'poll_period_s': 0.5, # How often the end of arm bus is polled for a tool, once it fell off
+        'warn_period_s': 30.0 # How often the tool being missing is logged
     },
     ############## SAFE MOTIONS #############################
     'safe_motion_manager': {'controllers': ['safe_motion_overtilt_avoid']},
