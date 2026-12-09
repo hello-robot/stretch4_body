@@ -59,6 +59,16 @@ def test_startup_survives_unusable_powerprofilesctl(sentry, failure):
 
 
 @pytest.mark.parametrize("failure", TOOL_FAILURES)
+def test_unpause_after_unusable_powerprofilesctl_does_not_start_watcher(sentry, failure):
+    with mock.patch.object(sentry_module.subprocess, "check_output", side_effect=failure):
+        sentry.startup()
+        # SentryManager.unpause() calls this, for example after a docking routine.
+        sentry.unpause()
+
+    sentry.watcher_process.start.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", TOOL_FAILURES)
 def test_watcher_step_survives_unusable_powerprofilesctl(sentry, failure):
     status_out = {}
     with mock.patch.object(sentry_module.subprocess, "check_output", side_effect=failure):
@@ -70,7 +80,7 @@ def test_watcher_step_survives_unusable_powerprofilesctl(sentry, failure):
 
 
 def test_startup_starts_watcher_when_powerprofilesctl_works(sentry):
-    with mock.patch.object(sentry_module.subprocess, "check_output", return_value="performance\n"):
+    with mock.patch.object(sentry_module.subprocess, "check_output", return_value=sentry.power_profile + "\n"):
         assert sentry.startup() is True
 
     assert [r for r in sentry.log_records if r.levelno >= logging.WARNING] == []

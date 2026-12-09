@@ -37,6 +37,9 @@ class SentryUbuntuPowerManagement(Sentry):
 
         self.do_exit = Event()
 
+        # Set to False by do_startup_check() when powerprofilesctl cannot be used.
+        self.watcher_enabled = True
+
         self.watcher_process = Process(target=self.main_loop, args=(), daemon=True)
 
     def main_loop(self):
@@ -68,6 +71,9 @@ class SentryUbuntuPowerManagement(Sentry):
         return super().stop()
 
     def unpause(self, *args):
+        if not self.watcher_enabled:
+            return
+
         self.do_exit.clear()
 
         if not self.watcher_process.is_alive():
@@ -83,6 +89,7 @@ class SentryUbuntuPowerManagement(Sentry):
                 "'powerprofilesctl get' is missing or failed, so the Ubuntu Power Management Mode "
                 f"will not be kept at {self.power_profile}. Install the power-profiles-daemon package to enable this."
             )
+            self.watcher_enabled = False
             return False
 
         if output == self.power_profile:
