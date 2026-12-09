@@ -59,17 +59,27 @@ customized such as manage_shutdown(), manage_fn_button() and setting precision_m
 
 
 class GamePadTeleop(Device):
-    def __init__(self, robot = None, lock=None, use_server=False,cb_loop=None):
+    def __init__(
+        self,
+        robot: object | None = None,
+        lock: object | None = None,
+        use_server: bool = False,
+        cb_loop: object | None = None,
+        slow_base_rotation: bool = False,
+    ) -> None:
         """
-        Main controller for Stretch's gamepad that ships with the robot.
+        Initialize the main controller for Stretch's gamepad.
 
         Args:
-            robot (robot.Robot, optional): A robot instance. If None, one will be created.
-            lock (_thread.lock, optional): Pass on lock object to be used while calling robot instance methods.
-            use_server (bool, optional): If True, use RobotClient instead of Robot.
-            cb_loop (function, optional): A callback function to be called in the main loop.
+            robot: A robot instance. If None, one will be created.
+            lock: Lock object to be used while calling robot instance methods.
+            use_server: If True, use RobotClient instead of Robot.
+            cb_loop: A callback function to be called in the main loop.
+            slow_base_rotation: If True, scale down base rotation speed as the arm extends.
         """
         Device.__init__(self, 'stretch_gamepad')
+
+        self.slow_base_rotation = slow_base_rotation
 
         self.motion_profile = MotionProfile.MEDIUM
         self.control_mapping = ControlMapping.JOINT_SPACE
@@ -186,8 +196,14 @@ class GamePadTeleop(Device):
         if self._input_pitch_inverted is None or not self._is_roll_input_held():
             self._input_pitch_inverted = self._wrist_pitch_inverted()
 
-    def set_joint_command(self):
-        self.base_command = gamepad_joints.CommandBase(motion_profile=self.motion_profile.get_name(), motion_profile_angular=self.motion_profile.get_one_lower_speed().get_name(), use_arm=self.use_devices['arm'])
+    def set_joint_command(self) -> None:
+        """Instantiate joint command handlers using the current motion profile."""
+        self.base_command = gamepad_joints.CommandBase(
+            motion_profile=self.motion_profile.get_name(),
+            motion_profile_angular=self.motion_profile.get_one_lower_speed().get_name(),
+            use_arm=self.use_devices['arm'],
+            slow_base_rotation=self.slow_base_rotation,
+        )
         self.lift_command = gamepad_joints.CommandLift(motion_profile=self.motion_profile.get_name() )
         if self.use_devices['arm']:
             self.arm_command = gamepad_joints.CommandArm(motion_profile=self.motion_profile.get_name() )

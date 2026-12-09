@@ -35,7 +35,24 @@ precision_mode
 
 
 class CommandBase:
-    def __init__(self, motion_profile:str = 'default', motion_profile_angular:str = 'slow', use_arm:bool = False):
+    """Command interface for controlling the Stretch omnidirectional mobile base."""
+
+    def __init__(
+        self,
+        motion_profile: str = 'default',
+        motion_profile_angular: str = 'slow',
+        use_arm: bool = False,
+        slow_base_rotation: bool = False,
+    ) -> None:
+        """
+        Initialize the base motion command handler.
+
+        Args:
+            motion_profile: Name of the motion profile for linear translation.
+            motion_profile_angular: Name of the motion profile for angular rotation.
+            use_arm: Whether the robot has an arm subsystem available.
+            slow_base_rotation: Whether to scale down base rotation speed as the arm extends.
+        """
         self.motion_profile = motion_profile
         self.motion_profile_angular = motion_profile_angular
         robot_params = RobotParams().get_params()[1]
@@ -49,12 +66,23 @@ class CommandBase:
 
         # Linearly slow base rotation as the arm extends, down to this scale at full extension
         self.use_arm = use_arm
+        self.slow_base_rotation = slow_base_rotation
         self.rotation_scale_at_full_extension = robot_params['stretch_gamepad'].get('base_rotation_scale_at_full_arm_extension', 1.0)
-        if self.use_arm:
+        if self.use_arm and self.slow_base_rotation:
             self.arm_range_m = robot_params['arm']['range_m']
 
-    def _get_arm_extension_rotation_scale(self, robot):
-        if not self.use_arm:
+    def _get_arm_extension_rotation_scale(self, robot: object) -> float:
+        """
+        Compute the base angular velocity scale factor based on current arm extension.
+
+        Args:
+            robot: Robot instance providing arm status.
+
+        Returns:
+            A scale factor in [rotation_scale_at_full_extension, 1.0] when both
+            use_arm and slow_base_rotation are enabled, or 1.0 otherwise.
+        """
+        if not (self.use_arm and self.slow_base_rotation):
             return 1.0
         lo, hi = self.arm_range_m
         extension = min(max((robot.arm.status['pos'] - lo) / (hi - lo), 0.0), 1.0)

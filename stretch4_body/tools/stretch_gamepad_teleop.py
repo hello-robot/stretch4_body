@@ -11,6 +11,12 @@ if __name__ == "__main__":
    print_stretch_re_use()
    parser=argparse.ArgumentParser(description='Control Stretch from a GamePad')
    parser.add_argument("-d", "--direct", help="Use direct API (no server)", action="store_true")
+   parser.add_argument(
+      "-s",
+      "--slow_base_rotation",
+      help="Scale down base rotation speed linearly as the arm extends",
+      action="store_true",
+   )
    args=parser.parse_args()
 
    if not check_gamepad_teleop_singleton(acquire=False):
@@ -22,7 +28,10 @@ if __name__ == "__main__":
    for mapping in mappings:
       print(mapping.description())
 
-   gamepad_teleop = GamePadTeleop(use_server=not args.direct)
+   gamepad_teleop = GamePadTeleop(
+      use_server=not args.direct,
+      slow_base_rotation=args.slow_base_rotation,
+   )
    gamepad_teleop.startup()
    gamepad_teleop.mainloop()
 
