@@ -528,7 +528,51 @@ def log_xy_fields(flat_status, fields_x, fields_y):
                     pass
 
 
+# The selection in use, once it is settled, so the exit message can show
+# the command that reproduces it
+_session = {'args': None, 'fields': None}
+
+
+def compact_fields(fields):
+    """Drop fields already covered by a selected parent group, e.g. robot.lift.pos under robot.lift."""
+    fields = sorted(set(fields))
+    return [f for f in fields
+            if not any(f.startswith(other + '.') for other in fields if other != f)]
+
+
+def build_rerun_command(args, selected_fields):
+    """The stretch_status command line that shows the same selection again, without the menu."""
+    import shlex
+    cmd = ['stretch_status']
+    if args.import_file is not None:
+        cmd += ['--import', args.import_file]
+        if args.start_seconds_offset is not None:
+            cmd += ['--start_seconds_offset', f'{args.start_seconds_offset:g}']
+        if args.end_seconds_offset is not None:
+            cmd += ['--end_seconds_offset', f'{args.end_seconds_offset:g}']
+    elif args.rate != 50:
+        cmd += ['--rate', f'{args.rate:g}']
+    if selected_fields and 'all' not in selected_fields:
+        cmd += ['--fields'] + compact_fields(selected_fields)
+    if args.fields_x and args.fields_y:
+        cmd += ['--fields_x'] + args.fields_x + ['--fields_y'] + args.fields_y
+    if args.rerun:
+        cmd.append('--rerun')
+    return ' '.join(shlex.quote(c) for c in cmd)
+
+
 def main():
+    try:
+        _main()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        if _session['args'] is not None:
+            print(f"\n{Fore.CYAN}To show this selection again, run:{Style.RESET_ALL}")
+            print(f"  {build_rerun_command(_session['args'], _session['fields'])}")
+
+
+def _main():
     parser = argparse.ArgumentParser(
         description=(
             "Visualize Stretch status.\n\n"
@@ -783,6 +827,7 @@ Examples:
                                     setup_rerun_blueprint(rs, selected_fields, fields_x, fields_y)
 
                                 menu_shown = True
+                                _session.update(args=args, fields=selected_fields)
                                 
                             if args.rerun:
                                 t = rs.get("timestamp", time.time())
@@ -862,6 +907,7 @@ Examples:
                         setup_rerun_blueprint(rs, selected_fields, fields_x, fields_y)
                         
                     menu_shown = True
+                    _session.update(args=args, fields=selected_fields)
 
                 print("\n=== Status ===")
                 filtered_rs = filter_dict_by_fields(rs, selected_fields)
