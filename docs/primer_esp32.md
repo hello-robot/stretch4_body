@@ -216,12 +216,18 @@ sent it in every write; it doesn't work with these rules.
 
      Then it waits until the rules work before it gives the ESP32 the settings. The
      CLI can't create a project's first database, so for a new project it asks you
-     to click Create Database in the console, then goes on. The CLI must be logged in
+     to click Create Database in the console, then goes on. A new project's ID is
+     checked first (`validate_project_id`), and asked again if it is malformed or
+     Google refuses it. Right after creating a project, Firebase can't
+     list its databases for a minute or so: the tool retries for up to 90 s (Ctrl-C
+     sets up by hand). The CLI must be logged in
      (`firebase login`): if it isn't, or its login has expired, the tool says to run
      `firebase login` (or `firebase login --reauth`), and goes back to the Firebase
      menu. An expired login still shows in `firebase login:list`; the CLI's `--json`
      error hides the cause, so `Esp32Firebase.run_cli` runs the CLI in a temporary
-     directory and looks in its `firebase-debug.log` (`FirebaseAuthError`).
+     directory and looks in its `firebase-debug.log` (`FirebaseAuthError`). For other
+     failures it shows Google's reason from that log (`api_error_reason`), read from
+     API error responses only.
    * **Without it**, it says so, shows how to install it, and asks whether to set up
      by hand instead (the default goes back to the menu). By hand, it prints the
      steps for the console: create the project and the database (locked mode),
