@@ -273,6 +273,9 @@ INSTALL_TOOLS_CMD = 'python3 -m pip install -U hello-robot-stretch4-install'
 ITEM_OK, ITEM_UPDATE, ITEM_MISSING = 'ok', 'update', 'missing'
 ITEM_OPTIONAL, ITEM_ERROR, ITEM_INFO = 'optional', 'error', 'info'
 
+# Action of a stretch_update_services item that is installed but not running
+SERVICE_START_ACTION = 'Start'
+
 CORE_PIP = ('hello-robot-stretch4-body', 'hello-robot-stretch4-urdf')
 
 
@@ -619,7 +622,12 @@ def check_services(checks: dict[str, tuple[dict | None, str | None]] | None = No
     print_section('Services')
     result, err = checks['services'] if checks and 'services' in checks else run_update_check('services')
     passed = print_update_result(result, err)
-    if pending_items(result):
+    pending = pending_items(result)
+    stopped = [i['name'] for i in pending if i['action'] == SERVICE_START_ACTION]
+    if stopped:
+        print_warn(f'Installed but not running: {", ".join(stopped)}. '
+                   f'Start with: {UPDATE_TOOLS["services"]}')
+    if len(pending) > len(stopped):
         print_info(f'Install with: {UPDATE_TOOLS["services"]}', indent=2)
     if passed is None:
         _SKIP_REASONS['Services'] = err or next(iter(result['warnings']), 'services could not be checked')
