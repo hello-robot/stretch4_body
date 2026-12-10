@@ -145,6 +145,10 @@ def stretch_body_server():
     sys.argv[0] = "stretch_body_server"
     runpy.run_module("stretch4_body.tools.stretch_body_server", run_name="__main__")
 
+def stretch_body_server_auth():
+    sys.argv[0] = "stretch_body_server_auth"
+    runpy.run_module("stretch4_body.tools.stretch_body_server_auth", run_name="__main__")
+
 def stretch_power_periph_jog():
     sys.argv[0] = "stretch_power_periph_jog"
     runpy.run_module("stretch4_body.tools.stretch_power_periph_jog", run_name="__main__")

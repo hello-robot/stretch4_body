@@ -57,7 +57,8 @@ class RobotServer(RobotCore):
             self.status_aux[k] = self.subsystems[k].status_aux
 
         self.server = StretchBodyServer(
-            enable_network_access=self.params['server'].get('enable_network_access', None))
+            enable_network_access=self.params['server'].get('enable_network_access', None),
+            enable_network_auth=self.params['server'].get('enable_network_auth', False))
 
         self.do_exit = False
         self.state = LOOP_STATE_INVALID

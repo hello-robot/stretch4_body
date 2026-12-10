@@ -10,6 +10,7 @@ import zmq
 import time
 import functools
 from stretch4_body.utils.file_access_utils import get_file_owner, is_file_owned_by_current_user, acquire_lock_if_available, setup_shared_directory, is_user_in_group
+from stretch4_body.core import server_auth
 
 SERVER_ZMQ_SOCKET_DIR = "/tmp/stretch_zmq"
 
@@ -40,7 +41,7 @@ def require_connection(function):
 
 
 class StretchBodyServer:
-    def __init__(self, enable_network_access=None):
+    def __init__(self, enable_network_access=None, enable_network_auth=False, auth_dir=None):
         """
         Parameters
         ----------
@@ -49,8 +50,19 @@ class StretchBodyServer:
             clients can connect. None binds only the local IPC sockets. "*" listens on all
             network interfaces. An IP address (e.g. "192.168.1.20") listens only on the
             interface that has that address. By default None.
+        enable_network_auth : bool, optional
+            If True, the TCP sockets require CURVE authentication and encryption: only clients
+            whose public key is authorized on this robot can connect. The local IPC sockets are
+            unaffected. Has no effect while network access is disabled. By default False.
+        auth_dir : str | Path | None, optional
+            Folder holding the server keypair and authorized client keys. None uses
+            ~/.config/stretch4_body/server_auth. By default None.
         """
         self.enable_network_access = enable_network_access
+        self.enable_network_auth = enable_network_auth
+        self.auth_dir = auth_dir
+        self.auth = None
+        self._tcp_endpoints = [] # (socket, endpoint) for each TCP bind, so they can be closed if auth fails
         self.lease_holder_priority = None
         self.lease_holder_id = None
         self.lease_expiry = 0.0
@@ -73,6 +85,10 @@ class StretchBodyServer:
             return False
         if bind_host is not None:
             bind_host = bind_host.strip()
+        if self.enable_network_auth not in (True, False): # also accepts 1/0, as other params do
+            self.logger.error(f"Cannot start Stretch Body Server: robot.server.enable_network_auth must be True or False, got {self.enable_network_auth!r}.")
+            return False
+        use_auth = bind_host is not None and bool(self.enable_network_auth)
 
         try:
             for file in [PORT_ADMIN, PORT_COMMAND, PORT_STATUS]:
@@ -82,8 +98,15 @@ class StretchBodyServer:
                 if not acquire_lock_if_available(file, remove_if_exists_and_unused=True):
                     raise RuntimeError("ZMQ socket file is in use.")
 
-            # Setup status publishing
             self.context = zmq.Context()
+
+            # The authenticator must be running before any CURVE endpoint is bound:
+            # without it libzmq admits every client that knows the server's public key.
+            if use_auth:
+                self.auth = server_auth.ServerAuth(self.context, self.logger, self.auth_dir)
+                self.auth.start()
+
+            # Setup status publishing
             self.socket_status = self.context.socket(zmq.PUB)
             self.socket_status.setsockopt(zmq.SNDHWM, 1)
             self.socket_status.setsockopt(zmq.CONFLATE, 1)
@@ -108,25 +131,65 @@ class StretchBodyServer:
                 self._bind_tcp(self.socket_cmd, bind_host, 23115)
             self.logger.info(f'Starting Stretch Body Server Command service on port: {PORT_COMMAND}')
 
+            where = 'on ALL interfaces' if bind_host == '*' else f'on {bind_host}'
             if bind_host is None:
                 self.logger.info("Stretch Body Server network access is disabled (local IPC only). Set robot.server.enable_network_access to '*' or an IP address of this machine to allow remote clients.")
-            elif bind_host == '*':
-                self.logger.warning('Stretch Body Server network access is ENABLED on ALL interfaces (TCP ports 23114-23116). Any host that can reach this machine can command the robot.')
+            elif use_auth:
+                self.logger.info(f'Stretch Body Server network access is ENABLED {where} (TCP ports 23114-23116), with authentication: only authorized clients can connect, and traffic is encrypted.')
             else:
-                self.logger.warning(f'Stretch Body Server network access is ENABLED on {bind_host} (TCP ports 23114-23116). Any host that can reach that address can command the robot.')
+                self.logger.warning(f"""
+===============================================
+
+Stretch Body Server network access is ENABLED {where} (TCP ports 23114-23116) WITHOUT AUTHENTICATION.
+This is NOT SECURE: the server accepts pickled Python objects, so any host that can reach
+{'this machine' if bind_host == '*' else 'that address'} can command the robot and run arbitrary code on it, and traffic is unencrypted.
+
+{server_auth.server_setup_instructions()}
+
+===============================================
+""")
 
             return True
+        except server_auth.AuthError as e:
+            self._stop_auth()
+            self.logger.error(f'Failed to start Stretch Body Server: {e}')
+            return False
         except (zmq.ZMQError, RuntimeError) as z:
+            self._stop_auth()
             self.logger.error('Failed to start Stretch Body Server. It may already be running.')
             self.logger.error(z)
             return False
 
+    def _stop_auth(self):
+        if self.auth is not None:
+            self.auth.stop()
+            self.auth = None
+
     def _bind_tcp(self, socket, host, port):
+        if self.auth is not None:
+            # Set after the IPC bind, so only this TCP endpoint requires CURVE.
+            self.auth.secure_socket(socket)
         try:
             socket.bind(f"tcp://{host}:{port}")
+            self._tcp_endpoints.append((socket, socket.last_endpoint))
         except zmq.ZMQError:
             self.logger.error(f"Stretch Body Server could not listen on tcp://{host}:{port} (robot.server.enable_network_access={host!r}). Check that it is '*' or an IP address assigned to this machine, and that the port is free.")
             raise
+
+    def _check_auth_alive(self):
+        """
+        If the authenticator thread has died, close the TCP endpoints: without it, libzmq would
+        admit any CURVE client that knows the server's public key. Local IPC clients keep working.
+        """
+        if self.auth is None or not self._tcp_endpoints or self.auth.is_alive():
+            return
+        self.logger.critical("Stretch Body Server authenticator stopped unexpectedly. Closing network access; local clients are unaffected. Restart the server to restore it.")
+        for sock, endpoint in self._tcp_endpoints:
+            try:
+                sock.unbind(endpoint)
+            except zmq.ZMQError:
+                pass
+        self._tcp_endpoints = []
 
     def stop(self):
         time.sleep(0.1) # Required here for all freewheel, etc. commands to transmit
@@ -136,6 +199,8 @@ class StretchBodyServer:
             self.socket_status.close(linger=0)
         if self.socket_admin is not None:
             self.socket_admin.close(linger=0)
+        self._tcp_endpoints = []
+        self._stop_auth() # only after the sockets it guards are closed
         if self.context is not None:
             try:
                 self.context.destroy(linger=0)
@@ -143,6 +208,7 @@ class StretchBodyServer:
                 pass
 
     def dispatch_command_messages(self,cb_dispatch, is_routine_active):
+        self._check_auth_alive()
         # Check if messages available
         try:
             message = self.socket_cmd.recv_pyobj(flags=zmq.NOBLOCK)
@@ -237,7 +303,19 @@ class StretchBodyServer:
 
 
 class StretchBodyClient:
-    def __init__(self, name=None, ip_address=None):
+    def __init__(self, name=None, ip_address=None, auth_dir=None):
+        """
+        Parameters
+        ----------
+        name : str | None, optional
+            Client id used for command leases. None generates a unique one.
+        ip_address : str | None, optional
+            Address of a remote robot to connect to over TCP. None connects to the server on
+            this machine over IPC. By default None.
+        auth_dir : str | Path | None, optional
+            Folder with this machine's client keypair and pinned robot keys, used when connecting
+            to a robot that requires authentication. None uses ~/.config/stretch4_body/server_auth.
+        """
         self._server_connected=False
         self.admin_poller=None
         self.context=None
@@ -246,6 +324,8 @@ class StretchBodyClient:
         self.socket_status=None
         self.client_id= name if name is not None else self.client_id()
         self.ip_address=ip_address
+        self.auth_dir = auth_dir
+        self._curve_keys = None # (client public, client secret, server public) when the robot's key is pinned
         self.cmd_seq = 0
 
         self.logger = logging.getLogger(name='stretch_body_client')
@@ -323,12 +403,30 @@ class StretchBodyClient:
         self.socket_admin = self.context.socket(zmq.REQ)
         self.socket_admin.setsockopt(zmq.LINGER, 0) # the purpose of this is to exit without hang when the server socket died, otherwise `socket.close()` waits for all queued commands to go out
         if self.ip_address is not None:
+            self._secure(self.socket_admin)
             self.socket_admin.connect(f"tcp://{self.ip_address}:23114")
         else:
             self.socket_admin.connect(f"ipc://{PORT_ADMIN}")
 
         self.admin_poller = zmq.Poller()
         self.admin_poller.register(self.socket_admin, zmq.POLLIN)
+
+    def _secure(self, sock):
+        if self._curve_keys is not None:
+            server_auth.secure_client_socket(sock, self._curve_keys)
+
+    def _remote_auth_hint(self):
+        """Extra advice for the connection-failure message, depending on whether this machine has keys for the robot."""
+        tool = server_auth.AUTH_TOOL
+        if self._curve_keys is not None:
+            return f"""StretchBodyClient: This machine has a pinned key for {self.ip_address}, so it tried to connect with authentication.
+StretchBodyClient: If the robot rejected it, check on the robot that this machine's client key is authorized
+StretchBodyClient: (`{tool} list` there; this machine's key is shown by `{tool} list` here), and that the
+StretchBodyClient: robot's server key still matches the pinned one (`{tool} server-key` on the robot).
+StretchBodyClient: The robot's server must also have been restarted after authorizing this machine."""
+        return f"""StretchBodyClient: If the robot requires authentication (enable_network_auth: True), this machine needs keys:
+StretchBodyClient:   {tool} client-init                     # then authorize the printed key on the robot
+StretchBodyClient:   {tool} trust {self.ip_address} '<robot_server_public_key>'"""
 
     def startup(self, *, verbose:bool = True, allow_different_user_connection:bool = False, block_timeout_s:float|None = None):
         """
@@ -362,6 +460,16 @@ class StretchBodyClient:
                 self.logger.error("StretchBodyClient: Cannot connect to the server because the current user is not a member of the 'users' group. The user should be a member of the 'users' group for locks to work properly.")
             return False
 
+        # A robot whose server key is pinned is always reached with CURVE, never downgraded
+        self._curve_keys = None
+        if self.ip_address is not None:
+            try:
+                self._curve_keys = server_auth.client_curve_keys(self.ip_address, self.auth_dir)
+            except server_auth.AuthError as e:
+                if verbose:
+                    self.logger.error(f"StretchBodyClient: Cannot connect to {self.ip_address}: {e}")
+                return False
+
         # Start admin REQ-REP connection
         self.context = zmq.Context()
         self._connect_admin_socket()
@@ -393,6 +501,8 @@ robot:
     enable_network_access: '*' # or ip address of the remote machine
 
 StretchBodyClient: then restart its server.
+
+{self._remote_auth_hint()}
 
 ===============================================
 
@@ -432,6 +542,7 @@ StretchBodyClient: You can run `stretch_body_server --kill` to forcefully end th
         self.socket_cmd.setsockopt(zmq.CONFLATE, 1)
         self.socket_cmd.setsockopt(zmq.LINGER, 0) # the purpose of this is to exit without hang when the server socket died, otherwise `socket.close()` waits for all queued commands to go out
         if self.ip_address is not None:
+            self._secure(self.socket_cmd)
             self.socket_cmd.connect(f"tcp://{self.ip_address}:23115")
         else:
             self.socket_cmd.connect(f"ipc://{PORT_COMMAND}")
@@ -442,6 +553,7 @@ StretchBodyClient: You can run `stretch_body_server --kill` to forcefully end th
         self.socket_status.setsockopt(zmq.SUBSCRIBE, b"") # Subscribe to all topics
         self.socket_status.setsockopt(zmq.LINGER, 0) # the purpose of this is to exit without hang when the server socket died, otherwise `socket.close()` waits for all queued commands to go out
         if self.ip_address is not None:
+            self._secure(self.socket_status)
             self.socket_status.connect(f"tcp://{self.ip_address}:23116")
         else:
             self.socket_status.connect(f"ipc://{PORT_STATUS}")

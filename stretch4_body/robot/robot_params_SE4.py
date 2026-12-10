@@ -1530,8 +1530,13 @@ nominal_params={
             #   None             -> local IPC only (default)
             #   '*'              -> listen on all network interfaces
             #   '192.168.1.20'   -> listen only on the interface with that IP address
-            # Any host that can reach the listening address can command the robot.
+            # Any host that can reach the listening address can command the robot, unless
+            # enable_network_auth is on.
             'enable_network_access': None,
+            # Require CURVE authentication + encryption on the network ports: only clients whose
+            # public key is authorized on this robot can connect. Local clients are unaffected.
+            # Set up keys with `stretch_body_server_auth` (see docs/primer_robot_client.md).
+            'enable_network_auth': False,
         },
     },
     'robot_monitor':{

@@ -474,3 +474,171 @@ def test_remote_failure_keeps_fleet_variables_when_not_on_a_robot(monkeypatch):
     monkeypatch.delenv("HELLO_FLEET_ID", raising=False)
     text = _client_startup_errors(StretchBodyClient(ip_address="127.0.0.1"))
     assert "${HELLO_FLEET_PATH}/${HELLO_FLEET_ID}/stretch_user_params.yaml" in text
+
+
+# ---------------------------------------------------------------------------------------------
+# Network authentication (CURVE)
+
+from stretch4_body.core import server_auth
+
+
+@pytest.fixture
+def auth_keys(tmp_path):
+    """A robot key folder with one authorized client, and that client's folder with the robot pinned."""
+    robot_dir = tmp_path / "robot_auth"
+    client_dir = tmp_path / "client_auth"
+    server_key = server_auth.generate_server_keypair(robot_dir)
+    client_key = server_auth.generate_client_keypair(client_dir)
+    server_auth.authorize_client("laptop", client_key, robot_dir)
+    server_auth.trust_server("127.0.0.1", server_key, client_dir)
+    return robot_dir, client_dir
+
+
+def _serve(server, stop_event, cmds):
+    while not stop_event.is_set():
+        server.dispatch_admin_messages(lambda m: None)
+        server.dispatch_command_messages(lambda c: cmds.append(c), is_routine_active=False)
+        server.publish_status({'ok': True})
+        time.sleep(0.005)
+
+
+@pytest.fixture
+def auth_server(auth_keys):
+    robot_dir, _ = auth_keys
+    server = StretchBodyServer(enable_network_access="127.0.0.1", enable_network_auth=True, auth_dir=robot_dir)
+    assert server.startup() is True
+    stop_event = threading.Event()
+    cmds = []
+    t = threading.Thread(target=_serve, args=(server, stop_event, cmds), daemon=True)
+    t.start()
+    yield server, cmds
+    stop_event.set()
+    t.join(timeout=1.0)
+    server.stop()
+
+
+def _remote_connects(client_dir, monkeypatch):
+    monkeypatch.setattr(StretchBodyServer, "is_server_owned_by_current_user", staticmethod(lambda: True))
+    client = StretchBodyClient(ip_address="127.0.0.1", auth_dir=client_dir)
+    try:
+        return client.startup(verbose=False)
+    finally:
+        client.stop()
+
+
+def test_auth_authorized_client_can_command_and_read_status(auth_server, auth_keys, monkeypatch):
+    server, cmds = auth_server
+    _, client_dir = auth_keys
+    client = StretchBodyClient(ip_address="127.0.0.1", auth_dir=client_dir)
+    assert client.startup() is True
+    try:
+        deadline = time.time() + 2.0
+        status = None
+        while time.time() < deadline and (not cmds or status is None):
+            client._do_send_cmd({'lift': 1})
+            status = status or client._do_recv_status()
+            time.sleep(0.02)
+        assert {'lift': 1} in cmds
+        assert status == {'ok': True}
+    finally:
+        client.stop()
+
+
+def test_auth_rejects_client_without_keys(auth_server, tmp_path, monkeypatch):
+    assert _remote_connects(tmp_path / "empty", monkeypatch) is False
+
+
+def test_auth_rejects_unauthorized_client_key(auth_server, auth_keys, tmp_path, monkeypatch):
+    robot_dir, _ = auth_keys
+    other = tmp_path / "other"
+    server_auth.generate_client_keypair(other)
+    server_auth.trust_server("127.0.0.1", server_auth.server_public_key(robot_dir), other)
+    assert _remote_connects(other, monkeypatch) is False
+
+
+def test_auth_rejects_impersonated_server(auth_keys, tmp_path, monkeypatch):
+    # A different robot key on the listening address: the client's pinned key doesn't match.
+    _, client_dir = auth_keys
+    impostor_dir = tmp_path / "impostor"
+    server_auth.generate_server_keypair(impostor_dir)
+    server_auth.authorize_client("laptop", server_auth.client_public_key(client_dir), impostor_dir)
+    server = StretchBodyServer(enable_network_access="127.0.0.1", enable_network_auth=True, auth_dir=impostor_dir)
+    assert server.startup() is True
+    stop_event = threading.Event()
+    t = threading.Thread(target=_serve, args=(server, stop_event, []), daemon=True)
+    t.start()
+    try:
+        assert _remote_connects(client_dir, monkeypatch) is False
+    finally:
+        stop_event.set()
+        t.join(timeout=1.0)
+        server.stop()
+
+
+def test_auth_keeps_local_ipc_clients_working(auth_server):
+    client = StretchBodyClient()
+    assert client.startup() is True
+    client.stop()
+
+
+def test_auth_drops_network_access_if_authenticator_dies(auth_server, auth_keys, monkeypatch):
+    server, _ = auth_server
+    _, client_dir = auth_keys
+    monkeypatch.setattr(server.auth, "is_alive", lambda: False)
+    time.sleep(0.1)  # let the dispatch loop notice
+    assert server._tcp_endpoints == []
+    assert _remote_connects(client_dir, monkeypatch) is False
+    local = StretchBodyClient()
+    assert local.startup() is True
+    local.stop()
+
+
+def _server_startup_logs(server, expected=True):
+    """Run server.startup() and return the warning and error text it logged."""
+    handler = _ListHandler()
+    handler.setLevel(logging.WARNING)
+    logger = logging.getLogger("stretch_body_server")
+    logger.addHandler(handler)
+    try:
+        assert server.startup() is expected
+    finally:
+        logger.removeHandler(handler)
+        server.stop()
+    return "\n".join(handler.messages)
+
+
+def test_auth_without_server_key_fails_startup_with_instructions(tmp_path):
+    server = StretchBodyServer(enable_network_access="127.0.0.1", enable_network_auth=True, auth_dir=tmp_path / "none")
+    assert "server-init" in _server_startup_logs(server, expected=False)
+
+
+def test_auth_ignored_when_network_access_disabled(tmp_path):
+    server = StretchBodyServer(enable_network_access=None, enable_network_auth=True, auth_dir=tmp_path / "none")
+    assert server.startup() is True
+    assert server.auth is None
+    server.stop()
+
+
+@pytest.mark.parametrize("value", ["yes", None, 2])
+def test_auth_rejects_invalid_flag(value):
+    server = StretchBodyServer(enable_network_access="127.0.0.1", enable_network_auth=value)
+    assert server.startup() is False
+    server.stop()
+
+
+def test_network_access_without_auth_warns_with_setup_instructions():
+    text = _server_startup_logs(StretchBodyServer(enable_network_access="127.0.0.1"))
+    assert "NOT SECURE" in text
+    assert "stretch_body_server_auth server-init" in text
+    assert "enable_network_auth: True" in text
+
+
+def test_network_access_with_auth_does_not_warn(auth_keys):
+    robot_dir, _ = auth_keys
+    server = StretchBodyServer(enable_network_access="127.0.0.1", enable_network_auth=True, auth_dir=robot_dir)
+    assert "NOT SECURE" not in _server_startup_logs(server)
+
+
+def test_remote_failure_mentions_auth_setup(tmp_path):
+    text = _client_startup_errors(StretchBodyClient(ip_address="127.0.0.1", auth_dir=tmp_path / "none"))
+    assert "stretch_body_server_auth client-init" in text
