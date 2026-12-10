@@ -6,9 +6,9 @@ Comprehensive hardware and software diagnostic tool for the Stretch 4 robot.
 
 Usage:
     stretch_system_check                  # Full system check (requires server)
-    stretch_system_check --firmware       # Firmware version check (kills/restarts server)
+    stretch_system_check --firmware       # Firmware version check (read through the running server)
     stretch_system_check --sensors        # Lidar + camera check (no server needed)
-    stretch_system_check --check_updates  # pip + firmware + workspace git updates, with commands to run
+    stretch_system_check --check_updates  # pip, ROS workspace, services and firmware updates, with commands to run
     stretch_system_check --repos          # ROS2 workspace (~/ament_ws/src) git status only
     stretch_system_check --verbose        # Show every check, not just warnings and errors, with additional detail
     stretch_system_check --direct         # Use Robot API directly instead of server client
@@ -31,9 +31,9 @@ import threading
 import contextlib
 import fnmatch
 import argparse
+import shutil
 import subprocess
 import logging
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version as pkg_version
 
@@ -52,9 +52,9 @@ parser = argparse.ArgumentParser(
 parser.add_argument('-v', '--verbose',  help='Print every check and additional detail (default: only warnings and errors)',
                                         action=argparse.BooleanOptionalAction, default=False)
 parser.add_argument('-d', '--direct',   help='Use direct Robot API (no server)',          action='store_true')
-parser.add_argument('--firmware',       help='Kill server, check firmware, restart server', action='store_true')
+parser.add_argument('--firmware',       help='Check only USB devices and firmware versions', action='store_true')
 parser.add_argument('--sensors',        help='Check lidars and cameras',                 action='store_true')
-parser.add_argument('--check_updates',  help='Check pip + firmware + workspace git updates and print the commands to run',
+parser.add_argument('--check_updates',  help='Check pip, ROS workspace, services and firmware updates and print the commands to run',
                                                                                         action='store_true')
 parser.add_argument('--repos',          help='Check the git status of the repos in ~/ament_ws/src',
                                                                                         action='store_true')
@@ -204,13 +204,6 @@ def print_skip(msg, indent=2, expected=False):
 def print_info(msg, indent=4):
     _detail(f'{" " * indent}{msg}', fg='white')
 
-def print_version_info(msg, update_ver=None, indent=4):
-    """Print a version line, appending '(Update Available: x.y.z)' when newer on PyPI."""
-    line = click.style(f'{" " * indent}{msg}', fg='white')
-    if update_ver:
-        line += click.style(f'  (Update Available: {update_ver})', fg='yellow', bold=True)
-    _detail(line)
-
 
 def _animate(stop):
     for frame in itertools.cycle(SPINNER_FRAMES):
@@ -245,42 +238,147 @@ def val_in_range(label, val, vmin, vmax):
 
 
 # ==============================================================================
-# PyPI update checks
+# Update checks
+#
+# Every update check is delegated to the stretch_update_* tools from
+# hello-robot-stretch4-install, run with --check --json, so the system check and
+# the updaters always agree on what is out of date.
 # ==============================================================================
 
-PYPI_TIMEOUT_S = 3.0
+UPDATE_TOOLS = {
+    'python_packages': 'stretch_update_python_packages',
+    'ros_workspace':   'stretch_update_ros_workspace',
+    'services':        'stretch_update_services',
+    'firmware':        'stretch_update_firmware',
+}
+UPDATE_CHECK_TIMEOUT_S = 300
+INSTALL_TOOLS_CMD = 'python3 -m pip install -U hello-robot-stretch4-install'
 
-
-def _pypi_latest_version(pkg_name):
-    """Return the latest release version on PyPI, or None if it can't be determined."""
-    url = f'https://pypi.org/pypi/{pkg_name}/json'
-    try:
-        with urllib.request.urlopen(url, timeout=PYPI_TIMEOUT_S) as resp:
-            info = json.load(resp).get('info') or {}
-        return info.get('version')
-    except Exception:
-        return None
-
-
-def _is_newer(candidate, installed):
-    """True if candidate is a strictly newer version than installed."""
-    try:
-        from packaging.version import Version
-        return Version(candidate) > Version(installed)
-    except Exception:
-        pass
-    # Fallback: compare numeric components (versions here are date-based, e.g. 2026.6.25)
-    try:
-        to_tuple = lambda v: tuple(int(n) for n in re.findall(r'\d+', v))
-        return to_tuple(candidate) > to_tuple(installed)
-    except Exception:
-        return False
-
+# Item states reported by the stretch_update_* tools
+ITEM_OK, ITEM_UPDATE, ITEM_MISSING = 'ok', 'update', 'missing'
+ITEM_OPTIONAL, ITEM_ERROR, ITEM_INFO = 'optional', 'error', 'info'
 
 CORE_PIP = ('hello-robot-stretch4-body', 'hello-robot-stretch4-urdf')
 
-# Command shown to the user for applying pip updates (matches README)
-PIP_UPDATE_CMD = 'python3 -m pip install -U'
+
+def run_update_check(name: str) -> tuple[dict | None, str | None]:
+    """
+    Run one stretch_update_* tool with --check --json.
+
+    Args:
+        name: Key of UPDATE_TOOLS, e.g. 'firmware'.
+
+    Returns:
+        A tuple of the tool's decoded JSON result (or None) and an error message (or None).
+    """
+    command = UPDATE_TOOLS[name]
+    exe = shutil.which(command)
+    if exe is None:
+        return None, f'{command} not found. Install the Stretch update tools: {INSTALL_TOOLS_CMD}'
+    try:
+        res = subprocess.run([exe, '--check', '--json'], capture_output=True, text=True,
+                             timeout=UPDATE_CHECK_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None, f'{command} --check timed out after {UPDATE_CHECK_TIMEOUT_S}s'
+    except OSError as e:
+        return None, f'Could not run {command}: {e}'
+    try:
+        return json.loads(res.stdout), None
+    except json.JSONDecodeError:
+        tail = (res.stderr or res.stdout).strip().splitlines()[-1:] or ['no output']
+        return None, f'{command} --check failed: {tail[0]}'
+
+
+def run_update_checks(names: list[str]) -> dict[str, tuple[dict | None, str | None]]:
+    """
+    Run several stretch_update_* checks concurrently.
+
+    Args:
+        names: Keys of UPDATE_TOOLS.
+
+    Returns:
+        A mapping from each name to run_update_check()'s result.
+    """
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        return dict(zip(names, pool.map(run_update_check, names)))
+
+
+def _item_text(item: dict) -> str:
+    """
+    One line describing an update item: name, version change and detail.
+
+    Args:
+        item: An item from a stretch_update_* JSON result.
+
+    Returns:
+        The line.
+    """
+    text = item['name']
+    version = item['installed']
+    if item['available'] and item['available'] != item['installed']:
+        version = f'{item["installed"] or "not installed"} → {item["available"]}'
+    if version:
+        text += f': {version}'
+    if item['detail']:
+        text += f' ({item["detail"]})'
+    return text
+
+
+def print_update_result(result: dict | None, err: str | None, groups: tuple[str, ...] | None = None,
+                        show_groups: bool = False) -> bool | None:
+    """
+    Print a stretch_update_* result as PASS/WARN/FAIL lines.
+
+    Items that are current pass, updates and missing items warn, problems fail, and
+    optional items (available but not required) are left out.
+
+    Args:
+        result: The tool's JSON result, or None if it didn't run.
+        err: Why it didn't run, when result is None.
+        groups: Only print items in these groups, or None for all.
+        show_groups: Print each group's name above its items.
+
+    Returns:
+        None if the check couldn't run, else False if any printed item is a problem.
+    """
+    if result is None:
+        print_warn(err)
+        return None
+    passed = True
+    group = None
+    for item in result['items']:
+        if item['status'] == ITEM_OPTIONAL or (groups is not None and item['group'] not in groups):
+            continue
+        if show_groups and item['group'] != group:
+            group = item['group']
+            print_group(f'  {group}:')
+        if item['status'] == ITEM_OK:
+            print_result(True, _item_text(item))
+        elif item['status'] in (ITEM_UPDATE, ITEM_MISSING):
+            print_warn(_item_text(item))
+        elif item['status'] == ITEM_ERROR:
+            print_result(False, _item_text(item))
+            passed = False
+        else:
+            print_info(_item_text(item), indent=2)
+    for warning in result['warnings']:
+        print_warn(warning)
+    if not result['items'] and not result['complete']:
+        return None
+    return passed
+
+
+def pending_items(result: dict | None) -> list[dict]:
+    """
+    Items --auto_install would install.
+
+    Args:
+        result: A stretch_update_* JSON result, or None.
+
+    Returns:
+        The pending items; empty when result is None.
+    """
+    return [i for i in result['items'] if i['pending']] if result else []
 
 
 def discover_pip_packages():
@@ -313,274 +411,46 @@ def discover_pip_packages():
     return core, extras
 
 
-def check_pypi_updates(installed):
+def check_repos() -> bool:
     """
-    Query PyPI for newer releases of the hello-robot-* packages in `installed`
-    ({name: version}). Queries run concurrently and fail silently (offline robot).
+    Standalone --repos mode: report the state of every ROS 2 workspace repo.
 
-    Returns (updates, reachable) where updates is {name: latest_version} for
-    packages with a newer release, and reachable is False if no query succeeded.
+    Returns:
+        True if the check completed.
     """
-    names = [n for n in installed if n.lower().startswith('hello-robot-')
-             and installed[n] not in (None, '', 'unknown')]
-    if not names:
-        return {}, True
-
-    try:
-        with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
-            latest = dict(zip(names, pool.map(_pypi_latest_version, names)))
-    except Exception:
-        return {}, False
-
-    reachable = any(v is not None for v in latest.values())
-    updates = {n: latest[n] for n in names
-               if latest[n] and _is_newer(latest[n], installed[n])}
-    return updates, reachable
-
-
-# ==============================================================================
-# ROS2 workspace (~/ament_ws/src) git checks
-# ==============================================================================
-
-GIT_TIMEOUT_S = 10.0
-
-# Status codes reported per repo, and how each is rendered
-GIT_OK        = 'up to date'
-GIT_BEHIND    = 'behind'
-GIT_UPDATE    = 'update available'   # remote has commits that aren't in the local object store
-GIT_AHEAD     = 'ahead'
-GIT_DIVERGED  = 'diverged'
-GIT_DETACHED  = 'detached HEAD'
-GIT_NO_UPSTREAM = 'no upstream branch'
-GIT_NO_BRANCH   = 'branch not on remote'
-GIT_UNREACHABLE = 'remote unreachable'
-GIT_NOT_A_REPO  = 'not a git repo'
-
-# Statuses that mean the remote has work the local checkout doesn't
-GIT_NEEDS_PULL = (GIT_BEHIND, GIT_UPDATE)
-
-
-def ament_src_dir():
-    """
-    Path of the ROS2 workspace src directory.
-
-    Honors STRETCH_AMENT_WS, then the sourced workspace (COLCON_PREFIX_PATH),
-    then falls back to ~/ament_ws.
-    """
-    ws = os.environ.get('STRETCH_AMENT_WS', '')
-    if not ws:
-        prefix = os.environ.get('COLCON_PREFIX_PATH', '').split(':')[0]
-        ws = os.path.dirname(prefix) if prefix else ''
-    if not ws:
-        ws = os.path.expanduser('~/ament_ws')
-    return os.path.join(os.path.expanduser(ws), 'src')
-
-
-def _git(repo, *cmd, timeout=GIT_TIMEOUT_S):
-    """
-    Run a git command in `repo`. Returns (ok, stdout-stripped).
-
-    Credential and host-key prompts are disabled so an unauthenticated remote
-    fails immediately instead of blocking the check on stdin.
-    """
-    env = dict(os.environ,
-               GIT_TERMINAL_PROMPT='0',
-               GIT_ASKPASS='',
-               SSH_ASKPASS='',
-               GIT_SSH_COMMAND='ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new')
-    try:
-        res = subprocess.run(['git', '-C', repo, *cmd],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             text=True, timeout=timeout, env=env)
-        return res.returncode == 0, res.stdout.strip()
-    except Exception:
-        return False, ''
-
-
-def check_repo_git_status(repo):
-    """
-    Report the git state of a single workspace repo, and whether the remote has
-    a newer commit than the local checkout.
-
-    Read-only: queries the remote with `git ls-remote` rather than fetching, so
-    nothing in the repo is modified.
-
-    Returns a dict with name, branch, sha, dirty, status, detail and command.
-    """
-    out = {'name': os.path.basename(repo.rstrip('/')), 'branch': '', 'sha': '',
-           'dirty': False, 'status': GIT_NOT_A_REPO, 'detail': '', 'command': None}
-
-    ok, _ = _git(repo, 'rev-parse', '--git-dir')
-    if not ok:
-        return out
-
-    ok, out['sha'] = _git(repo, 'rev-parse', '--short', 'HEAD')
-    if not ok:
-        out['detail'] = 'no commits'
-        return out
-
-    _, porcelain = _git(repo, 'status', '--porcelain')
-    out['dirty'] = bool(porcelain)
-
-    _, branch = _git(repo, 'rev-parse', '--abbrev-ref', 'HEAD')
-    out['branch'] = branch
-
-    if branch == 'HEAD':
-        out['status'] = GIT_DETACHED
-        return out
-
-    ok, upstream = _git(repo, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}')
-    if not ok or '/' not in upstream:
-        out['status'] = GIT_NO_UPSTREAM
-        return out
-
-    remote, remote_branch = upstream.split('/', 1)
-    ok, ls = _git(repo, 'ls-remote', '--heads', remote, remote_branch)
-    if not ok:
-        out['status'] = GIT_UNREACHABLE
-        out['detail'] = f'could not query {remote}'
-        return out
-    if not ls:
-        # The remote answered but has no such branch (deleted upstream, or never pushed)
-        out['status'] = GIT_NO_BRANCH
-        out['detail'] = f'{upstream} no longer exists'
-        return out
-
-    remote_sha = ls.split()[0]
-    _, local_sha = _git(repo, 'rev-parse', 'HEAD')
-
-    if remote_sha == local_sha:
-        out['status'] = GIT_OK
-        return out
-
-    # The remote commit is only comparable if it's already in the local object
-    # store (i.e. someone has fetched since it was pushed). If it isn't, the
-    # remote is simply ahead of anything we know about.
-    have_remote, _ = _git(repo, 'cat-file', '-e', f'{remote_sha}^{{commit}}')
-    if not have_remote:
-        out['status'] = GIT_UPDATE
-        out['detail'] = f'{upstream} at {remote_sha[:7]}'
-        out['command'] = f'git -C {repo} pull'
-        return out
-
-    behind, _ = _git(repo, 'merge-base', '--is-ancestor', local_sha, remote_sha)
-    ahead, _  = _git(repo, 'merge-base', '--is-ancestor', remote_sha, local_sha)
-    if behind:
-        _, n = _git(repo, 'rev-list', '--count', f'{local_sha}..{remote_sha}')
-        out['status'] = GIT_BEHIND
-        out['detail'] = f'{n} commit(s) behind {upstream}'
-        out['command'] = f'git -C {repo} pull'
-    elif ahead:
-        _, n = _git(repo, 'rev-list', '--count', f'{remote_sha}..{local_sha}')
-        out['status'] = GIT_AHEAD
-        out['detail'] = f'{n} unpushed commit(s) vs {upstream}'
-    else:
-        _, n_behind = _git(repo, 'rev-list', '--count', f'{local_sha}..{remote_sha}')
-        _, n_ahead  = _git(repo, 'rev-list', '--count', f'{remote_sha}..{local_sha}')
-        out['status'] = GIT_DIVERGED
-        out['detail'] = f'{n_ahead} ahead / {n_behind} behind {upstream}'
-
-    return out
-
-
-def check_workspace_repos():
-    """
-    Check every repo in the ROS2 workspace src directory, concurrently.
-
-    Returns (src_dir, [status dicts sorted by name]). The list is empty if the
-    workspace directory doesn't exist.
-    """
-    src = ament_src_dir()
-    if not os.path.isdir(src):
-        return src, []
-
-    repos = sorted(os.path.join(src, d) for d in os.listdir(src)
-                   if os.path.isdir(os.path.join(src, d)))
-    if not repos:
-        return src, []
-
-    try:
-        with ThreadPoolExecutor(max_workers=min(8, len(repos))) as pool:
-            results = list(pool.map(check_repo_git_status, repos))
-    except Exception:
-        results = [check_repo_git_status(p) for p in repos]
-
-    return src, sorted(results, key=lambda x: x['name'].lower())
-
-
-def print_workspace_repos(repos, indent=4):
-    """Print one line per workspace repo: branch, sha and update state."""
-    col = max(len(x['name']) for x in repos)
-    pad = ' ' * indent
-    for x in repos:
-        if x['status'] == GIT_NOT_A_REPO:
-            _detail(f'{pad}{x["name"]:<{col}} : {GIT_NOT_A_REPO}', fg='white')
-            continue
-
-        where = f'{x["branch"]} @ {x["sha"]}' if x['branch'] else f'@ {x["sha"]}'
-        if x['dirty']:
-            where += ' *'
-
-        if x['status'] in GIT_NEEDS_PULL:
-            note = x['detail'] or x['status']
-            _detail(click.style(f'{pad}{x["name"]:<{col}} : {where}', fg='white')
-                    + click.style(f'  (Update Available: {note})', fg='yellow', bold=True))
-        elif x['status'] == GIT_OK:
-            _detail(f'{pad}{x["name"]:<{col}} : {where}  (up to date)', fg='white')
-        else:
-            detail = f' — {x["detail"]}' if x['detail'] else ''
-            _detail(f'{pad}{x["name"]:<{col}} : {where}  ({x["status"]}{detail})', fg='white')
-
-    if any(x['dirty'] for x in repos):
-        print_info('* = uncommitted local changes', indent=indent)
-
-
-def check_repos():
-    """Standalone --repos mode: report the git state of every workspace repo."""
     print_section('ROS2 Workspace Repos')
-
-    src, repos = check_workspace_repos()
-    print_info(f'Workspace: {src}', indent=2)
-    if not repos:
-        print_warn(f'No repos found in {src}')
-        return False
-
-    print_workspace_repos(repos)
-
-    cmds = [x['command'] for x in repos if x['command']]
-    unreachable = [x['name'] for x in repos if x['status'] == GIT_UNREACHABLE]
-    if unreachable:
-        print_warn('Could not reach the remote for: ' + ', '.join(unreachable))
-    if cmds:
+    result, err = run_update_check('ros_workspace')
+    print_update_result(result, err)
+    if pending_items(result):
         print_section('Commands To Run')
         click.echo()
-        for cmd in cmds:
-            click.secho(f'    {cmd}', fg='green', bold=True)
+        click.secho(f'    {UPDATE_TOOLS["ros_workspace"]} --auto_install', fg='green', bold=True)
         click.echo()
-        print_info('Rebuild after pulling:  cd ~/ament_ws && colcon build --symlink-install')
-    else:
+    elif result is not None:
         click.secho('\n  All workspace repos are up to date.', fg='green', bold=True)
-
-    return not unreachable
+    return result is not None and result['complete']
 
 
 # ==============================================================================
 # Check functions
 # ==============================================================================
 
-def print_software_versions():
+def print_software_versions() -> None:
+    """
+    List the installed Stretch software versions: pip packages, Python, ROS 2 packages.
+
+    Whether they are up to date is reported by check_available_updates().
+
+    Returns:
+        None.
+    """
     print_section('Software Versions')
 
     core, pip_extras = discover_pip_packages()
     py_ver = f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}'
 
-    # Ask PyPI (once, concurrently) which hello-robot-* packages have newer releases
-    updates, pypi_reachable = check_pypi_updates({**core, **pip_extras})
-
-    print_version_info(f'hello-robot-stretch4-body : {core["hello-robot-stretch4-body"]}',
-                       updates.get('hello-robot-stretch4-body'))
-    print_version_info(f'hello-robot-stretch4-urdf : {core["hello-robot-stretch4-urdf"]}',
-                       updates.get('hello-robot-stretch4-urdf'))
+    print_info(f'hello-robot-stretch4-body : {core["hello-robot-stretch4-body"]}')
+    print_info(f'hello-robot-stretch4-urdf : {core["hello-robot-stretch4-urdf"]}')
     print_info(f'Python                    : {py_ver}')
 
     ros_distro = os.environ.get('ROS_DISTRO', '')
@@ -591,7 +461,7 @@ def print_software_versions():
         col = max(len(k) for k in pip_extras)
         print_group('\n  Python / pip:')
         for name in sorted(pip_extras):
-            print_version_info(f'  {name:<{col}} : {pip_extras[name]}', updates.get(name))
+            print_info(f'  {name:<{col}} : {pip_extras[name]}')
 
     # ROS2 packages — auto-discovered via AMENT_PREFIX_PATH
     try:
@@ -622,51 +492,38 @@ def print_software_versions():
     except Exception:
         pass
 
-    # ROS2 workspace repos — git branch/sha and whether the remote is ahead
-    src, repos = check_workspace_repos()
-    if repos:
-        print_group(f'\n  ROS2 Workspace ({src}):')
-        print_workspace_repos(repos, indent=4)
-
-    return {**core, **pip_extras}, updates, pypi_reachable, repos
-
 
 UPDATES_SECTION = 'Updates'
 
 
-def check_available_updates(installed, pip_updates, pypi_reachable, repos):
+def check_available_updates(checks: dict[str, tuple[dict | None, str | None]]) -> None:
     """
-    Warn about the updates --check_updates would find without stopping the server:
-    newer hello-robot-* releases on PyPI, and workspace repos behind their remote.
-    Firmware is left out, since querying it needs exclusive access to the USB devices.
+    Summarize the software updates found by stretch_update_python_packages and
+    stretch_update_ros_workspace. Firmware and services have their own sections.
 
-    Takes what print_software_versions() already gathered, so nothing is queried twice.
+    Args:
+        checks: Results of run_update_checks(), including 'python_packages' and 'ros_workspace'.
+
+    Returns:
+        None.
     """
     print_section(UPDATES_SECTION)
-
-    if not pypi_reachable:
-        print_warn('Could not reach PyPI — pip update availability not checked')
-    elif pip_updates:
-        print_warn(f'{len(pip_updates)} pip package update(s) available:')
-        col = max(len(n) for n in pip_updates)
-        for name in sorted(pip_updates):
-            print_info(f'{name:<{col}} : {installed[name]} → {pip_updates[name]}')
-        print_info(f'Update with: {PIP_UPDATE_CMD} ' + ' '.join(sorted(pip_updates)))
-    else:
-        print_result(True, 'hello-robot pip packages are up to date')
-
-    behind = [x['name'] for x in repos if x['status'] in GIT_NEEDS_PULL]
-    unreachable = [x['name'] for x in repos if x['status'] == GIT_UNREACHABLE]
-    if behind:
-        print_warn(f'{len(behind)} ROS2 workspace repo(s) behind their remote: ' + ', '.join(behind))
-        print_info('Run with --repos for the git commands to update them')
-    elif repos and not unreachable:
-        print_result(True, 'ROS2 workspace repos are up to date')
-    if unreachable:
-        print_warn('Could not reach the remote for: ' + ', '.join(unreachable))
-
-    print_info('Firmware updates are not checked here — run with --check_updates '
-               '(stops the robot server while it queries the boards)', indent=2)
+    for name, label in (('python_packages', 'Stretch Python packages'), ('ros_workspace', 'ROS2 workspace')):
+        result, err = checks[name]
+        if result is None:
+            print_warn(err)
+            continue
+        pending = pending_items(result)
+        if pending:
+            print_warn(f'{label}: {len(pending)} update(s) available')
+            for item in pending:
+                print_info(_item_text(item))
+            print_info(f'Update with: {UPDATE_TOOLS[name]}', indent=4)
+        elif result['complete']:
+            print_result(True, f'{label} up to date')
+        for warning in result['warnings']:
+            print_warn(f'{label}: {warning}')
+    print_info('Update everything at once with: stretch_update', indent=2)
 
 
 def check_usb_devices():
@@ -697,290 +554,163 @@ def check_usb_devices():
     return all_pass
 
 
-DEVICE_LABELS = {
-    'hello-motor-arm':    'Arm Stepper',
-    'hello-motor-lift':   'Lift Stepper',
-    'hello-motor-omni-0': 'Omni Wheel 0',
-    'hello-motor-omni-1': 'Omni Wheel 1',
-    'hello-motor-omni-2': 'Omni Wheel 2',
-    'hello-power-periph': 'Power Periph (pimu2)',
-    'hello-pixart-j3':    'PixArt J3 (line sensor)',
-    'hello-esp32':        'ESP32',
-}
-
-# Firmware version can't be read back from the PixArt J3, nor from ESP32 firmware
-# before hello-esp.v0.2.0p1 (FirmwareInstalled.is_version_known says which)
-
-
-def firmware_use_device() -> dict[str, bool]:
+def check_firmware_versions(checks: dict[str, tuple[dict | None, str | None]] | None = None) -> bool | None:
     """
-    Build the set of devices whose firmware should be queried.
+    Report each board's firmware against the recommended release, via stretch_update_firmware.
 
-    Every SE4 device is queried. Boards listed in UNQUERYABLE_FIRMWARE are
-    checked for presence only, since their firmware version cannot be read.
+    The firmware is read through the running stretch_body_server, so the server keeps running.
+
+    Args:
+        checks: Results of run_update_checks() that include 'firmware', or None to run the check here.
 
     Returns:
-        A mapping from device name to True for each device to query.
+        None if the check couldn't run, else False if a board is missing or runs
+        firmware this stretch4_body can't talk to. Available updates only warn.
     """
-    return {
-        'hello-esp32':        True,
-        'hello-motor-arm':    True,
-        'hello-motor-lift':   True,
-        'hello-motor-omni-0': True,
-        'hello-motor-omni-1': True,
-        'hello-motor-omni-2': True,
-        'hello-power-periph': True,
-        'hello-pixart-j3':    True,
-    }
+    print_section('Firmware')
+    result, err = checks['firmware'] if checks and 'firmware' in checks else run_update_check('firmware')
+    passed = print_update_result(result, err)
+    if pending_items(result):
+        print_info(f'Update with: {UPDATE_TOOLS["firmware"]}', indent=2)
+    if passed is None:
+        _SKIP_REASONS['Firmware'] = err or next(iter(result['warnings']), 'firmware could not be read')
+    return passed
 
 
-def query_firmware(use_device):
+def check_services(checks: dict[str, tuple[dict | None, str | None]] | None = None) -> bool | None:
     """
-    Query installed and recommended firmware with all SDK log/print output suppressed.
-    The robot server must be stopped first (exclusive USB access).
+    Report the robot's background services and power configuration, via stretch_update_services.
 
-    Returns (fw_installed, fw_recommended, error_str). fw_installed is None if the
-    query failed; fw_recommended is None if the available-firmware lookup failed
-    (e.g. no internet).
+    This includes the power service's requirement on the power board firmware.
+
+    Args:
+        checks: Results of run_update_checks() that include 'services', or None to run the check here.
+
+    Returns:
+        None if the check couldn't run, else False if a service has a problem.
+        Services that aren't installed only warn.
     """
-    from stretch4_body.core.factory.firmware_installed import FirmwareInstalled
-    from stretch4_body.core.factory.firmware_recommended import FirmwareRecommended
-
-    logging.disable(logging.CRITICAL)
-    _old_stdout, _old_stderr = sys.stdout, sys.stderr
-    sys.stdout = sys.stderr = io.StringIO()
-    try:
-        fw_installed = FirmwareInstalled(use_device)
-    except Exception as e:
-        sys.stdout, sys.stderr = _old_stdout, _old_stderr
-        logging.disable(logging.NOTSET)
-        return None, None, str(e)
-    try:
-        fw_recommended = FirmwareRecommended(use_device, installed=fw_installed)
-    except Exception:
-        fw_recommended = None
-    sys.stdout, sys.stderr = _old_stdout, _old_stderr
-    logging.disable(logging.NOTSET)
-    return fw_installed, fw_recommended, None
+    print_section('Services')
+    result, err = checks['services'] if checks and 'services' in checks else run_update_check('services')
+    passed = print_update_result(result, err)
+    if pending_items(result):
+        print_info(f'Install with: {UPDATE_TOOLS["services"]}', indent=2)
+    if passed is None:
+        _SKIP_REASONS['Services'] = err or next(iter(result['warnings']), 'services could not be checked')
+    return passed
 
 
-def check_firmware_versions():
-    """Query installed firmware via FirmwareInstalled. Server must be stopped first."""
-    print_section('Firmware Versions')
+def _print_pip_rows(result: dict) -> None:
+    """
+    Print the installed hello-robot-* packages as 'name : current → latest' rows.
 
-    use_device = firmware_use_device()
-    fw_installed, fw_recommended, err = query_firmware(use_device)
-    if fw_installed is None:
-        print_warn(f'Could not query firmware: {err}')
-        return True
+    The diagnostics report parses these rows, so keep the format.
 
-    all_pass = True
-    for dev_name, enabled in use_device.items():
-        if not enabled:
-            continue
-        label = DEVICE_LABELS.get(dev_name, dev_name)
+    Args:
+        result: stretch_update_python_packages' JSON result.
 
-        if not fw_installed.is_device_valid(dev_name):
-            print_result(False, f'{label}: not found / comms failure')
-            all_pass = False
-            continue
-
-        if not fw_installed.is_version_known(dev_name):
-            dev_present = os.path.exists(f'/dev/{dev_name}')
-            status = 'present' if dev_present else 'not present'
-            print_result(dev_present, f'{label}: {status} (firmware version not queryable)')
-            if dev_name == 'hello-esp32' and dev_present:
-                print_warn(f'{label}: firmware older than hello-esp.v0.2.0p1 has no RPC. Update it: '
-                           'REx_firmware_updater --install --esp32')
-            if not dev_present:
-                all_pass = False
-            continue
-
-        fw_ver   = fw_installed.config_info[dev_name]['board_info']['firmware_version']
-        proto    = fw_installed.config_info[dev_name]['board_info'].get('protocol_version', '?')
-        hw_id    = fw_installed.config_info[dev_name]['board_info'].get('hardware_id', '?')
-        proto_ok = fw_installed.config_info[dev_name].get('installed_protocol_valid', True)
-
-        up_to_date = True
-        rec_str = ''
-        if fw_recommended is not None:
-            rec = fw_recommended.recommended.get(dev_name)
-            installed_ver = fw_installed.get_version(dev_name)
-            if rec is not None:
-                if rec > installed_ver:
-                    up_to_date = False
-                    rec_str = f' → recommended: {rec}'
-                elif rec < installed_ver:
-                    rec_str = ' (dev/ahead of recommended)'
-
-        detail = f'protocol: {proto}  |  hw_id: {hw_id}  |  proto_valid: {proto_ok}'
-        if not proto_ok:
-            print_result(False, f'{label}: {fw_ver}{rec_str}')
-            print_info(detail)
-            all_pass = False
-        elif not up_to_date:
-            print_warn(f'{label}: {fw_ver}{rec_str}')
-            print_info(detail)
+    Returns:
+        None.
+    """
+    rows = [i for i in result['items'] if i['group'] == 'Installed packages']
+    if not rows:
+        print_warn('No hello-robot-* packages found in this environment')
+        return
+    col = max(len(i['name']) for i in rows)
+    for item in rows:
+        current = item['installed'] or 'none'  # One token: the report's pip row parser expects it
+        if item['pending']:
+            click.secho(f'    {item["name"]:<{col}} : {current}  →  {item["available"] or "?"}', fg='yellow', nl=False)
+            click.secho('  (Update Available)', fg='yellow', bold=True)
         else:
-            print_result(True, f'{label}: {fw_ver}{rec_str}')
-            print_info(detail)
-
-    return all_pass
+            note = 'up to date' if item['status'] == ITEM_OK else (item['detail'] or 'not checked')
+            print_info(f'{item["name"]:<{col}} : {current}  ({note})')
 
 
-def collect_firmware_updates():
+def _print_firmware_table(result: dict) -> None:
     """
-    Delegate the firmware check to FirmwareRecommended — the same report and
-    recommendation that `REx_firmware_updater --recommended` produces — and capture
-    its output. The robot server must be stopped before calling this.
+    Print the firmware items as the DEVICE | INSTALLED | RECOMMENDED | ACTION table
+    that REx_firmware_updater --recommended prints, which the diagnostics report parses.
 
-    Returns a dict with:
-      table   : the recommended-firmware table as printed by the firmware tooling
-      command : the 'REx_firmware_updater --install ...' line it recommends, or None
-      error   : message if the check could not be run, else None
+    Args:
+        result: stretch_update_firmware's JSON result.
+
+    Returns:
+        None.
     """
-    out = {'table': '', 'command': None, 'error': None}
-
-    use_device = firmware_use_device()
-    fw_installed, fw_recommended, err = query_firmware(use_device)
-    if fw_installed is None:
-        out['error'] = f'Could not query firmware: {err}'
-        return out
-    if fw_recommended is None:
-        out['error'] = ('Could not fetch the available firmware list — '
-                        'check the robot\'s internet connection')
-        return out
-
-    # Capture the tool's own report instead of re-deriving which boards need flashing
-    logging.disable(logging.CRITICAL)
-    _old_stdout, _old_stderr = sys.stdout, sys.stderr
-    sys.stdout = sys.stderr = buf = io.StringIO()
-    try:
-        fw_recommended.pretty_print()
-        fw_recommended.print_recommended_args()
-    except Exception as e:
-        sys.stdout, sys.stderr = _old_stdout, _old_stderr
-        logging.disable(logging.NOTSET)
-        out['error'] = f'Firmware recommendation failed: {e}'
-        return out
-    finally:
-        sys.stdout, sys.stderr = _old_stdout, _old_stderr
-        logging.disable(logging.NOTSET)
-
-    # print_recommended_args() emits 'REx_firmware_updater --install  --pimu ...' when an
-    # upgrade is recommended, or 'Firmware upgrade not necessary' when nothing is needed.
-    SKIP = ('Run recommended command', 'Collecting information', 'Firmware upgrade not necessary')
-    table = []
-    for line in buf.getvalue().splitlines():
-        stripped = line.strip()
-        if stripped.startswith('REx_firmware_updater'):
-            out['command'] = ' '.join(stripped.split())
-            continue
-        if stripped.startswith(SKIP):
-            continue
-        line = line.rstrip()
-        if not line and (not table or not table[-1]):
-            continue  # drop leading blanks and collapse blank runs
-        table.append(line)
-    out['table'] = '\n'.join(table).rstrip()
-
-    return out
+    click.secho('%s | %s | %s | %s ' % ('DEVICE'.ljust(25), 'INSTALLED'.ljust(25), 'RECOMMENDED'.ljust(25),
+                                         'ACTION'.ljust(25)), fg='cyan', bold=True)
+    click.secho('-' * 110, fg='cyan', bold=True)
+    for item in result['items']:
+        if item['status'] == ITEM_OK:
+            action, recommended = 'At most recent version', item['available'] or item['installed']
+        elif item['pending']:
+            action, recommended = 'Upgrade recommended', item['available']
+        else:
+            action, recommended = item['detail'] or item['status'], item['available']
+        click.secho('%s | %s | %s | %s ' % (item['name'].upper().ljust(25), (item['installed'] or 'No device').ljust(25),
+                                             (recommended or '').ljust(25), action.ljust(25)), fg='white')
 
 
-def _print_pip_row(name, current, latest, col, checked=True):
-    """Print one 'package : current → latest' row."""
-    if latest:
-        click.secho(f'    {name:<{col}} : {current}  →  {latest}', fg='yellow', nl=False)
-        click.secho('  (Update Available)', fg='yellow', bold=True)
-    else:
-        print_info(f'{name:<{col}} : {current}' + ('  (up to date)' if checked else '  (not checked)'))
-
-
-def check_updates():
+def check_updates() -> bool:
     """
-    Report pip and firmware updates, then print the exact commands to apply them.
-    Stops and restarts the robot server, since firmware queries need the USB devices.
+    Report every available update (pip packages, ~/repos, ROS 2 workspace, services,
+    firmware) from the stretch_update_* tools, then print the commands to apply them.
 
-    Returns True if both checks completed — not whether updates were found.
+    Nothing is stopped: firmware is read through the running server.
+
+    Returns:
+        True if every check completed, whether or not updates were found.
     """
     click.secho('\n======== Update Check ========', fg='cyan', bold=True)
+    checks = run_update_checks(list(UPDATE_TOOLS))
 
-    # ---- pip packages ------------------------------------------------------
     print_section('Python / pip Packages')
-    core, extras = discover_pip_packages()
-    installed   = {**core, **extras}
-    hello_pkgs  = sorted(n for n in installed if n.lower().startswith('hello-robot-'))
-    pip_updates, pypi_reachable = check_pypi_updates(installed)
-
-    if not hello_pkgs:
-        print_warn('No hello-robot-* packages found in this environment')
+    result, err = checks['python_packages']
+    if result is None:
+        print_warn(err)
     else:
-        col = max(len(n) for n in hello_pkgs)
-        for name in hello_pkgs:
-            current = installed[name]
-            checked = pypi_reachable and current not in ('unknown', '')
-            _print_pip_row(name, current, pip_updates.get(name), col, checked)
-    if not pypi_reachable:
-        print_warn('Could not reach PyPI — pip update check incomplete')
+        _print_pip_rows(result)
+        print_update_result(result, None, groups=('Git repos in ~/repos',), show_groups=True)
 
-    # ---- ROS2 workspace repos ---------------------------------------------
     print_section('ROS2 Workspace Repos')
-    src, repos = check_workspace_repos()
-    git_unreachable = []
-    if not repos:
-        print_warn(f'No repos found in {src}')
-    else:
-        print_info(f'Workspace: {src}', indent=2)
-        print_workspace_repos(repos)
-        git_unreachable = [x['name'] for x in repos if x['status'] == GIT_UNREACHABLE]
-        if git_unreachable:
-            print_warn('Could not reach the remote for: ' + ', '.join(git_unreachable))
+    print_update_result(*checks['ros_workspace'], show_groups=True)
 
-    # ---- firmware ----------------------------------------------------------
+    print_section('Services')
+    print_update_result(*checks['services'])
+
     print_section('Firmware')
-    click.secho('  Firmware queries need exclusive access to the USB devices.', fg='yellow')
-    _kill_server()
-    fw = collect_firmware_updates()
-    _restart_server()
-
-    if fw['error']:
-        print_warn(fw['error'])
+    result, err = checks['firmware']
+    if result is None:
+        print_warn(err)
     else:
-        # Printed unindented — the table is already 110 columns wide
-        for line in fw['table'].splitlines():
-            click.secho(line, fg='white')
+        # Printed unindented: the table is already 110 columns wide
+        if result['items']:
+            _print_firmware_table(result)
+        for warning in result['warnings']:
+            print_warn(warning)
 
-    # ---- copy-paste commands ----------------------------------------------
     print_section('Commands To Run')
-    cmds = []
-    if pip_updates:
-        cmds.append(f'{PIP_UPDATE_CMD} ' + ' '.join(sorted(pip_updates)))
-    if fw['command']:
-        cmds.append(fw['command'])
-    git_cmds = [x['command'] for x in repos if x['command']]
-
-    if cmds or git_cmds:
+    commands = [f'{UPDATE_TOOLS[name]} --auto_install' for name in UPDATE_TOOLS if pending_items(checks[name][0])]
+    incomplete = [UPDATE_TOOLS[name] for name, (result, _) in checks.items()
+                  if result is None or not result['complete']]
+    if commands:
         click.echo()
-        for cmd in cmds:
+        for cmd in commands:
             click.secho(f'    {cmd}', fg='green', bold=True)
-        if git_cmds:
-            if cmds:
-                click.echo()
-            for cmd in git_cmds:
-                click.secho(f'    {cmd}', fg='green', bold=True)
-            click.secho('    cd ~/ament_ws && colcon build --symlink-install', fg='green', bold=True)
         click.echo()
-        if len(cmds) > 1:
-            print_info('Run them in this order — a newer stretch4_body may recommend newer firmware.')
+        if len(commands) > 1:
+            print_info('Run them in this order (a newer stretch4_body may recommend newer firmware), '
+                       'or all at once with: stretch_update --auto_install')
         print_info('Re-run with --check_updates afterwards to confirm.')
-    elif not pypi_reachable or fw['error'] or git_unreachable:
-        print_warn('No updates found, but the check was incomplete (see warnings above)')
+    elif incomplete:
+        print_warn('No updates found, but these checks were incomplete (see warnings above): ' + ', '.join(incomplete))
     else:
         click.secho('\n  Everything is up to date — no commands to run.', fg='green', bold=True)
     click.echo()
 
     # Exit status reflects whether the checks ran, not whether updates were found
-    return pypi_reachable and not fw['error'] and not git_unreachable
+    return not incomplete
 
 
 def check_power_periph():
@@ -2030,30 +1760,6 @@ def check_sensors():
 # Server lifecycle helpers
 # ==============================================================================
 
-def _kill_server():
-    _echo('  Stopping robot server...', fg='yellow')
-    ret = subprocess.call(
-        ['stretch_body_server', '--kill'],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    )
-    if ret == 0:
-        _echo('  Server stopped.', fg='yellow')
-    else:
-        _echo(f'  Server stop may have failed (exit code {ret}).', fg='yellow')
-    return ret == 0
-
-
-def _restart_server():
-    _echo('  Restarting robot server...', fg='yellow')
-    subprocess.Popen(
-        ['stretch_body_server', '--restart'],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    _echo('  Server restarting in background.', fg='yellow')
-
-
 # ==============================================================================
 # Diagnostics export
 # ==============================================================================
@@ -2375,12 +2081,11 @@ USB link speeds.
     $ stretch_system_check --check_updates
 
 The installed hello-robot-* pip packages against the latest on PyPI, the git
-status of the ROS 2 workspace repos, the firmware version of every board
-against the version this software release expects, and the exact commands that
-would apply each update. This was the last thing the export ran, because it is
-the one capture that stops the robot server; the server was restarted
-immediately afterwards, so a matching stop/start in stretch_body_server_logs/
-around the export timestamp is expected, not a fault.
+status of ~/repos and the ROS 2 workspace repos, the robot's background services,
+the firmware version of every board against the version this software release
+expects, and the stretch_update_* commands that would apply each update. It comes
+from the stretch_update_* tools (hello-robot-stretch4-install) run with --check,
+which read firmware through the running robot server without stopping it.
 
 {commands_section}
 
@@ -2510,10 +2215,7 @@ def export_diagnostics(export_dir):
                     print_warn(f'Could not copy {log}: {e}')
             contents['session_logs'] = sorted(os.listdir(log_dir))
 
-        # 8. The update check. It runs last because it stops the robot server to query
-        #    firmware, which would otherwise disturb every capture above.
-        print_warn('stretch_system_check --check_updates stops the robot server to query '
-                   'firmware; it restarts in the background afterwards')
+        # 8. The update check (stretch_update_* --check)
         captures['stretch_system_check_updates.txt'] = _run_tool(
             'stretch_system_check.py', ['--check_updates'] + passthrough,
             'stretch_system_check --check_updates')
@@ -2557,7 +2259,7 @@ def export_diagnostics(export_dir):
 # ==============================================================================
 
 _ALL_CHECKS = [
-    'USB Devices', 'Firmware',
+    'USB Devices', 'Firmware', 'Services',
     'Power/Battery', 'ESP32', 'Line Sensors',
     'Eye LEDs', 'Calibrations', 'Audio',
     'OmniBase', 'Arm', 'Lift', 'End-of-Arm', 'IMU',
@@ -2586,10 +2288,8 @@ def main():
     if args.firmware:
         with working():
             print_section('Firmware Check Mode')
-            _kill_server()
             results['USB Devices'] = check_usb_devices()
             results['Firmware']    = check_firmware_versions()
-            _restart_server()
 
         print_section('Summary')
         all_pass = True
@@ -2616,9 +2316,14 @@ def main():
 
     # Full system check
     with working():
-        check_available_updates(*print_software_versions())
+        print_software_versions()
+        # Before connecting to the robot: with --direct, a firmware check that finds no
+        # server reads the boards itself, and must be done before Robot() opens them
+        update_checks = run_update_checks(list(UPDATE_TOOLS))
+        check_available_updates(update_checks)
         results['USB Devices'] = check_usb_devices()
-        results['Firmware']    = None  # requires --firmware
+        results['Firmware']    = check_firmware_versions(update_checks)
+        results['Services']    = check_services(update_checks)
         results['Calibrations'] = check_calibrations()
 
         if args.direct:
@@ -2664,10 +2369,8 @@ def main():
     for name in _ALL_CHECKS:
         passed = results.get(name)
         if passed is None:
-            skip_reason = _SKIP_REASONS.get(name) or (
-                'run with --firmware to check' if name == 'Firmware' else 'server offline')
-            # Firmware is always skipped here, so it is only worth a line in verbose output
-            print_skip(f'{name} ({skip_reason})', expected=name == 'Firmware')
+            skip_reason = _SKIP_REASONS.get(name) or 'server offline'
+            print_skip(f'{name} ({skip_reason})')
         else:
             print_result(passed, name)
             if not passed:
@@ -3037,9 +2740,9 @@ def _build_actions(captures):
             'commands': [c['command'] for c in failed_captures if c['command']],
         })
 
-    # Checks that never ran. The firmware check is the exception: the system check
-    # skips it, but the bundle's --check_updates capture queries firmware itself, so
-    # that table is already here and there is nothing for the reader to go run.
+    # Checks that never ran. A skipped firmware check is the exception when the
+    # bundle's --check_updates capture has the firmware table anyway (it ran later),
+    # since there is then nothing for the reader to go run.
     covered = any(c.get('firmware') for c in captures)
     skipped = [(c, r['message']) for c in captures for s in c['sections']
                for r in s['results'] if r['status'] == 'SKIP'
