@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import sys
 import stretch4_body.core.hello_utils as hu
 hu.print_stretch_re_use()
 
@@ -14,8 +15,10 @@ else:
 
 a=Arm()
 if not a.startup():
-    exit()
-a.home()
+    print('Homing FAILED: unable to start up')
+    sys.exit(1)
+success = a.home()
 a.stop()
-
-
+print('Homing successful' if success else 'Homing FAILED')
+if not success:
+    sys.exit(1)
