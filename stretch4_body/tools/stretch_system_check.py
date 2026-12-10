@@ -1376,21 +1376,25 @@ def check_eye_animations():
         return True
 
 
+AUDIO_BANNER_LINES = ('For use with S T R E T C H (R) from Hello Robot Inc.', '-' * 69)
+
+
 def check_audio():
     print_section('Audio')
     cmd = [sys.executable, '-m', 'stretch4_body.tools.stretch_audio_test', '--check-only']
     try:
-        if not QUIET:
-            return subprocess.run(cmd).returncode == 0
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     except Exception as e:
         print_result(False, f'Failed to run audio tests: {e}')
         return False
 
-    # Replay the audio test's report through the helpers above, so only its problems
-    # are shown. Its own summary only repeats them, so it is dropped.
+    # Replay the audio test's report through the helpers above, as subsections of this
+    # one, so without --verbose only its problems are shown. Its banner was already
+    # printed at the top, and its own summary only repeats its results, so both are dropped.
     in_summary, reported = False, False
     for line in res.stdout.splitlines():
+        if line.strip() in AUDIO_BANNER_LINES:
+            continue
         header = _RE_SECTION.match(line.strip())
         if header:
             in_summary = header.group('title') == 'Summary'
