@@ -517,13 +517,42 @@ def auth_server(auth_keys):
     server.stop()
 
 
-def _remote_connects(client_dir, monkeypatch):
+def _remote_connects(client_dir, monkeypatch, with_error=False):
     monkeypatch.setattr(StretchBodyServer, "is_server_owned_by_current_user", staticmethod(lambda: True))
     client = StretchBodyClient(ip_address="127.0.0.1", auth_dir=client_dir)
     try:
-        return client.startup(verbose=False)
+        ok = client.startup(verbose=False)
+        return (ok, client.connection_error) if with_error else ok
     finally:
         client.stop()
+
+
+class _ServerWarnings:
+    """Collects the server's warnings while the block runs."""
+    def __enter__(self):
+        self.handler = _ListHandler()
+        self.handler.setLevel(logging.WARNING)
+        logging.getLogger("stretch_body_server").addHandler(self.handler)
+        return self
+
+    def __exit__(self, *exc):
+        logging.getLogger("stretch_body_server").removeHandler(self.handler)
+
+    @property
+    def text(self):
+        return "\n".join(self.handler.messages)
+
+
+def _run_server(server):
+    """Start `server`'s dispatch loop in a thread. Returns a function that stops the loop and the server."""
+    stop_event = threading.Event()
+    t = threading.Thread(target=_serve, args=(server, stop_event, []), daemon=True)
+    t.start()
+    def stop():
+        stop_event.set()
+        t.join(timeout=1.0)
+        server.stop()
+    return stop
 
 
 def test_auth_authorized_client_can_command_and_read_status(auth_server, auth_keys, monkeypatch):
@@ -544,16 +573,31 @@ def test_auth_authorized_client_can_command_and_read_status(auth_server, auth_ke
         client.stop()
 
 
-def test_auth_rejects_client_without_keys(auth_server, tmp_path, monkeypatch):
-    assert _remote_connects(tmp_path / "empty", monkeypatch) is False
+def test_auth_rejects_client_without_keys_and_says_why(auth_server, tmp_path, monkeypatch):
+    with _ServerWarnings() as server_log:
+        ok, why = _remote_connects(tmp_path / "empty", monkeypatch, with_error=True)
+        time.sleep(0.1)  # let the server loop log it
+    assert ok is False
+    assert "requires authentication, but this machine has no server key pinned for '127.0.0.1'" in why
+    # Whichever side notices the mismatch first hangs up, so the robot logs either reason
+    assert ("connected without authentication, but enable_network_auth is on" in server_log.text
+            or "dropped its connection during the handshake" in server_log.text)
 
 
-def test_auth_rejects_unauthorized_client_key(auth_server, auth_keys, tmp_path, monkeypatch):
+def test_auth_rejects_unauthorized_client_key_and_says_why(auth_server, auth_keys, tmp_path, monkeypatch):
     robot_dir, _ = auth_keys
     other = tmp_path / "other"
-    server_auth.generate_client_keypair(other)
+    other_key = server_auth.generate_client_keypair(other).decode()
     server_auth.trust_server("127.0.0.1", server_auth.server_public_key(robot_dir), other)
-    assert _remote_connects(other, monkeypatch) is False
+    with _ServerWarnings() as server_log:
+        ok, why = _remote_connects(other, monkeypatch, with_error=True)
+    assert ok is False
+    assert "refused this machine's key: it is not authorized" in why
+    assert f"authorize <name_for_this_machine> '{other_key}'" in why
+    assert "its key is not authorized on this robot" in server_log.text
+    assert other_key in server_log.text
+    # A client retrying every 100ms doesn't flood the log
+    assert server_log.text.count("Refused remote client") == 1
 
 
 def test_auth_rejects_impersonated_server(auth_keys, tmp_path, monkeypatch):
@@ -564,15 +608,40 @@ def test_auth_rejects_impersonated_server(auth_keys, tmp_path, monkeypatch):
     server_auth.authorize_client("laptop", server_auth.client_public_key(client_dir), impostor_dir)
     server = StretchBodyServer(enable_network_access="127.0.0.1", enable_network_auth=True, auth_dir=impostor_dir)
     assert server.startup() is True
-    stop_event = threading.Event()
-    t = threading.Thread(target=_serve, args=(server, stop_event, []), daemon=True)
-    t.start()
+    stop = _run_server(server)
     try:
-        assert _remote_connects(client_dir, monkeypatch) is False
+        with _ServerWarnings() as server_log:
+            ok, why = _remote_connects(client_dir, monkeypatch, with_error=True)
     finally:
-        stop_event.set()
-        t.join(timeout=1.0)
-        server.stop()
+        stop()
+    assert ok is False
+    assert "Most likely, the server key pinned here for 127.0.0.1 does not match the robot's key" in why
+    assert "could not decrypt its handshake" in server_log.text
+
+
+def test_pinned_client_refuses_unauthenticated_server_and_says_why(auth_keys, monkeypatch):
+    _, client_dir = auth_keys
+    server = StretchBodyServer(enable_network_access="127.0.0.1")
+    assert server.startup() is True
+    stop = _run_server(server)
+    try:
+        with _ServerWarnings() as server_log:
+            ok, why = _remote_connects(client_dir, monkeypatch, with_error=True)
+            time.sleep(0.1)
+    finally:
+        stop()
+    assert ok is False
+    assert "does not require authentication (enable_network_auth is off on it)" in why
+    assert "untrust 127.0.0.1" in why
+    assert ("it requires authentication" in server_log.text
+            or "dropped its connection during the handshake" in server_log.text)
+
+
+def test_unreachable_server_is_not_blamed_on_auth(auth_keys):
+    _, client_dir = auth_keys
+    client = StretchBodyClient(ip_address="127.0.0.1", auth_dir=client_dir)
+    assert client.startup(verbose=False) is False
+    assert client.connection_error is None
 
 
 def test_auth_keeps_local_ipc_clients_working(auth_server):
@@ -581,16 +650,58 @@ def test_auth_keeps_local_ipc_clients_working(auth_server):
     client.stop()
 
 
-def test_auth_drops_network_access_if_authenticator_dies(auth_server, auth_keys, monkeypatch):
+def _client_with_unauthorized_key(robot_dir, tmp_path):
+    """A client that knows the robot's real public key, but whose own key isn't authorized."""
+    d = tmp_path / "intruder"
+    server_auth.generate_client_keypair(d)
+    server_auth.trust_server("127.0.0.1", server_auth.server_public_key(robot_dir), d)
+    return d
+
+
+def test_auth_refuses_everyone_when_authenticator_is_not_running(auth_server, auth_keys, tmp_path, monkeypatch):
+    # Layer 1: with no ZAP handler bound, libzmq would otherwise admit any client that knows
+    # the robot's public key. ZAP_ENFORCE_DOMAIN makes it refuse instead.
     server, _ = auth_server
-    _, client_dir = auth_keys
-    monkeypatch.setattr(server.auth, "is_alive", lambda: False)
-    time.sleep(0.1)  # let the dispatch loop notice
-    assert server._tcp_endpoints == []
+    robot_dir, client_dir = auth_keys
+    server.auth.stop()
+    assert _remote_connects(_client_with_unauthorized_key(robot_dir, tmp_path), monkeypatch) is False
     assert _remote_connects(client_dir, monkeypatch) is False
     local = StretchBodyClient()
     assert local.startup() is True
     local.stop()
+
+
+def test_auth_refuses_everyone_while_server_loop_is_not_servicing_auth(auth_keys, monkeypatch):
+    # Layer 2: the handler only answers from the server loop, so if the loop stops servicing it,
+    # handshakes wait and nobody gets in, not even an authorized client.
+    robot_dir, client_dir = auth_keys
+    server = StretchBodyServer(enable_network_access="127.0.0.1", enable_network_auth=True, auth_dir=robot_dir)
+    assert server.startup() is True
+    stop_event = threading.Event()
+
+    def echo_admin_without_auth():
+        while not stop_event.is_set():
+            if server.socket_admin.poll(5):
+                server.socket_admin.send(server.socket_admin.recv())
+
+    t = threading.Thread(target=echo_admin_without_auth, daemon=True)
+    t.start()
+    try:
+        assert _remote_connects(client_dir, monkeypatch) is False
+        local = StretchBodyClient()
+        assert local.startup() is True
+        local.stop()
+    finally:
+        stop_event.set()
+        t.join(timeout=1.0)
+        server.stop()
+
+
+def test_auth_handler_error_denies_client(auth_server, auth_keys, monkeypatch):
+    server, _ = auth_server
+    _, client_dir = auth_keys
+    monkeypatch.setattr(server.auth, "_clients", None)  # any lookup now raises
+    assert _remote_connects(client_dir, monkeypatch) is False
 
 
 def _server_startup_logs(server, expected=True):
@@ -639,6 +750,7 @@ def test_network_access_with_auth_does_not_warn(auth_keys):
     assert "NOT SECURE" not in _server_startup_logs(server)
 
 
-def test_remote_failure_mentions_auth_setup(tmp_path):
+def test_refusal_reason_is_logged_to_the_user(auth_server, tmp_path):
     text = _client_startup_errors(StretchBodyClient(ip_address="127.0.0.1", auth_dir=tmp_path / "none"))
+    assert "Not able to connect to the Stretch Body Server at 127.0.0.1" in text
     assert "stretch_body_server_auth client-init" in text

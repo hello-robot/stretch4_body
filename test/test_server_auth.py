@@ -123,3 +123,45 @@ def test_cli_end_to_end(tmp_path, monkeypatch, capsys):
     assert tool.main(["revoke", "laptop"]) == 1
     assert tool.main(["untrust", "10.0.0.5"]) == 0
     assert tool.main(["authorize", "x", "not-a-key"]) == 1
+
+
+def test_log_throttle_lets_each_message_through_once_per_period():
+    t = sa.LogThrottle(period_s=60)
+    assert t.allow("a") is True
+    assert t.allow("a") is False
+    assert t.allow("b") is True
+
+
+@pytest.mark.parametrize("curve", [False, True])
+def test_probe_reads_the_mechanism_the_server_requires(curve):
+    ctx = zmq.Context()
+    try:
+        sock = ctx.socket(zmq.REP)
+        sock.linger = 0
+        if curve:
+            pub, sec = zmq.curve_keypair()
+            sock.curve_secretkey, sock.curve_publickey, sock.curve_server = sec, pub, True
+        port = sock.bind_to_random_port("tcp://127.0.0.1")
+        assert sa.probe_server_mechanism(f"tcp://127.0.0.1:{port}") == (b"CURVE" if curve else b"NULL")
+    finally:
+        ctx.destroy(0)
+
+
+def test_probe_of_nothing_listening_is_none():
+    import socket
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    assert sa.probe_server_mechanism(f"tcp://127.0.0.1:{port}") is None
+
+
+@pytest.mark.parametrize("used_auth,mechanism,expected", [
+    (True, b"NULL", "does not require authentication"),
+    (False, b"CURVE", "requires authentication, but this machine has no server key pinned"),
+    (True, b"CURVE", "does not match the robot's key"),
+])
+def test_probe_result_decides_the_reason_even_if_the_event_was_unspecific(used_auth, mechanism, expected):
+    # A lost race leaves the client with only NO_DETAIL; the probed mechanism still gives the real reason.
+    events = [(zmq.EVENT_CONNECTED, 0, "tcp://h:1"), (zmq.EVENT_HANDSHAKE_FAILED_NO_DETAIL, 32, "tcp://h:1")]
+    assert expected in sa.explain_client_refusal(events, "h", used_auth, server_mechanism=mechanism)

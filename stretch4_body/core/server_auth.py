@@ -30,6 +30,7 @@ Manage these files with the `stretch_body_server_auth` tool.
 
 import os
 import re
+import socket
 import stat
 from pathlib import Path
 
@@ -215,39 +216,56 @@ def list_authorized_clients(auth_dir=None) -> dict[str, bytes]:
     return {p.stem: _read_public_key(p) for p in sorted(d.glob("*.key"))}
 
 
+ZAP_DOMAIN = b"stretch_body_server"
+ZAP_ENDPOINT = "inproc://zeromq.zap.01" # fixed by RFC 27; libzmq looks for the handler here
+
+
 class ServerAuth:
     """
-    Loads the robot's server keypair and runs the ZAP authenticator that admits only authorized
-    client keys. Call `start()` before binding any CURVE endpoint: with no ZAP handler running,
-    libzmq accepts every CURVE client that knows the server's public key.
+    Loads the robot's server keypair and admits only CURVE clients whose public key is authorized.
+
+    libzmq asks a ZAP handler (RFC 27) to approve each CURVE connection, but if no handler is bound
+    it admits every client that knows the server's public key. Two layers keep connections refused
+    whenever the handler isn't running:
+
+    1. Endpoints secured by `secure_socket()` set ZMQ_ZAP_ENFORCE_DOMAIN, so libzmq itself refuses
+       them while no handler is bound.
+    2. The handler is not a separate thread that could die on its own: its socket belongs to the
+       server, and `process_requests()` answers requests from the server's own loop. It exists from
+       `start()` until `stop()`, which runs after the secured sockets are closed. If the loop stops
+       servicing it, handshakes wait and no client gets in.
     """
 
     def __init__(self, context: zmq.Context, logger, auth_dir=None):
         self.context = context
         self.logger = logger
         self.auth_dir = _dir(auth_dir)
-        self.authenticator = None
+        self.zap_socket = None
         self.public_key = None
         self._secret_key = None
+        self._clients = {} # raw 32-byte client public key -> client name
+        self._log_throttle = LogThrottle()
 
     def start(self) -> None:
-        """Load keys and start the authenticator. Raises AuthError with setup instructions on failure."""
+        """Load keys and bind the ZAP handler. Raises AuthError with setup instructions on failure."""
         try:
             self.public_key, self._secret_key = _load_keypair(self.auth_dir, SERVER_KEY_NAME)
         except FileNotFoundError:
             raise AuthError(f"robot.server.enable_network_auth is on, but this robot has no server key in {self.auth_dir}.\n"
                             + server_setup_instructions())
 
-        clients_dir = _ensure_private_dir(self.auth_dir / AUTHORIZED_CLIENTS_DIR)
+        _ensure_private_dir(self.auth_dir / AUTHORIZED_CLIENTS_DIR)
         clients = list_authorized_clients(self.auth_dir)
+        self._clients = {z85.decode(key): name for name, key in clients.items()}
 
-        from zmq.auth.thread import ThreadAuthenticator
-        self.authenticator = ThreadAuthenticator(self.context, log=self.logger.getChild("auth"))
-        self.authenticator.start()
-        # Only CURVE clients whose public key is in clients_dir are admitted.
-        self.authenticator.configure_curve(domain="*", location=str(clients_dir))
-        if not self.authenticator.is_alive():
-            raise AuthError("The ZMQ authenticator thread failed to start.")
+        self.zap_socket = self.context.socket(zmq.REP)
+        self.zap_socket.linger = 0
+        try:
+            self.zap_socket.bind(ZAP_ENDPOINT)
+        except zmq.ZMQError as e:
+            self.zap_socket.close()
+            self.zap_socket = None
+            raise AuthError(f"Could not start the ZMQ authenticator: {e}")
 
         self.logger.info(f"Stretch Body Server network authentication is ON (server key {self.public_key.decode()}). "
                          f"{len(clients)} authorized client(s): {', '.join(clients) or 'none'}.")
@@ -255,22 +273,66 @@ class ServerAuth:
             self.logger.warning("No remote clients are authorized yet, so none can connect. "
                                 f"Authorize one with `{AUTH_TOOL} authorize <name> '<client_public_key>'`, then restart the server.")
 
-    def is_alive(self) -> bool:
-        return self.authenticator is not None and self.authenticator.is_alive()
+    def process_requests(self) -> None:
+        """Answer every pending ZAP request. Call this from the server loop, every cycle."""
+        if self.zap_socket is None:
+            return
+        while True:
+            try:
+                msg = self.zap_socket.recv_multipart(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                return
+            self.zap_socket.send_multipart(self._zap_reply(msg))
+
+    def _zap_reply(self, msg: list[bytes]) -> list[bytes]:
+        """
+        ZAP (RFC 27) request: version, request id, domain, address, identity, mechanism, credentials...
+        Reply: version, request id, status code, status text, user id, metadata.
+        Anything other than an authorized CURVE key on our domain is denied.
+        """
+        request_id = msg[1] if len(msg) > 1 else b""
+        try:
+            version, _, domain, address, _, mechanism, *credentials = msg
+            if version != b"1.0":
+                return [b"1.0", request_id, b"500", b"Unsupported ZAP version", b"", b""]
+            if domain != ZAP_DOMAIN or mechanism != b"CURVE" or len(credentials) != 1:
+                status, text, user = b"400", b"Not allowed", None
+            else:
+                user = self._clients.get(credentials[0])
+                status, text = (b"200", b"OK") if user else (b"400", b"Unknown key")
+            key = z85.encode(credentials[0]).decode() if len(credentials) == 1 and len(credentials[0]) == 32 else "?"
+            client = f"{address.decode(errors='replace')} ({user or key})"
+            if user:
+                self.logger.info(f"Authenticated remote client {client}.")
+            elif self._log_throttle.allow((address, key, text)):
+                reason = ("its key is not authorized on this robot. To allow it, run "
+                          f"`{AUTH_TOOL} authorize <name> '{key}'` and restart the server"
+                          if text == b"Unknown key" else text.decode())
+                self.logger.warning(f"Refused remote client {client}: {reason}. (Repeats are not logged for {self._log_throttle.period_s:.0f}s.)")
+            return [b"1.0", request_id, status, text, (user or "").encode(), b""]
+        except Exception as e:
+            self.logger.error(f"Error while authenticating a client, refusing it: {e}")
+            return [b"1.0", request_id, b"500", b"Internal error", b"", b""]
 
     def secure_socket(self, sock: zmq.Socket) -> None:
         """Make endpoints bound on `sock` from now on require CURVE. Endpoints bound earlier keep their mechanism."""
+        if self.zap_socket is None:
+            raise AuthError("Start the authenticator before securing a socket.")
         sock.curve_secretkey = self._secret_key
         sock.curve_publickey = self.public_key
         sock.curve_server = True
+        sock.zap_domain = ZAP_DOMAIN
+        try:
+            sock.setsockopt(zmq.ZAP_ENFORCE_DOMAIN, 1)
+        except (zmq.ZMQError, AttributeError):
+            # Draft option missing from this libzmq; layer 2 (see class docstring) still applies.
+            self.logger.debug("libzmq does not support ZMQ_ZAP_ENFORCE_DOMAIN.")
 
     def stop(self) -> None:
-        if self.authenticator is not None:
-            try:
-                self.authenticator.stop()
-            except Exception:
-                pass
-            self.authenticator = None
+        """Unbind the ZAP handler. Call only after the sockets it secures are closed."""
+        if self.zap_socket is not None:
+            self.zap_socket.close(linger=0)
+            self.zap_socket = None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -341,6 +403,192 @@ def secure_client_socket(sock: zmq.Socket, keys: tuple[bytes, bytes, bytes]) -> 
     sock.curve_publickey = public_key
     sock.curve_secretkey = secret_key
     sock.curve_serverkey = server_key
+
+
+# ---------------------------------------------------------------------------------------------
+# Explaining refused connections
+#
+# A refused CURVE handshake looks like a timeout to the application. The ZMQ socket monitor reports
+# why it failed, and each cause shows up differently:
+#
+#   cause                                   client sees                   robot sees
+#   client key not authorized               HANDSHAKE_FAILED_AUTH (400)   HANDSHAKE_FAILED_AUTH (+ ZAP log)
+#   client pinned a different robot key     HANDSHAKE_FAILED_NO_DETAIL*   PROTOCOL_ERROR_ZMTP_CRYPTOGRAPHIC
+#   auth on one side only                   PROTOCOL_ERROR_ZMTP_MECHANISM_MISMATCH on both
+#   no server listening                     only CONNECT_RETRIED          nothing
+#
+#   * NO_DETAIL only means the peer dropped the handshake. When auth is on for one side only, both
+#     sides notice at once and whichever hangs up first leaves the other with NO_DETAIL instead of
+#     MECHANISM_MISMATCH. libzmq doesn't retry, so there's one sample. The client therefore asks the
+#     robot which mechanism it requires (probe_server_mechanism) rather than trusting that race.
+
+HANDSHAKE_EVENTS = (zmq.EVENT_CONNECTED | zmq.EVENT_CONNECT_RETRIED | zmq.EVENT_HANDSHAKE_SUCCEEDED
+                    | zmq.EVENT_HANDSHAKE_FAILED_NO_DETAIL | zmq.EVENT_HANDSHAKE_FAILED_PROTOCOL
+                    | zmq.EVENT_HANDSHAKE_FAILED_AUTH)
+
+
+class HandshakeMonitor:
+    """Collects a socket's connection and handshake events. Create it before the socket binds or connects."""
+
+    def __init__(self, sock: zmq.Socket):
+        self.sock = sock
+        self.monitor = sock.get_monitor_socket(HANDSHAKE_EVENTS)
+
+    def read(self) -> list[tuple[int, int, str]]:
+        """Pending events as (event, value, endpoint)."""
+        from zmq.utils.monitor import recv_monitor_message
+        events = []
+        while self.monitor is not None:
+            try:
+                e = recv_monitor_message(self.monitor, flags=zmq.NOBLOCK)
+            except zmq.Again:
+                break
+            except zmq.ZMQError:
+                break
+            events.append((int(e["event"]), int(e["value"]), e["endpoint"].decode(errors="replace")))
+        return events
+
+    def close(self) -> None:
+        if self.monitor is None:
+            return
+        try:
+            self.sock.disable_monitor()
+        except zmq.ZMQError:
+            pass
+        self.monitor.close(linger=0)
+        self.monitor = None
+
+
+def probe_server_mechanism(endpoint: str, timeout: float = 1.0) -> bytes | None:
+    """
+    The security mechanism (b"NULL" or b"CURVE") the ZMQ server at `endpoint` ("tcp://host:port")
+    requires, or None if it can't be told. Reads the server's ZMTP 3 greeting after sending only our
+    signature and version, which is all ZMTP needs before the server sends its own; nothing else is
+    sent, so the server just sees a client that hung up during the handshake.
+    """
+    try:
+        host, port = endpoint.split("://", 1)[1].rsplit(":", 1)
+        host = host.strip("[]")
+        with socket.create_connection((host, int(port)), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(b"\xff" + b"\x00" * 8 + b"\x7f" + b"\x03")  # ZMTP signature + major version 3
+            greeting = b""
+            while len(greeting) < 64:
+                chunk = s.recv(64 - len(greeting))
+                if not chunk:
+                    break
+                greeting += chunk
+    except (OSError, ValueError):
+        return None
+    if len(greeting) < 32 or greeting[0] != 0xFF or greeting[9] != 0x7F or greeting[10] < 3:
+        return None
+    return greeting[12:32].rstrip(b"\x00") or None
+
+
+def _protocol_error_name(value: int) -> str:
+    for name in dir(zmq):
+        if name.startswith("PROTOCOL_ERROR_") and getattr(zmq, name) == value:
+            return name
+    return str(value)
+
+
+def explain_client_refusal(events, host: str, used_auth: bool, client_key: bytes | None = None,
+                           server_mechanism: bytes | None = None) -> str | None:
+    """
+    Why a client's connection to `host` failed, with how to fix it, from its HandshakeMonitor events
+    and, if known, the mechanism the server requires (from probe_server_mechanism).
+    None if the handshake never started (nothing listening, or the network is unreachable).
+    """
+    kinds = {}
+    for event, value, _ in events:
+        kinds.setdefault(event, value)
+
+    if zmq.EVENT_HANDSHAKE_FAILED_AUTH in kinds:
+        status = kinds[zmq.EVENT_HANDSHAKE_FAILED_AUTH]
+        if status == 400:
+            key = f"'{client_key.decode()}'" if client_key else "'<this machine's client key>'"
+            return (f"The robot at {host} refused this machine's key: it is not authorized on the robot.\n"
+                    f"To fix, on the robot run:\n"
+                    f"    {AUTH_TOOL} authorize <name_for_this_machine> {key}\n"
+                    f"    stretch_body_server --restart")
+        return (f"The robot at {host} hit an error while checking this machine's key (status {status}). "
+                "See its log with `stretch_body_server --logs`.")
+
+    mismatch = kinds.get(zmq.EVENT_HANDSHAKE_FAILED_PROTOCOL) == zmq.PROTOCOL_ERROR_ZMTP_MECHANISM_MISMATCH
+    if server_mechanism is not None:
+        mismatch = server_mechanism != (b"CURVE" if used_auth else b"NULL")
+    if mismatch and used_auth:
+        return (f"The robot at {host} does not require authentication (enable_network_auth is off on it), but this "
+                f"machine has a server key pinned for {host}, so it only connects to it with authentication.\n"
+                f"To fix, either turn on enable_network_auth on the robot (recommended), or run "
+                f"`{AUTH_TOOL} untrust {host}` here to connect without authentication.")
+    if mismatch:
+        return (f"The robot at {host} requires authentication, but this machine has no server key pinned for '{host}'.\n"
+                f"If you pinned it under a different address or hostname, connect with exactly that address. Otherwise:\n"
+                f"    {AUTH_TOOL} client-init      # then authorize the printed key on the robot\n"
+                f"    {AUTH_TOOL} trust {host} '<robot_server_key>'   # from `{AUTH_TOOL} server-key` on the robot")
+
+    crypto = kinds.get(zmq.EVENT_HANDSHAKE_FAILED_PROTOCOL) == zmq.PROTOCOL_ERROR_ZMTP_CRYPTOGRAPHIC
+    if used_auth and server_mechanism in (b"CURVE", None) and (zmq.EVENT_HANDSHAKE_FAILED_NO_DETAIL in kinds or crypto):
+        # The robot drops a handshake it can't decrypt without saying why, so this is the likely cause, not a certain one.
+        return (f"The robot at {host} dropped the encrypted handshake. Most likely, the server key pinned here for {host} "
+                f"does not match the robot's key: either the robot's key was regenerated, or a different machine is answering at {host}.\n"
+                f"Compare `{AUTH_TOOL} server-key` on the robot with `{AUTH_TOOL} list` here. Only if you know why it "
+                f"changed, re-pin it with `{AUTH_TOOL} trust {host} '<robot_server_key>' --force`.")
+
+    if zmq.EVENT_HANDSHAKE_FAILED_PROTOCOL in kinds:
+        name = _protocol_error_name(kinds[zmq.EVENT_HANDSHAKE_FAILED_PROTOCOL])
+        return (f"The handshake with the robot at {host} failed ({name}). Check that both machines run "
+                "compatible versions of stretch4_body.")
+    if zmq.EVENT_HANDSHAKE_FAILED_NO_DETAIL in kinds:
+        return f"The robot at {host} closed the connection during the handshake. See its log with `stretch_body_server --logs`."
+    if zmq.EVENT_HANDSHAKE_SUCCEEDED in kinds:
+        return (f"Connected to the robot at {host}{' and authenticated' if used_auth else ''}, but its server did not "
+                "answer in time. It may be busy or stalled; see its log with `stretch_body_server --logs`.")
+    if zmq.EVENT_CONNECTED in kinds:
+        return (f"Reached the robot at {host}, but it did not complete the handshake in time. Its server may be busy "
+                "or stalled; see its log with `stretch_body_server --logs`.")
+    return None
+
+
+def explain_server_refusal(event: int, value: int, auth_enabled: bool, server_key: bytes | None = None) -> str | None:
+    """Why this server refused a remote client, from one HandshakeMonitor event. None if it isn't a refusal worth logging."""
+    if event == zmq.EVENT_HANDSHAKE_FAILED_PROTOCOL and value == zmq.PROTOCOL_ERROR_ZMTP_MECHANISM_MISMATCH:
+        if auth_enabled:
+            return ("Refused a remote client: it connected without authentication, but enable_network_auth is on. "
+                    f"That machine needs keys: `{AUTH_TOOL} client-init` and `{AUTH_TOOL} trust <robot_ip> '<key>'` on it, "
+                    f"and `{AUTH_TOOL} authorize` here.")
+        return ("Refused a remote client: it requires authentication (it has a key pinned for this robot), but "
+                "enable_network_auth is off here. Turn it on, or have that machine run "
+                f"`{AUTH_TOOL} untrust <robot_ip>`.")
+    if event == zmq.EVENT_HANDSHAKE_FAILED_PROTOCOL and value == zmq.PROTOCOL_ERROR_ZMTP_CRYPTOGRAPHIC:
+        current = f" ({server_key.decode()})" if server_key else ""
+        return ("Refused a remote client: could not decrypt its handshake. It most likely pinned a different server "
+                f"key for this robot than the current one{current}. On that machine, compare with `{AUTH_TOOL} list`.")
+    if event == zmq.EVENT_HANDSHAKE_FAILED_PROTOCOL:
+        return f"Refused a remote client: handshake protocol error {_protocol_error_name(value)}."
+    if event == zmq.EVENT_HANDSHAKE_FAILED_NO_DETAIL:
+        # Also what the robot sees when auth is on for one side only and the client hung up first.
+        return ("A remote client dropped its connection during the handshake. This usually means its authentication "
+                "settings don't match this robot's; the error shown on that machine says exactly why.")
+    # HANDSHAKE_FAILED_AUTH is logged by ServerAuth with the client's address and key.
+    return None
+
+
+class LogThrottle:
+    """Lets each distinct message through at most once per `period_s`, so a client retrying every 100 ms can't flood the log."""
+
+    def __init__(self, period_s: float = 10.0):
+        self.period_s = period_s
+        self._last = {}
+
+    def allow(self, key) -> bool:
+        import time
+        now = time.monotonic()
+        if now - self._last.get(key, -1e9) < self.period_s:
+            return False
+        self._last[key] = now
+        return True
 
 
 # ---------------------------------------------------------------------------------------------
