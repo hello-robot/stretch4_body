@@ -2,6 +2,7 @@
 from __future__ import print_function
 
 import argparse
+import sys
 
 import stretch4_body.core.hello_utils as hu
 hu.print_stretch_re_use()
@@ -18,13 +19,17 @@ else:
 
 def main():
         r = Robot()
+        success = False
         if r.startup():
             r.pull_status()
             if not r.is_runstopped():
-                r.home()
+                success = r.home()
             else:
                 r.logger.error('Cannot home while run-stopped')
         r.stop()
+        print('Homing successful' if success else 'Homing FAILED')
+        return success
 
 if __name__ == '__main__':
-    main()
+    if not main():
+        sys.exit(1)

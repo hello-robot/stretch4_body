@@ -215,28 +215,37 @@ class Robot(RobotCore):
         """
         Cause the robot to home its joints by moving to hardstops
         Blocking.
+        Stops at the first joint that fails to home, as the server's RoutineRobotHome does.
+        Returns True only if every joint homed successfully.
         """
-    
-
-        if self.get_subsystem('lift') is not None:
+        success = True
+        if success and self.get_subsystem('lift') is not None:
             self.logger.info('--------- Homing Lift ----')
-            self.lift.home()
+            success = bool(self.lift.home())
 
         # Home the arm
-        if self.get_subsystem('arm') is not None:
+        if success and self.get_subsystem('arm') is not None:
             self.logger.info('--------- Homing Arm ----')
-            self.arm.home()
+            success = bool(self.arm.home())
 
-        if self.get_subsystem('end_of_arm') is not None:
+        if success and self.get_subsystem('end_of_arm') is not None:
             self.logger.info('--------- Homing EndOfArm ----')
-            self.end_of_arm.home()
+            success = bool(self.end_of_arm.home())
 
-
-
-        # Let user know it is done
+        # Let user know it is done: one beep on success, two on failure
         if self.get_subsystem('power_periph') is not None:
             self.power_periph.trigger_beep()
             self.push_command()
+            if not success:
+                time.sleep(0.5)
+                self.power_periph.trigger_beep()
+                self.push_command()
+
+        if success:
+            self.logger.info('Robot homing successful')
+        else:
+            self.logger.error('Robot homing failed')
+        return success
 
 
     def stop(self):
