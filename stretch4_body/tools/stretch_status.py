@@ -167,6 +167,10 @@ def get_default_fields(sample_status):
     defaults = ['robot.server', 'robot.base.x', 'robot.base.y', 'robot.base.theta']
     if 'end_of_arm' in sample_status: # These are None until the wrist is homed, so not in flat
         defaults += ['robot.end_of_arm.tool_right_handed', 'robot.end_of_arm.camera_upright', 'robot.end_of_arm.tool_facing', 'robot.end_of_arm.tool_side']
+    # Battery charge and voltage, and whether the charger adapter is supplying power
+    power_fields = ['robot.power_periph.battery_soc', 'robot.power_periph.voltage',
+                    'robot.power_periph.adapter_voltage_present']
+    defaults += [k for k in power_fields if k in flat]
     joint_positions = [
         k for k in paths 
         if (k.endswith('.pos') or k.endswith('.pos_pct')) 
@@ -254,9 +258,14 @@ def build_recursive_menu(sample_status):
         curr_path_str = '.'.join(current_path_parts)
         curr_node = get_node(current_path_parts)
         
-        print(f"{Fore.CYAN}{Style.BRIGHT}=== Stretch Status Selection ==={Style.RESET_ALL}")
+        n_selected = sum(1 for p in all_paths if is_selected(p))
+
+        print(f"{Fore.CYAN}{Style.BRIGHT}=== Stretch Status: choose the fields to show ==={Style.RESET_ALL}")
         print(f"{Fore.YELLOW}Path: {Fore.WHITE}{Style.BRIGHT}{curr_path_str}{Style.RESET_ALL}")
-        print(f"{Fore.GREEN}Selected: {len(selected_fields)} fields/groups{Style.RESET_ALL}\n")
+        if n_selected:
+            print(f"{Fore.GREEN}Selected: {n_selected} field{'s' if n_selected != 1 else ''}{Style.RESET_ALL}\n")
+        else:
+            print(f"{Fore.GREEN}Selected: none (the default fields will be shown){Style.RESET_ALL}\n")
         
         items = sorted(curr_node.keys())
         index_to_item = {}
@@ -296,32 +305,38 @@ def build_recursive_menu(sample_status):
             
             index_to_item[idx] = item
 
+        def cmd(keys, text):
+            print(f"  {Fore.WHITE}{Style.BRIGHT}{keys:<10}{Style.RESET_ALL} {text}")
+
         print(f"\n{Fore.YELLOW}Commands:{Style.RESET_ALL}")
-        print(f"  {Fore.WHITE}0{Style.RESET_ALL}         Go back")
-        print(f"  {Fore.WHITE}[index]{Style.RESET_ALL}  Toggle field/Enter group")
-        print(f"  {Fore.WHITE}t [index]{Style.RESET_ALL} Toggle group selection without entering")
-        print(f"  {Fore.WHITE}h{Style.RESET_ALL}         Toggle show/hide folders")
-        print(f"  {Fore.WHITE}f{Style.RESET_ALL}         Finish and start visualization")
-        print(f"  {Fore.WHITE}q{Style.RESET_ALL}         Quit")
-        
+        cmd("<number>", "Select/unselect a field, or open a group (>)")
+        cmd("t <number>", "Select/unselect a whole group without opening it")
+        if len(current_path_parts) > 1:
+            cmd("0", "Go up one level")
+        cmd("h", "Show only fields" if show_groups else "Show groups too")
+        cmd("q", "Quit")
+
+        start_what = f"{n_selected} selected field{'s' if n_selected != 1 else ''}" if n_selected else "the default fields"
+        print(f"\n{Fore.GREEN}{Style.BRIGHT}Press ENTER to start showing {start_what}.{Style.RESET_ALL}")
+
         try:
-            choice = input(f"\n{Fore.CYAN}> {Style.RESET_ALL}").strip().lower()
+            choice = input(f"{Fore.CYAN}> {Style.RESET_ALL}").strip().lower()
         except (EOFError, KeyboardInterrupt):
             sys.exit(0)
-            
-        if choice == 'f':
+
+        # Enter starts. 'f' (the old key) and a few natural words still work
+        if choice in ('', 'f', 's', 'start', 'done', 'go'):
             if not selected_fields:
                 return get_default_fields(sample_status)
             return list(selected_fields)
-        if choice == 'q':
+        if choice in ('q', 'quit', 'exit'):
             sys.exit(0)
         if choice == 'h':
             show_groups = not show_groups
             continue
-            
-        if not choice:
-            continue
-            
+        if choice in ('..', 'b', 'back'):
+            choice = '0'
+
         # Handle "t index"
         toggle_only = False
         if choice.startswith('t '):
@@ -347,11 +362,11 @@ def build_recursive_menu(sample_status):
                     new_state = not is_selected(item_path)
                     toggle_recursive(item_path, item_node, new_state)
             else:
-                print(f"{Fore.RED}Invalid index{Style.RESET_ALL}")
-                time.sleep(1)
+                print(f"{Fore.RED}No item {val} here. Type a number from the list.{Style.RESET_ALL}")
+                time.sleep(1.5)
         except ValueError:
-            print(f"{Fore.RED}Invalid input{Style.RESET_ALL}")
-            time.sleep(1)
+            print(f"{Fore.RED}Didn't understand '{choice}'. Type a number, or press ENTER to start.{Style.RESET_ALL}")
+            time.sleep(1.5)
 
 def setup_rerun_blueprint(rs, selected_fields, fields_x=None, fields_y=None):
     """
