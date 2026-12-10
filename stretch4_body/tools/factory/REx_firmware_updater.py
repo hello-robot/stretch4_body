@@ -3,12 +3,13 @@
 import argparse
 from stretch4_body.core.factory.firmware_available import FirmwareAvailable
 from stretch4_body.core.factory.firmware_recommended import FirmwareRecommended
-from stretch4_body.core.factory.firmware_installed import FirmwareInstalled
+from stretch4_body.core.factory.firmware_installed import FirmwareInstalled, read_installed_firmware
 from stretch4_body.core.factory.firmware_updater import FirmwareUpdater
 import os
 import click
 import stretch4_body.core.factory.hello_device_utils as hdu
 import stretch4_body.core.factory.firmware_utils as fwu
+from stretch4_body.utils import server_power
 
 parser = argparse.ArgumentParser(description='Upload Stretch firmware to microcontrollers')
 
@@ -43,13 +44,33 @@ if args.map:
     fwu.print_tty_mapping()
     exit()
 
+
+def read_installed_or_exit(use_device: dict[str, bool]) -> FirmwareInstalled:
+    """
+    Read the installed firmware, through the stretch_body_server when it is running.
+
+    Args:
+        use_device: Mapping from device name to whether to include it.
+
+    Returns:
+        The installed-firmware table. Exits with status 1 if it can't be read without
+        stopping the server.
+    """
+    try:
+        installed, _ = read_installed_firmware(use_device)
+    except RuntimeError as e:
+        click.secho(str(e), fg='red', bold=True)
+        exit(1)
+    return installed
+
+
 if args.current:
-    c = FirmwareInstalled(use_device)
+    c = read_installed_or_exit(use_device)
     c.pretty_print()
     exit()
 
 if args.recommended:
-    r = FirmwareRecommended(use_device)
+    r = FirmwareRecommended(use_device, installed=read_installed_or_exit(use_device))
     r.pretty_print()
     r.print_recommended_args()
     exit()
@@ -61,8 +82,18 @@ if args.available:
 
 
 if args.install or args.install_version:
-    u = FirmwareUpdater(use_device, args)
-    success = u.run()
+    # Flashing needs the boards' serial ports, which the server holds while it runs
+    ok, was_running = (True, False) if args.dummy else server_power.stop_server_for_power_change(
+        reason='flash the firmware', assume_yes=args.no_prompts)
+    if not ok:
+        click.secho('The stretch_body_server must be stopped to flash firmware. Nothing was flashed.',
+                    fg='yellow', bold=True)
+        exit(1)
+    try:
+        u = FirmwareUpdater(use_device, args)
+        success = u.run()
+    finally:
+        server_power.resume_server(was_running, assume_yes=args.no_prompts)
     exit(0 if success else 1)
 else:
     parser.print_help()
