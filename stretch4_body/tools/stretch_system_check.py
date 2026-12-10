@@ -739,6 +739,56 @@ def check_updates() -> bool:
     return not incomplete
 
 
+SERVER_MIN_RATE_FRACTION = 0.9      # of the target control loop rate
+SERVER_MAX_OVERRUN_FRACTION = 0.01  # of the loops run since the server started
+
+
+def check_server():
+    """Report what `stretch_body_server --status` does: state, control loop rate and overruns, owner and daemon."""
+    print_section('Stretch Body Server')
+    if args.direct:
+        _SKIP_REASONS['Server'] = 'run with --direct, so not through the server'
+        print_skip('Server status not read: run with --direct, so not through the server', expected=True)
+        return None
+    from stretch4_body.core.client_server import StretchBodyServer
+    from stretch4_body.tools.stretch_body_server import daemon_is_installed, daemon_is_running
+
+    server = r.status.get('server') or {}
+    loop = server.get('control_loop') or {}
+    state = server.get('state', 'UNKNOWN')
+    target, rate = loop.get('target_rate_hz', 0), loop.get('curr_rate_hz', 0.0)
+    # The current rate is one loop's 1/dt, and jitters by 10% from loop to loop: judge the average
+    avg_rate = loop.get('avg_rate_hz') or rate
+    loops, overruns = loop.get('num_loops', 0), loop.get('missed_loops', 0)
+    all_pass = True
+
+    if state == 'RUNNING':
+        print_status('State: RUNNING')
+    elif state == 'PAUSED':
+        print_warn('State: PAUSED: the control loop is not running the hardware')
+    else:
+        print_result(False, f'State: {state}')
+        all_pass = False
+
+    overrun_pct = 100 * overruns / loops if loops else 0.0
+    loop_text = (f'Control loop: {avg_rate:.1f} Hz average, {rate:.1f} Hz current (target {target} Hz), '
+                 f'{overruns} overruns in {loops} loops ({overrun_pct:.2f}%)')
+    if state == 'RUNNING' and target and avg_rate < SERVER_MIN_RATE_FRACTION * target:
+        print_warn(f'{loop_text}: running slow')
+    elif overrun_pct > 100 * SERVER_MAX_OVERRUN_FRACTION:
+        print_warn(f'{loop_text}: often missing its deadline')
+    else:
+        print_status(loop_text)
+
+    running, installed = daemon_is_running(), daemon_is_installed()
+    print_status(f'Running on user: {StretchBodyServer.get_server_owning_user()}, '
+                 f'as a daemon: {"yes" if running else "no"}, daemon installed: {"yes" if installed else "no"}')
+    if server.get('lease_holder'):
+        print_info(f'Lease held by: {server["lease_holder"]} (priority {server.get("lease_holder_priority")})', indent=2)
+    print_info('View the server logs with: stretch_body_server --logs', indent=2)
+    return all_pass
+
+
 def check_power_periph():
     print_section('Power & Battery')
     all_pass = True
@@ -913,19 +963,96 @@ def _wifi_band(freq_mhz):
     return '5 GHz' if freq_mhz < 5925 else '6 GHz'
 
 
-def check_wifi():
-    """Report the computer's Wi-Fi (the ESP32 has its own): adapters, connection, band, signal and auto-connect."""
-    print_section('Wi-Fi (Computer)')
-    if shutil.which('nmcli') is None:
-        _SKIP_REASONS['Wi-Fi'] = 'nmcli not found'
-        print_skip('nmcli not found: cannot read the Wi-Fi status')
-        return None
-    devices = _nmcli('-f', 'DEVICE,TYPE,STATE,CONNECTION', 'device')
-    if devices is None:
-        _SKIP_REASONS['Wi-Fi'] = 'NetworkManager not answering'
-        print_skip('nmcli could not list the network devices: is NetworkManager running?')
-        return None
+# nmcli device types that aren't network interfaces a person would plug in or connect
+NET_HIDDEN_TYPES = ('loopback', 'wifi-p2p')
 
+
+def _ip_addresses():
+    """
+    Each interface's kernel state and addresses, from `ip -j addr`.
+
+    Returns:
+        {name: {'state': operstate, 'v4': ['addr/prefix', ...], 'v6': [...]}}, with link-local
+        IPv6 addresses left out; empty if `ip` failed.
+    """
+    try:
+        res = subprocess.run(['ip', '-j', 'addr'], capture_output=True, text=True,
+                             timeout=10, stdin=subprocess.DEVNULL)
+        interfaces = json.loads(res.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return {}
+    addresses = {}
+    for iface in interfaces:
+        info = {'state': iface.get('operstate', 'UNKNOWN'), 'v4': [], 'v6': []}
+        for addr in iface.get('addr_info', []):
+            cidr = f'{addr.get("local")}/{addr.get("prefixlen")}'
+            if addr.get('family') == 'inet':
+                info['v4'].append(cidr)
+            elif addr.get('family') == 'inet6' and addr.get('scope') != 'link':
+                info['v6'].append(cidr)
+        addresses[iface.get('ifname')] = info
+    return addresses
+
+
+def _print_interfaces(interfaces, addresses):
+    """
+    Print which network interfaces are connected, then one row per interface.
+
+    Args:
+        interfaces: (name, type, state, connection) for each interface.
+        addresses: _ip_addresses()' result.
+    """
+    if not interfaces:
+        print_result(False, 'No network interfaces found')
+        return
+    connected = [i[0] for i in interfaces if i[2].startswith('connected') or i[2] == 'up']
+    if connected:
+        print_status(f'{len(connected)} of {len(interfaces)} network interfaces connected: {", ".join(connected)}')
+    else:
+        print_warn('No network interface is connected')
+    rows = []
+    for name, kind, state, connection in interfaces:
+        info = addresses.get(name, {})
+        addrs = info.get('v4', []) + (info.get('v6', []) if args.verbose else [])
+        rows.append((name, kind, state, f'"{connection}"' if connection else '', ', '.join(addrs)))
+    widths = [max(len(row[col]) for row in rows) for col in range(4)]
+    for row in rows:
+        _shown(('    ' + '  '.join(cell.ljust(width) for cell, width in zip(row, widths)) + '  ' + row[4]).rstrip(),
+               fg='white')
+
+
+def check_networking():
+    """Report the computer's network interfaces, which are connected, and its Wi-Fi (the ESP32 has its own)."""
+    print_section('Networking')
+    addresses = _ip_addresses()
+    have_nmcli = shutil.which('nmcli') is not None
+    devices = _nmcli('-f', 'DEVICE,TYPE,STATE,CONNECTION', 'device') if have_nmcli else None
+    if devices is not None:
+        interfaces = [tuple(d[:4]) for d in devices if len(d) >= 4 and d[1] not in NET_HIDDEN_TYPES]
+    else:
+        # Without NetworkManager, fall back on the kernel's view, which has no type or connection name
+        interfaces = [(name, '', info['state'].lower(), '') for name, info in addresses.items() if name != 'lo']
+    _print_interfaces(interfaces, addresses)
+
+    if devices is None:
+        reason = 'NetworkManager is not answering' if have_nmcli else 'nmcli not found'
+        _SKIP_REASONS['Networking'] = f'Wi-Fi not checked: {reason}'
+        print_skip(f'Wi-Fi not checked: {reason}')
+        return None
+    return _check_wifi(devices)
+
+
+def _check_wifi(devices):
+    """
+    Report the computer's Wi-Fi: adapters, connection, band, signal and auto-connect.
+
+    Args:
+        devices: `nmcli device` rows of DEVICE, TYPE, STATE, CONNECTION.
+
+    Returns:
+        False if there is no Wi-Fi adapter, else True: being disconnected or on a weak signal only warns.
+    """
+    print_group('\n  Wi-Fi')
     adapters = [d for d in devices if len(d) >= 4 and d[1] == 'wifi']
     if not adapters:
         print_result(False, 'No Wi-Fi adapter found')
@@ -2459,13 +2586,13 @@ def export_diagnostics(export_dir):
 # ==============================================================================
 
 _ALL_CHECKS = [
-    'USB Devices', 'Firmware', 'Services', 'Wi-Fi', 'Tool',
+    'USB Devices', 'Firmware', 'Services', 'Server', 'Networking', 'Tool',
     'Power/Battery', 'Events', 'ESP32', 'Line Sensors',
     'Eye LEDs', 'Calibrations', 'Audio',
     'OmniBase', 'Arm', 'Lift', 'End-of-Arm', 'IMU',
 ]
 _REQUIRE_SERVER = {
-    'Power/Battery', 'Events', 'ESP32', 'OmniBase', 'Arm', 'Lift', 'End-of-Arm', 'IMU'
+    'Server', 'Power/Battery', 'Events', 'ESP32', 'OmniBase', 'Arm', 'Lift', 'End-of-Arm', 'IMU'
 }
 
 
@@ -2525,7 +2652,7 @@ def main():
         results['Firmware']    = check_firmware_versions(update_checks)
         results['Services']    = check_services(update_checks)
         results['Calibrations'] = check_calibrations()
-        results['Wi-Fi']        = check_wifi()
+        results['Networking']   = check_networking()
         results['Tool']         = check_tool()
 
         if args.direct:
@@ -2549,6 +2676,7 @@ def main():
             r = None
         else:
             r.pull_status()
+            results['Server'] = check_server()
 
         results['Line Sensors'] = check_line_sensors()
         results['Eye LEDs']     = check_eye_animations()
