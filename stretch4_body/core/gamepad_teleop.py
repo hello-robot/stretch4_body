@@ -142,6 +142,8 @@ class GamePadTeleop(Device):
 
         self.flying_gripper_kinematics = ToolFrameKinematics()
         self.nullspace_anchor = None # (gripper pose, base heading) held during flying gripper nullspace motion
+        self._server_tool = None # The tool the server ran when first seen. See _restart_on_tool_change()
+        self._logged_tool_message = None
 
         self.contact_sensitivity_profile.apply(self.robot)
 
@@ -292,8 +294,12 @@ class GamePadTeleop(Device):
         with self.lock:
             if self.currently_stowing: # No control during stowing
                 return False
+            tool_message = self._tool_message(robot)
+            if tool_message and tool_message != self._logged_tool_message:
+                self.logger.warning(tool_message)
+            self._logged_tool_message = tool_message
             if not robot.is_homed():
-                qprint('press the start button to calibrate the robot')
+                qprint(tool_message or 'press the start button to calibrate the robot')
 
                 # Vibrate if trying to move unhomed
                 if self.controller_state:
@@ -652,9 +658,17 @@ class GamePadTeleop(Device):
                     play_sound(get_sounds_dir()+f'/is_runstopped.wav')
                     self.logger.error("Robot is runstopped, cannot home.")
                     return
+                tool_message = self._tool_message(robot)
+                if tool_message:
+                    self.logger.warning(tool_message)
+                    return
                 self.do_single_beep(robot)
                 play_sound(get_sounds_dir()+f'/homing.wav')
-                robot.home()
+                if self._only_gripper_needs_homing(robot):
+                    # Through the routines client, as the end of arm's joint clients are not started with the robot client
+                    robot.routines.routine_wrist_joint_home(self.gripper_name)
+                else:
+                    robot.home()
             self.start_button_counter.trigger_on_tap(do_home)
             return
 
@@ -662,6 +676,41 @@ class GamePadTeleop(Device):
         if robot.is_homed() and not self.currently_stowing:
             """If the user holds the start button, it will do the automatic handedness change motion"""
             self.start_button_counter.trigger_on_hold(START_BUTTON_HOLD_TIME_S, lambda:self.change_gripper_handedness(robot))
+
+    @staticmethod
+    def _tool_message(robot) -> str|None:
+        """
+        What to do while the end of arm tool is off the bus, or a tool is connected but could not be detected
+        (see SentryToolSwap). None otherwise.
+        """
+        sentry = robot.status.get('safety_layer', {}).get('sentry_manager', {}).get('sentry_tool_swap', {})
+        return sentry.get('message') if sentry.get('state') in ('detached', 'unresolved') else None
+
+    def _only_gripper_needs_homing(self, robot) -> bool:
+        """True if the gripper is the only joint that is not homed, eg. once a gripper was swapped over the quick connect"""
+        if not self.use_server or not self.use_devices['gripper']:
+            return False
+        eoa = robot.end_of_arm
+        others = [s for name, s in robot.subsystems.items() if name != 'end_of_arm' and hasattr(s, 'is_homed')]
+        return (not eoa.is_homed(self.gripper_name)
+                and all(eoa.is_homed(j) for j in eoa.joints if j != self.gripper_name)
+                and all(s.is_homed() for s in others))
+
+    def _restart_on_tool_change(self):
+        """
+        Restarts this app once the server was reinitialized with another tool (see SentryToolSwap), as the
+        robot client, its params and the gamepad's gripper mappings are all built for the tool it started with.
+        """
+        tool = self.robot.status.get('server', {}).get('tool') if self.use_server else None
+        if tool is None or tool == self._server_tool:
+            return
+        if self._server_tool is None:
+            self._server_tool = tool
+            return
+        self.logger.warning(f'The Stretch Body Server now runs tool {tool}. Restarting to load it...')
+        self.gamepad_controller.stop()
+        self.robot.stop()
+        os.execv(sys.executable, sys.orig_argv)
 
     def manage_select_button(self, robot):
         pass
@@ -708,6 +757,7 @@ class GamePadTeleop(Device):
         try:
             while True:
                 self.step_mainloop()
+                self._restart_on_tool_change()
         except (ThreadServiceExit, KeyboardInterrupt, SystemExit, FeetechCommError):
             self.gamepad_controller.stop()
             self.robot.stop()

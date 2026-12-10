@@ -73,6 +73,18 @@ def detect_tool(robot_params, module, supported_eoa):
 
     servo_ids = set([s['id'] for s in servos])
 
+    # Find the best matching tool (the one with all IDs present and most IDs)
+    best_match = None
+    max_ids = -1
+    for tool_name, tool_ids in get_tool_ids(robot_params, module, supported_eoa).items():
+        if tool_ids and tool_ids.issubset(servo_ids):
+            if len(tool_ids) > max_ids:
+                max_ids = len(tool_ids)
+                best_match = tool_name
+    return best_match
+
+def get_tool_ids(robot_params, module, supported_eoa):
+    """The servo IDs of each supported tool, from robot params"""
     # Dynamically determine tool IDs from robot params
     import copy
     tool_to_ids = {}
@@ -92,16 +104,7 @@ def detect_tool(robot_params, module, supported_eoa):
                 if 'id' in resolved_dev_params:
                     tool_ids.append(resolved_dev_params['id'])
             tool_to_ids[tool_name] = set(tool_ids)
-
-    # Find the best matching tool (the one with all IDs present and most IDs)
-    best_match = None
-    max_ids = -1
-    for tool_name, tool_ids in tool_to_ids.items():
-        if tool_ids and tool_ids.issubset(servo_ids):
-            if len(tool_ids) > max_ids:
-                max_ids = len(tool_ids)
-                best_match = tool_name
-    return best_match
+    return tool_to_ids
 
 def choose_tool(supported_eoa, supported_eoa_metadata, current_tool, detected_tool):
     """Show the supported tools and ask which one is attached. Returns the tool, or None to quit."""

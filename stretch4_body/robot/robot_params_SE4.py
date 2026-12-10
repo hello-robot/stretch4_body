@@ -1379,7 +1379,8 @@ nominal_params={
         'sentry_limit_vel_on_pose',
         'sentry_omnibase_guarded_contact', 
         'sentry_cpu_temp',
-        'sentry_eye_animations']},
+        'sentry_eye_animations',
+        'sentry_tool_swap']},
     'sentry_eye_animations': {
         'py_module_name': 'stretch4_body.behavior.sentries.sentry_eye_animations',
         'py_class_name': 'SentryEyeAnimations',
@@ -1456,6 +1457,14 @@ nominal_params={
         'base_fan_on': 60.0,
         'base_fan_off': 50.0,
         'fan_control': 1
+    },
+    'sentry_tool_swap': {
+        'py_module_name': 'stretch4_body.behavior.sentries.sentry_tool_swap',
+        'py_class_name': 'SentryToolSwap',
+        'required_subsystems': ['end_of_arm'],
+        'enabled': 1,
+        'poll_period_s': 0.5, # How often the end of arm bus is polled for a tool, once it fell off
+        'warn_period_s': 30.0 # How often the tool being missing is logged
     },
     ############## SAFE MOTIONS #############################
     'safe_motion_manager': {'controllers': ['safe_motion_overtilt_avoid']},

@@ -11,6 +11,9 @@ import struct
 import array as arr
 import threading
 
+# A servo not responding for this long is marked offline (eg. its tool fell off the quick connect)
+SERVO_OFFLINE_AFTER_S = 0.5
+
 SMS_END=0
 def SMS_MAKEWORD(a, b):
     global SMS_END
@@ -74,6 +77,10 @@ class FeetechSMChain(Device):
         self.status_mux_id = 0
 
         self.cancel_homing_event = cancel_homing_event or threading.Event()
+
+        # Servos that dropped off the bus (eg. a tool swapped over the quick connect). See SentryToolSwap
+        self.detect_offline = False # Set once startup succeeds
+        self.offline_motors = set()
 
     def add_motor(self,m):
         self.motors[m.name]=m
@@ -161,6 +168,7 @@ class FeetechSMChain(Device):
                 self.hw_valid = False
                 return False
         Device.startup(self)
+        self.detect_offline = True
         return True
 
     def _thread_loop(self):
@@ -176,6 +184,7 @@ class FeetechSMChain(Device):
 
     def stop(self):
         Device.stop(self)
+        self.detect_offline = False
         if not self.hw_valid:
             return
         for motor in self.motors:
@@ -196,9 +205,27 @@ class FeetechSMChain(Device):
 
 
     def pull_status(self):
-        if not self.hw_valid:
-            return
+        if self.hw_valid:
+            self._pull_motor_status()
+        self._step_detect_offline()
 
+    def _step_detect_offline(self):
+        """
+        Marks servos that stopped responding as offline, so they are no longer commanded.
+        SentryToolSwap then stops the EndOfArmLoop and waits for a tool to be connected.
+        """
+        if not self.detect_offline:
+            return
+        now = time.time()
+        for name, m in self.motors.items():
+            if name in self.offline_motors:
+                continue
+            if not m.hw_valid or now - m.ts_last_comm_success > SERVO_OFFLINE_AFTER_S:
+                self.logger.warning(f'{self.name}: {name} went offline.')
+                m.mark_offline()
+                self.offline_motors.add(name)
+
+    def _pull_motor_status(self):
         try:
             ts = time.time()
             error=False

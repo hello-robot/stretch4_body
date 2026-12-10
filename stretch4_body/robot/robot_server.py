@@ -17,6 +17,7 @@ import importlib
 from colorama import Fore, Back, Style, init
 import psutil
 import os
+import sys
 
 
 # ###########################################################################################
@@ -60,6 +61,7 @@ class RobotServer(RobotCore):
             enable_network_access=self.params['server'].get('enable_network_access', None))
 
         self.do_exit = False
+        self.reinit_requested = False # Set to restart the server in place, eg. to load a new tool. See SentryToolSwap
         self.state = LOOP_STATE_INVALID
         self.loop_mgmt = hello_utils.LoopStats("control_loop", self.params['server']['control_loop_rate_Hz'])
 
@@ -74,6 +76,7 @@ class RobotServer(RobotCore):
         self.routine_manager=RoutineManager(self)
 
         self.status['server']={'control_loop':self.loop_mgmt.status, 
+                                'tool': self.params.get('tool'), # Lets clients notice the server was reinitialized with another tool
                                 'state': self.state, 
                                 'lease_holder': self.server.lease_holder_id, 
                                 'lease_holder_priority': self.server.lease_holder_priority,
@@ -434,6 +437,8 @@ Use `stretch_status --rate 10` to view the status of the robot.
         # 1
         self.loop_mgmt.mark_loop_start()
         self.server.dispatch_admin_messages(self._cb_admin_dispatch)# May pause/exit
+        if self.reinit_requested and self.state == LOOP_STATE_RUNNING:
+            self._cb_admin_dispatch(b"kill")
         if self.state is not LOOP_STATE_RUNNING:
             return False
         # 2
@@ -488,7 +493,6 @@ def run_server():
     if profile_enabled:
         try:
             import yappi
-            import sys
             import io
             print("\n" + "="*20 + " PROFILING SUMMARY: STRETCH_BODY_SERVER " + "="*20, file=sys.stderr)
             yappi.stop()
@@ -502,6 +506,12 @@ def run_server():
         except Exception as e:
             print(f"Error printing profile summary: {e}", file=sys.stderr)
     rs.stop()
+
+    if rs.reinit_requested:
+        # Restart this process in place, which reloads the robot params (eg. the new tool) and the sentries and models built from them
+        rs.logger.info('Reinitializing the Stretch Body Server...')
+        logging.shutdown()
+        os.execv(sys.executable, sys.orig_argv)
 
 # ###########################################################################################
 

@@ -31,6 +31,7 @@ def _cb_end_of_arm_unpause(eoa):
 def _cb_end_of_arm_loop_step(eoa, q_cmd_in, status_out):
     eoa.pull_status()
     status_out.update(eoa.status)
+    status_out['offline_motors'] = {m: eoa.motors[m].params['id'] for m in eoa.offline_motors} # Servo IDs. See SentryToolSwap
     while q_cmd_in.qsize():
         try:
             cmd=q_cmd_in.get_nowait()
@@ -116,7 +117,10 @@ class EndOfArmLoop(Device):
                 return True
             except queue.Empty:
                 self.logger.error('Failed to start EndOfArmLoop, timed out')
-                return False
+                # Let the server start without the end of arm, as SentryToolSwap then looks for the tool on
+                # the bus, eg. when the tool was swapped while the server was off
+                self.status.update({'is_homed': False, 'is_homing': False, 'failed_to_start': True})
+                return bool(self.robot_params.get('sentry_tool_swap', {}).get('enabled', 0))
         self.logger.error('Failed to start EndOfArmLoop')
         return False
 

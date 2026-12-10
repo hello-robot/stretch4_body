@@ -127,6 +127,7 @@ class FeetechSMHello(Device):
             self._is_moving = False
 
             self.ts_collision_stop = {'pos': 0.0, 'neg': 0.0}
+            self.ts_last_comm_success = time.time() # Last successful status read, used by FeetechSMChain to detect a servo that went offline
 
             self.cancel_homing_event = threading.Event()
             if chain is not None:
@@ -232,6 +233,7 @@ class FeetechSMHello(Device):
                     self.hw_valid = False
                     return False
 
+                self.ts_last_comm_success = time.time()
                 # if self.params['use_pos_current_ctrl']:
                 #     self.enable_pos_current_ctrl()
                 return True
@@ -393,6 +395,17 @@ class FeetechSMHello(Device):
     def is_homed(self):
         return self.status['pos_calibrated']
 
+    def mark_offline(self):
+        """
+        Marks a servo that stopped responding (eg. its tool was unplugged from the quick connect) as offline.
+        Commands and status reads are skipped, and it needs homing.
+        """
+        self.hw_valid = False
+        self._is_moving = False
+        self.status['is_moving'] = False
+        self.status['pos_calibrated'] = False
+        self.status['soft_motion_limits'] = self.get_soft_motion_limits()
+
     def check_servo_errors(self):
         if self.status['overload_error']:
             msg = 'WARNING: Servo %s in error state: overload_error. Reboot servo with stretch_robot_feetech_reboot' % self.name
@@ -548,6 +561,7 @@ class FeetechSMHello(Device):
         # Now update status dictionary
 
         if pos_valid:
+            self.ts_last_comm_success = ts
             self.status['pos_ticks'] = x
             self.status['pos'] = self.ticks_to_world_rad(float(x))
         if vel_valid:
