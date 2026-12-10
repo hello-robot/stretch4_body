@@ -1024,7 +1024,32 @@ class Esp32Firebase:
             debug_log = ''
         if any(m in (error + r.stderr + debug_log).lower() for m in Esp32Firebase.AUTH_ERROR_MARKERS):
             raise FirebaseAuthError(error)
+        reason = Esp32Firebase.api_error_reason(debug_log)
+        if reason and 'see firebase-debug.log' in error.lower():
+            error = '%s: %s' % (error.split('. See firebase-debug.log')[0].rstrip('.'), reason)
         raise FirebaseCliError(error)
+
+    @staticmethod
+    def api_error_reason(debug_log):
+        """
+        Google's reason for the last failed API call in a firebase-debug.log, or ''. Only the
+        error bodies' messages and field violations are read, from responses (<<<) only: the
+        rest of the log, requests (>>>) included, can hold tokens and the data sent.
+        """
+        reason = ''
+        for line in debug_log.splitlines():
+            if '<<< [apiv2][body]' not in line or '{"error"' not in line:
+                continue
+            try:
+                e = json.loads(line[line.index('{"error"'):])['error']
+            except (ValueError, KeyError, TypeError):
+                continue
+            if not isinstance(e, dict):
+                continue
+            parts = [str(v.get('description')) for d in e.get('details') or [] if isinstance(d, dict)
+                     for v in d.get('fieldViolations') or [] if isinstance(v, dict) and v.get('description')]
+            reason = '; '.join(parts) or str(e.get('message') or '')
+        return reason
 
     @staticmethod
     def logged_in():
@@ -1041,6 +1066,20 @@ class Esp32Firebase:
     def list_projects():
         """[{'projectId', 'displayName', ...}] the account can use."""
         return Esp32Firebase.run_cli(['projects:list'], timeout=60) or []
+
+    @staticmethod
+    def validate_project_id(project_id):
+        """Raise ValueError, saying what is wrong, if Google Cloud won't take project_id."""
+        p = project_id or ''
+        if not 6 <= len(p) <= 30:
+            raise ValueError('A project ID is 6 to 30 characters ("%s" has %d)' % (p, len(p)))
+        bad = sorted(set(c for c in p if not (c.islower() and c.isascii() or c.isdigit() or c == '-')))
+        if bad:
+            raise ValueError('A project ID can only have a-z 0-9 and -, not %s' % ' '.join(repr(c) for c in bad))
+        if not p[0].isalpha():
+            raise ValueError('A project ID starts with a letter')
+        if p.endswith('-'):
+            raise ValueError('A project ID can\'t end with -')
 
     @staticmethod
     def create_project(project_id, display_name=None):

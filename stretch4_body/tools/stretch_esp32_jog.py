@@ -139,6 +139,23 @@ def row(label, value, fg=None):
     click.echo('  %s %s' % (('%s' % label).ljust(LABEL_WIDTH), click.style(str(value), fg=fg)))
 
 
+def you_do(title, steps):
+    """Steps only the user can do (in the Firebase console), marked apart from what the tool does itself."""
+    click.secho('\n  >> YOUR TURN: %s' % title, fg='yellow', bold=True)
+    for i, step in enumerate(steps, 1):
+        click.echo('     %d. %s' % (i, step))
+
+
+def tool_doing(msg):
+    """Something the tool is doing on its own."""
+    click.echo('  ... %s' % msg)
+
+
+def tool_did(msg):
+    """Something the tool did on its own."""
+    click.secho('  [done] %s' % msg, fg='green')
+
+
 def yes_no(b, good=True):
     """YES/NO, green when it is the good value."""
     return click.style('YES' if b else 'NO', fg='green' if bool(b) == good else 'yellow')
@@ -743,7 +760,7 @@ def ask_sign_in(known, project=None, api_key=None):
     """
     where = lambda page: Esp32Firebase.auth_console_url(project, page) if project else ''
     click.echo('  The robot signs in as a Firebase user of the project. In the Firebase console:')
-    click.echo('    Authentication > Sign-in method: enable Email/Password%s' % ('\n      ' + where('providers') if project else ''))
+    click.echo('    Authentication (click "Get started" if it shows) > Sign-in method: enable Email/Password%s' % ('\n      ' + where('providers') if project else ''))
     click.echo('    Authentication > Users: add a user for the robot%s' % ('\n      ' + where('users') if project else ''))
     if not api_key:
         click.echo('    Project settings > General: copy the Web API key')
@@ -758,23 +775,58 @@ def ask_sign_in(known, project=None, api_key=None):
     return cfg
 
 
-def cli_sign_in(project, known):
+def cli_sign_in(project, known, fleet_id):
     """
     With the CLI: the project's Web API key read from its web app (one made if it has none),
-    then the user to sign in as. Returns the sign-in dict, or None to cancel.
+    then the user to sign in as, tried until the sign-in works. Returns (sign-in dict,
+    (ID token, UID)), or None to cancel.
     """
-    api_key = Esp32Firebase.web_api_key(project)
+    fb = Esp32Firebase
+    click.echo('\n  The robot will sign in to Firebase as its own user, with an email and a password.')
+    api_key = fb.web_api_key(project)
     if not api_key:
-        click.echo('  Sign-in needs the project\'s Web API key, which comes with a web app, and "%s" has none.'
-                   % project)
-        if not confirm('Add a web app named "Stretch power" to the project, for its API key?', default=True):
+        click.echo('  For that it needs the project\'s Web API key, and "%s" doesn\'t have one yet. The tool\n'
+                   '  can make one by adding a web app to the project.' % project)
+        if not confirm('Add a web app named "Stretch power" to the project?', default=True):
             return None
-        api_key = Esp32Firebase.web_api_key(project, create=True)
-    if not api_key:
-        click.secho('  Could not read the Web API key: copy it from Project settings > General.', fg='yellow')
+        tool_doing('Adding the web app')
+        api_key = fb.web_api_key(project, create=True)
+    if api_key:
+        tool_did('Got the project\'s Web API key')
     else:
-        click.secho('  Web API key read from the project.', fg='green')
-    return ask_sign_in(known, project, api_key)
+        click.secho('  Could not read the Web API key: copy it from Project settings > General.', fg='yellow')
+        api_key = ask('Web API key', known['api_key'], secret=True).strip()
+        if not api_key:
+            return None
+
+    you_do('turn on email sign-in and add a user for the robot, in the Firebase console', [
+        'Open %s\n'
+        '        If Authentication isn\'t set up yet, the page shows a "Get started" button: click it.\n'
+        '        Then, on the "Sign-in method" tab, click "Email/Password", turn on the first switch\n'
+        '        (Enable), and click Save.'
+        % fb.auth_console_url(project, 'providers'),
+        'Open the "Users" tab (%s)\n'
+        '        Click "Add user" and choose an email and a password. This is a new login just for the\n'
+        '        robot, not your Google account; the email doesn\'t have to exist (for example\n'
+        '        %s@robots.invalid).' % (fb.auth_console_url(project, 'users'), (fleet_id or 'robot').lower())])
+    if input('  Press Enter when both are done (q to cancel): ').strip().lower() == 'q':
+        return None
+    email, password = known['user_email'], known['user_password']
+    while True:
+        click.echo('  Type the email and password of the user you added in step 2:')
+        email = ask('Robot user\'s email', email).strip()
+        password = ask('Robot user\'s password', password, secret=True)
+        if not email or not password:
+            return None
+        sign_in = {'api_key': api_key, 'user_email': email, 'user_password': password}
+        tool_doing('Signing in as %s' % email)
+        signed_in = robot_sign_in(sign_in)
+        if signed_in:
+            tool_did('Signed in as %s' % email)
+            return sign_in, signed_in
+        if not confirm('Fix it and try again?', default=True):
+            return None
+        password = None  # Typed again, not offered back: the prompt would show its first characters
 
 
 def print_rules(sign_in):
@@ -854,8 +906,31 @@ def robot_sign_in(sign_in):
         account = Esp32Firebase.sign_in_account(sign_in['api_key'], sign_in['user_email'], sign_in['user_password'])
         return account['idToken'], account['localId']
     except ValueError as e:
-        click.secho('  %s. Check the Web API key, the email and the password.' % e, fg='red')
+        click.secho('  Sign-in failed: %s' % sign_in_problem(str(e)), fg='red')
         return False
+
+
+def sign_in_problem(message):
+    """What a Firebase sign-in refusal (its Identity Toolkit code) means, and what to do about it."""
+    m = message.upper()
+    if 'CONFIGURATION_NOT_FOUND' in m or 'OPERATION_NOT_ALLOWED' in m:
+        return ('email sign-in isn\'t turned on for this project yet. In the console, open Authentication\n'
+                '  (click "Get started" if it shows), then the "Sign-in method" tab: click "Email/Password",\n'
+                '  enable it, and Save.')
+    if 'EMAIL_NOT_FOUND' in m:
+        return 'there is no user with that email. Add it under Authentication > Users, or check the spelling.'
+    if 'INVALID_PASSWORD' in m:
+        return 'wrong password for that user.'
+    if 'INVALID_LOGIN_CREDENTIALS' in m:
+        return ('wrong email or password. The user must be one added under Authentication > Users\n'
+                '  (not your Google account).')
+    if 'USER_DISABLED' in m:
+        return 'that user is disabled under Authentication > Users.'
+    if 'API_KEY' in m or 'API KEY' in m:
+        return 'the Web API key is wrong (Project settings > General has the right one).'
+    if 'TOO_MANY_ATTEMPTS' in m:
+        return 'too many attempts: Firebase blocked sign-in for a while. Wait a few minutes.'
+    return '%s. Check the Web API key, the email and the password.' % message
 
 
 def assignment_step(uid, fleet_id):
@@ -985,13 +1060,13 @@ def settle_assignment(project, instance, uid, fleet_id, email):
     fb = Esp32Firebase
     path = fb.assignment_needed(project, instance, uid, fleet_id)
     if path is None:
-        click.secho('  %s is assigned to %s already.' % (email, fleet_id), fg='green')
+        tool_did('%s already has access to robot %s' % (email, fleet_id))
         return
-    click.echo('  The rules let in only users assigned to the robot, as web teleop assigns them.\n'
-               '  %s isn\'t yet. This adds one key, %s = true; nothing else changes.' % (email, path))
-    if confirm('Add it?', default=True):
+    click.echo('  %s needs access to robot %s: the tool adds one entry to the database,\n'
+               '  %s = true (the way web teleop gives users access). Nothing else changes.' % (email, fleet_id, path))
+    if confirm('Give %s access?' % email, default=True):
         fb.set_true(project, instance, path)
-        click.secho('  Added.', fg='green')
+        tool_did('Gave %s access to robot %s' % (email, fleet_id))
     else:
         click.secho('  Not added: the robot can\'t use its data until it is.',
                     fg='yellow')
@@ -1014,6 +1089,65 @@ def rules_switch_warning(source, sign_in):
         return ''
     return ('These replace this tool\'s earlier rules: robots and apps on the earlier layout (firmware before\n'
             '  %s) stop working until they are updated.' % fb.FIRST_FIREBASE_FIRMWARE.split('.', 1)[1])
+
+
+def create_project_with_cli(default=None):
+    """
+    Ask for a project ID and display name and create the project, asking again while the ID is
+    malformed or Google refuses it (taken, say). The project ID, or None if left empty.
+    """
+    fb = Esp32Firebase
+    while True:
+        project = ask('Project ID (6-30 of a-z 0-9 -, starting with a letter)', default).strip()
+        if not project:
+            return None
+        try:
+            fb.validate_project_id(project)
+        except ValueError as e:
+            click.secho('  %s. Try again, or Enter on an empty line to set up by hand.' % e, fg='red')
+            default = None
+            continue
+        display_name = ask('Display name', project).strip()
+        tool_doing('Creating project "%s" (this takes a minute)' % project)
+        try:
+            fb.create_project(project, display_name or None)
+            tool_did('Created project "%s"' % project)
+            return project
+        except fb.AuthError:
+            raise
+        except fb.CliError as e:
+            click.secho('  Couldn\'t create "%s": %s' % (project, e), fg='red')
+            click.echo('  Project IDs are unique across all of Google Cloud: try another, or Enter on an empty\n'
+                       '  line to set up by hand.')
+            default = None
+
+
+def list_databases_with_retry(project, just_created, wait_s=90):
+    """
+    The project's Realtime Databases. A project just created can't be listed for a minute or so
+    while Firebase enables its APIs: then the listing is retried until wait_s has passed. None if
+    the user stops the wait with Ctrl-C, to set up by hand.
+    """
+    fb = Esp32Firebase
+    deadline = time.time() + (wait_s if just_created else 0)
+    told = False
+    while True:
+        try:
+            return fb.list_databases(project)
+        except fb.AuthError:
+            raise
+        except fb.CliError:
+            if time.time() >= deadline:
+                raise
+            if not told:
+                tool_doing('Waiting for Firebase to finish setting up "%s" (Ctrl-C to set up by hand)'
+                           % project)
+                told = True
+            try:
+                time.sleep(5)
+            except KeyboardInterrupt:
+                click.echo('')
+                return None
 
 
 def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
@@ -1040,24 +1174,24 @@ def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
                       extra=(('c', 'create a project%s' % (' (%s)' % own if own else '')),))
         if choice is None:
             return None
-        if choice == 'c':
-            project = ask('Project ID (6-30 of a-z 0-9 -, starting with a letter)', own).strip()
+        created = choice == 'c'
+        if created:
+            project = create_project_with_cli(own)
             if not project:
                 return None
-            click.echo('  Creating "%s" (this takes a minute)...' % project)
-            fb.create_project(project, ask('Display name', project))
         else:
             project = choice['projectId']
 
         while True:
-            databases = fb.list_databases(project)
+            databases = list_databases_with_retry(project, created)
+            if databases is None:
+                return None
             if databases:
                 break
-            click.secho('  "%s" has no Realtime Database yet, and the CLI can\'t create a project\'s first one.'
-                        % project, fg='yellow')
-            click.echo('  Open %s, click Create Database (any location, locked mode), then come back.'
-                       % fb.database_console_url(project))
-            if input('  Enter when it is created, q to set up by hand: ').strip().lower() == 'q':
+            you_do('create the project\'s database (the Firebase CLI can\'t make a project\'s first one)', [
+                'Open %s' % fb.database_console_url(project),
+                'Click "Create Database". Any location is fine; choose "Start in locked mode".'])
+            if input('  Press Enter when it is created (q to set up by hand): ').strip().lower() == 'q':
                 return None
         if len(databases) == 1:
             db = databases[0]
@@ -1067,28 +1201,27 @@ def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
             if db is None:
                 return None
         instance, url = db['name'], fb.normalize_database_url(db['databaseUrl'])
+        tool_did('Found the database: %s' % url)
 
         # The key the earlier layout kept, which apps may know (reads only: deleted once the rules work)
         old_paths, old_key = fb.old_layout(project, instance, fleet_id)
         if old_paths:
             robot_key = old_layout_key(fleet_id, robot_key, old_paths, old_key)
-        sign_in = None
+        sign_in, (id_token, uid) = None, (None, None)
         if want_sign_in:
-            sign_in = cli_sign_in(project, known)
-            if sign_in is None:
+            got = cli_sign_in(project, known, fleet_id)
+            if got is None:
                 return BACK_TO_MENU
-        signed_in = robot_sign_in(sign_in)
-        if signed_in is False:
-            return BACK_TO_MENU
-        id_token, uid = signed_in
+            sign_in, (id_token, uid) = got
         if uid:
             settle_assignment(project, instance, uid, fleet_id, sign_in['user_email'])
 
         ok, why = fb.rules_work(url, fleet_id, robot_key, id_token)
         if ok:
-            click.secho('  %s already has the robot rules.' % url, fg='green')
+            tool_did('The database\'s access rules already let the robot in')
         else:
-            click.echo('  The rules %s has now don\'t do what the robot needs (%s).' % (url, why))
+            click.echo('  The database\'s access rules don\'t let the robot in yet (%s): the tool will set them.'
+                       % why)
             source = fb.current_rules(project, instance)
             kind = fb.classify_rules(source)
             if kind == 'other':
@@ -1099,16 +1232,22 @@ def setup_database_with_cli(fleet_id, robot_key, want_sign_in, known):
                 if not merged:
                     return BACK_TO_MENU
             else:
-                click.echo('  It has %s rules: the robot rules%s replace them.'
-                           % ('a new database\'s default' if kind == 'default' else 'this tool\'s',
-                              ' with sign-in' if sign_in else ''))
+                if kind == 'default':
+                    click.echo('  The database is still locked, as new databases are: nobody can read or write it.')
+                else:
+                    click.echo('  The database has rules from an earlier run of this tool.')
+                click.echo('  The tool will replace them with the robot rules: the robot, and apps that know its\n'
+                           '  robot key%s, can read and write only robots/%s/power/<robot key>. Everything else\n'
+                           '  stays locked.' % (' and sign in as a user with access to it' if sign_in else '',
+                                                fleet_id))
                 warning = rules_switch_warning(source, bool(sign_in)) if kind == 'ours' else ''
                 if warning:
                     click.secho('  ' + warning, fg='yellow')
                 if not confirm('Publish the robot rules%s?' % (' with sign-in' if sign_in else ''), default=True):
                     return None
+                tool_doing('Publishing the robot rules')
                 fb.deploy_rules(project, instance, fb.rules_json(bool(sign_in)))
-                click.secho('  Rules published', fg='green')
+                tool_did('Published the robot rules')
                 # Before the ESP32 tries them: its first connection would fail while the rules take effect
                 ok, why = wait_for_rules(url, fleet_id, robot_key, id_token)
                 if not ok:
@@ -1207,8 +1346,10 @@ def print_command_snippets(cfg):
     header('Sleep and wake with Python')
     for line in py:
         click.secho('  ' + line, fg='cyan')
-    click.echo('\n  Sleep shuts down the robot\'s computer. A robot that is shut down can\'t be woken this way:\n'
-               '  press its power button. The robot key in these lets whoever has them sleep and wake it.')
+    click.echo('\n  Sleep turns off the robot\'s computer but keeps its power board online, so "wake" can turn\n'
+               '  it back on. If the robot was fully shut down instead, nothing is online to hear "wake":\n'
+               '  turn it on with its power button.\n'
+               '  These commands contain the robot key: anyone you give them to can sleep and wake the robot.')
 
 
 def setup_firebase(known, previous):
