@@ -17,10 +17,8 @@ else:
 
 l=Lift()
 if not l.startup():
-    print('Homing FAILED: unable to start up')
     sys.exit(1)
 success = l.home()
 l.stop()
-print('Homing successful' if success else 'Homing FAILED')
 if not success:
     sys.exit(1)

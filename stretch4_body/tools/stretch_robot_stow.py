@@ -25,7 +25,6 @@ if r.startup():
     else:
         r.logger.warning('Cannot stow while run-stopped')
 r.stop()
-print('Stowing successful' if success else 'Stowing FAILED')
 if not success:
     sys.exit(1)
 

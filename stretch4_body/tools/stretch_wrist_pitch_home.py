@@ -16,10 +16,8 @@ else:
 
 w=WristPitch()
 if not w.startup():
-    print('Homing FAILED: unable to start up')
     sys.exit(1)
 success = w.home()
 w.stop()
-print('Homing successful' if success else 'Homing FAILED')
 if not success:
     sys.exit(1)

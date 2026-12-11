@@ -18,7 +18,6 @@ if g is None:
     print("No gripper is configured on this robot.")
     exit(1)
 if not g.startup():
-    print('Homing FAILED: unable to start up')
     sys.exit(1)
 if args.direct:
     # The server reads the tool's 'homing' end_pos itself; the bare driver does not
@@ -32,6 +31,5 @@ else:
     success = g.home()
 time.sleep(3.0)
 g.stop()
-print('Homing successful' if success else 'Homing FAILED')
 if not success:
     sys.exit(1)
