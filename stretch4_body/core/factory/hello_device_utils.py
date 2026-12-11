@@ -1,5 +1,6 @@
 
 
+import re
 import time
 import requests
 import os
@@ -584,3 +585,141 @@ def extract_udevadm_info(usb_port, ID_NAME=None):
             if "{}=".format(ID_NAME) in a:
                 value = a.split('=')[-1]
     return value
+
+
+# ###################################
+# hello-esp32 udev rule: the stock rule matches the ESP32 on vendor/product ID only;
+# discovery and firmware flashing pin it to the board's USB serial number as well.
+
+ESP32_RULES_NAME = '96-hello-esp32.rules'
+ESP32_ETC_RULES = os.path.join('/etc/udev/rules.d', ESP32_RULES_NAME)
+ESP32_VENDOR_ID = '303a'   # Espressif
+ESP32_PRODUCT_ID = '1001'  # USB-Serial-JTAG (same in app and ROM bootloader)
+_ESP32_SYMLINK_PAT = re.compile(r'SYMLINK\+="hello-esp32"')
+_ESP32_SERIAL_PAT = re.compile(r'ATTRS\{serial\}=="([^"]*)"')
+
+
+def esp32_rule_line(serial_no):
+    return (f'KERNEL=="ttyACM*", ATTRS{{idVendor}}=="{ESP32_VENDOR_ID}", '
+            f'ATTRS{{idProduct}}=="{ESP32_PRODUCT_ID}",MODE:="0666", '
+            f'ATTRS{{serial}}=="{serial_no}", '
+            f'SYMLINK+="hello-esp32", ENV{{ID_MM_DEVICE_IGNORE}}="1"\n')
+
+
+def set_esp32_rule(lines, serial_no):
+    """Replace every active hello-esp32 rule in `lines` with one that also
+    matches on serial (the stock rule matches on vendor/product only), or
+    append one if there is none."""
+    out, written = [], False
+    for line in lines:
+        if _ESP32_SYMLINK_PAT.search(line) and not line.lstrip().startswith('#'):
+            if not written:
+                out.append(esp32_rule_line(serial_no))
+                written = True
+        else:
+            out.append(line)
+    if not written:
+        if out and not out[-1].endswith('\n'):
+            out[-1] += '\n'
+        out.append(esp32_rule_line(serial_no))
+    return out
+
+
+def get_esp32_rule_serials(rules_path):
+    """Serial numbers pinned by the active hello-esp32 rules in `rules_path`
+    (None for a rule with no serial match). None if the file can't be read."""
+    try:
+        with open(rules_path, 'r') as f:
+            lines = f.readlines()
+    except OSError:
+        return None
+    serials = []
+    for line in lines:
+        if _ESP32_SYMLINK_PAT.search(line) and not line.lstrip().startswith('#'):
+            m = _ESP32_SERIAL_PAT.search(line)
+            serials.append(m.group(1) if m else None)
+    return serials
+
+
+def find_esp32_ports(all_tty=None):
+    """[(port, serial)] for every Espressif USB-Serial-JTAG tty on the bus."""
+    if all_tty is None:
+        all_tty = find_tty_devices()
+    return [(k, v.get('serial')) for k, v in sorted(all_tty.items())
+            if v.get('vendor_id') == ESP32_VENDOR_ID and v.get('model_id') == ESP32_PRODUCT_ID]
+
+
+def push_esp32_udev(serial_no):
+    """Pin hello-esp32 to this ESP32's serial in 96-hello-esp32.rules, in the
+    fleet directory and in /etc (mode 644), then reload udev."""
+    import click
+    import tempfile
+
+    click.secho(f"  Assigning hello-esp32 → serial {serial_no}", fg='cyan')
+    fleet_rules = os.path.join(hello_utils.get_fleet_directory(), 'udev', ESP32_RULES_NAME)
+
+    for path in (fleet_rules, ESP32_ETC_RULES):
+        lines = []
+        if os.path.isfile(path):
+            try:
+                with open(path, 'r') as f:
+                    lines = f.readlines()
+            except OSError:  # e.g. an /etc copy left at 0600 by an older tool
+                lines = subprocess.run(['sudo', 'cat', path], check=False, capture_output=True,
+                                       text=True).stdout.splitlines(keepends=True)
+        new_lines = set_esp32_rule(lines, serial_no)
+        if path == fleet_rules:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                f.writelines(new_lines)
+            os.chmod(path, 0o644)
+        else:
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.rules', delete=False) as tmp:
+                tmp.writelines(new_lines)
+                tmp_path = tmp.name
+            ret = subprocess.run(['sudo', 'cp', tmp_path, path], check=False).returncode
+            os.remove(tmp_path)
+            if ret == 0:
+                ret = subprocess.run(['sudo', 'chmod', '644', path], check=False).returncode
+            if ret != 0:
+                click.secho(f"  [WARN] Failed to write {path}", fg='yellow')
+                return False
+
+    subprocess.run(['sudo', 'udevadm', 'control', '--reload'], check=False)
+    subprocess.run(['sudo', 'udevadm', 'trigger'], check=False)
+    subprocess.run(['udevadm', 'settle', '--timeout=5'], check=False)
+    click.secho("  ✓ ESP32 udev rules updated.", fg='green', bold=True)
+    return True
+
+
+def ensure_esp32_udev(timeout=30.0):
+    """Make sure the hello-esp32 udev rule is pinned to the serial of the ESP32
+    on the bus, e.g. after flashing. Finds the board by vendor/product ID, so it
+    works even when a stale rule keeps /dev/hello-esp32 from appearing.
+    Returns True if the rule matches (or was updated to match) the board."""
+    import click
+
+    ts = time.time()
+    found = find_esp32_ports()
+    while not found and time.time() - ts < timeout:
+        time.sleep(0.5)
+        found = find_esp32_ports()
+    if not found:
+        click.secho("  [WARN] No ESP32 (Espressif 303a:1001) on the bus; can't check its udev rule.", fg='yellow')
+        return False
+    if len(found) > 1:
+        click.secho(f"  [WARN] {len(found)} Espressif devices found ({[k for k, _ in found]}); "
+                    "expected one. Leaving the hello-esp32 udev rule as is.", fg='yellow')
+        return False
+    port, serial_no = found[0]
+    if not serial_no:
+        click.secho(f"  [WARN] ESP32 at {port} reports no serial number.", fg='yellow')
+        return False
+
+    fleet_rules = os.path.join(hello_utils.get_fleet_directory(), 'udev', ESP32_RULES_NAME)
+    if all(get_esp32_rule_serials(p) == [serial_no] for p in (ESP32_ETC_RULES, fleet_rules)):
+        click.secho(f"  hello-esp32 udev rule already matches serial {serial_no}.", fg='green')
+        return True
+    click.secho(f"  hello-esp32 udev rule does not match ESP32 serial {serial_no} at {port}; updating it.",
+                fg='yellow')
+    return push_esp32_udev(serial_no)
