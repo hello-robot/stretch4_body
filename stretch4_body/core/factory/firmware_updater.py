@@ -30,6 +30,12 @@ class FirmwareUpdater():
         self.state['no_prompts'] = args.no_prompts
         self.state['install_version'] = args.install_version
 
+        # A stale hello-esp32 udev rule (wrong serial) keeps /dev/hello-esp32 from appearing,
+        # which would mark the ESP32 invalid below. Re-pin it to the board on the bus first.
+        if use_device.get('hello-esp32') and not getattr(args, 'dummy', False):
+            click.secho('Checking that the hello-esp32 udev rule matches the board serial number')
+            hdu.ensure_esp32_udev(timeout=5.0)
+
         #Check that all devices targeted can be updated
         self.fw_installed = FirmwareInstalled(self.state['use_device'])
         all_valid=True
@@ -222,6 +228,11 @@ class FirmwareUpdater():
             return True
             
         click.secho('Checking that device %s returned to bus '%device_name)
+        if device_name == 'hello-esp32':
+            # Pin the udev rule to the serial of the ESP32 now on the bus, so /dev/hello-esp32
+            # follows the board even if the rule held a stale serial. Found by USB ID, not symlink.
+            click.secho('Checking that the hello-esp32 udev rule matches the board serial number')
+            hdu.ensure_esp32_udev(timeout=60.0)
         print('It may take several minutes to appear on the USB bus.' )
         ts = time.time()
         found = False

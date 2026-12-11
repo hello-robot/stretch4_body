@@ -407,73 +407,6 @@ def _push_ftdi_udev(device_name, serial_no):
     _reload_ftdi_udev(device_name, serial_no)
 
 
-ESP32_RULES_NAME = '96-hello-esp32.rules'
-ESP32_VENDOR_ID  = '303a'   # Espressif
-ESP32_PRODUCT_ID = '1001'   # USB-Serial-JTAG (same in app and ROM bootloader)
-
-
-def _esp32_rule_line(serial_no):
-    return (f'KERNEL=="ttyACM*", ATTRS{{idVendor}}=="{ESP32_VENDOR_ID}", '
-            f'ATTRS{{idProduct}}=="{ESP32_PRODUCT_ID}",MODE:="0666", '
-            f'ATTRS{{serial}}=="{serial_no}", '
-            f'SYMLINK+="hello-esp32", ENV{{ID_MM_DEVICE_IGNORE}}="1"\n')
-
-
-def _set_esp32_rule(lines, serial_no):
-    """Replace every active hello-esp32 rule in `lines` with one that also
-    matches on serial (the stock rule matches on vendor/product only), or
-    append one if there is none."""
-    symlink_pat = re.compile(r'SYMLINK\+="hello-esp32"')
-    out, written = [], False
-    for line in lines:
-        if symlink_pat.search(line) and not line.lstrip().startswith('#'):
-            if not written:
-                out.append(_esp32_rule_line(serial_no))
-                written = True
-        else:
-            out.append(line)
-    if not written:
-        if out and not out[-1].endswith('\n'):
-            out[-1] += '\n'
-        out.append(_esp32_rule_line(serial_no))
-    return out
-
-
-def _push_esp32_udev(serial_no):
-    """Pin hello-esp32 to this ESP32's serial in 96-hello-esp32.rules, in the
-    fleet directory and in /etc, then reload udev."""
-    import tempfile
-
-    click.secho(f"  Assigning hello-esp32 → serial {serial_no}", fg='cyan')
-    fleet_rules = os.path.join(hu.get_fleet_directory(), 'udev', ESP32_RULES_NAME)
-    etc_rules   = os.path.join('/etc/udev/rules.d', ESP32_RULES_NAME)
-
-    for path in (fleet_rules, etc_rules):
-        lines = []
-        if os.path.isfile(path):
-            with open(path, 'r') as f:
-                lines = f.readlines()
-        new_lines = _set_esp32_rule(lines, serial_no)
-        if path == fleet_rules:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, 'w') as f:
-                f.writelines(new_lines)
-        else:
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.rules', delete=False) as tmp:
-                tmp.writelines(new_lines)
-                tmp_path = tmp.name
-            ret = subprocess.run(['sudo', 'cp', tmp_path, path], check=False).returncode
-            os.remove(tmp_path)
-            if ret != 0:
-                click.secho(f"  [WARN] Failed to write {path}", fg='yellow')
-                return False
-
-    subprocess.run(['sudo', 'udevadm', 'control', '--reload'], check=False)
-    subprocess.run(['sudo', 'udevadm', 'trigger'], check=False)
-    click.secho("  ✓ ESP32 udev rules updated.", fg='green', bold=True)
-    return True
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # Per-device discovery functions
 # ─────────────────────────────────────────────────────────────────────────────
@@ -540,8 +473,7 @@ def discover_esp32(all_tty):
     click.secho(f"\n{'='*60}", fg='cyan')
     click.secho("  Discovering: hello-esp32", fg='cyan', bold=True)
     click.secho(f"{'='*60}", fg='cyan')
-    found = [(k, v) for k, v in sorted(all_tty.items())
-             if v.get('vendor_id') == ESP32_VENDOR_ID and v.get('model_id') == ESP32_PRODUCT_ID]
+    found = hdu.find_esp32_ports(all_tty)
     if not found:
         click.secho("  ERROR: hello-esp32 (Espressif 303a:1001) not found.", fg='red')
         return False
@@ -549,14 +481,13 @@ def discover_esp32(all_tty):
         click.secho(f"  ERROR: {len(found)} Espressif devices found ({[k for k, _ in found]}); "
                     "expected exactly one.", fg='red')
         return False
-    k, v = found[0]
-    serial = v.get('serial')
+    k, serial = found[0]
     if not serial:
         click.secho(f"  ERROR: ESP32 at {k} reports no serial number.", fg='red')
         return False
     click.secho(f"  → Found hello-esp32 at {k} (serial: {serial})", fg='green', bold=True)
     _prepare_fleet_dir()
-    return _push_esp32_udev(serial)
+    return hdu.push_esp32_udev(serial)
 
 
 def discover_feetech(all_tty):
