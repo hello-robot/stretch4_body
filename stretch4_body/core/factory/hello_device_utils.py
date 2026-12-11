@@ -79,7 +79,7 @@ def exec_process(cmdline, silent, input=None, **kwargs):
             raise
     if returncode != 0:
         raise RuntimeError('Got return value %d while executing "%s", stderr output was:\n%s' % (
-        returncode, " ".join(cmdline), stderr.rstrip(b"\n")))
+        returncode, " ".join(os.fsdecode(c) for c in cmdline), stderr.rstrip(b"\n").decode('utf-8', 'replace')))
     return stdout
 
 
@@ -642,18 +642,54 @@ def get_esp32_rule_serials(rules_path):
 
 
 def find_esp32_ports(all_tty=None):
-    """[(port, serial)] for every Espressif USB-Serial-JTAG tty on the bus."""
-    if all_tty is None:
-        all_tty = find_tty_devices()
-    return [(k, v.get('serial')) for k, v in sorted(all_tty.items())
-            if v.get('vendor_id') == ESP32_VENDOR_ID and v.get('model_id') == ESP32_PRODUCT_ID]
+    """[(port, serial)] for every Espressif USB-Serial-JTAG tty on the bus.
+    Without `all_tty`, queries each ttyACM port itself and skips ports that vanish
+    mid-scan, as they do while the ESP32 re-enumerates after a flash."""
+    if all_tty is not None:
+        return [(k, v.get('serial')) for k, v in sorted(all_tty.items())
+                if v.get('vendor_id') == ESP32_VENDOR_ID and v.get('model_id') == ESP32_PRODUCT_ID]
+    found = []
+    for port in sorted(glob.glob('/dev/ttyACM*')):
+        try:
+            out = exec_process(['udevadm', 'info', '-q', 'property', '-n', port], True)
+        except RuntimeError:
+            continue  # port went away (or isn't ready) between the glob and udevadm
+        props = dict(l.split('=', 1) for l in out.decode('utf-8', 'replace').splitlines() if '=' in l)
+        if props.get('ID_VENDOR_ID') == ESP32_VENDOR_ID and props.get('ID_MODEL_ID') == ESP32_PRODUCT_ID:
+            found.append((port, props.get('ID_SERIAL_SHORT')))
+    return found
+
+
+def _write_rules_644(path, lines, sudo=False):
+    """Write a udev rules file and leave it at mode 644. Without `sudo`, it first
+    tries as this user (making an existing read-only copy writable), and falls back
+    to sudo if that fails. Returns True on success."""
+    import tempfile
+    if not sudo:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if os.path.exists(path):
+                os.chmod(path, 0o644)  # fleet copies can be left read-only (0444)
+            with open(path, 'w') as f:
+                f.writelines(lines)
+            os.chmod(path, 0o644)
+            return True
+        except OSError:
+            pass
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.rules', delete=False) as tmp:
+        tmp.writelines(lines)
+        tmp_path = tmp.name
+    ret = subprocess.run(['sudo', 'cp', tmp_path, path], check=False).returncode
+    os.remove(tmp_path)
+    if ret == 0:
+        ret = subprocess.run(['sudo', 'chmod', '644', path], check=False).returncode
+    return ret == 0
 
 
 def push_esp32_udev(serial_no):
     """Pin hello-esp32 to this ESP32's serial in 96-hello-esp32.rules, in the
     fleet directory and in /etc (mode 644), then reload udev."""
     import click
-    import tempfile
 
     click.secho(f"  Assigning hello-esp32 → serial {serial_no}", fg='cyan')
     fleet_rules = os.path.join(hello_utils.get_fleet_directory(), 'udev', ESP32_RULES_NAME)
@@ -668,22 +704,9 @@ def push_esp32_udev(serial_no):
                 lines = subprocess.run(['sudo', 'cat', path], check=False, capture_output=True,
                                        text=True).stdout.splitlines(keepends=True)
         new_lines = set_esp32_rule(lines, serial_no)
-        if path == fleet_rules:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, 'w') as f:
-                f.writelines(new_lines)
-            os.chmod(path, 0o644)
-        else:
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.rules', delete=False) as tmp:
-                tmp.writelines(new_lines)
-                tmp_path = tmp.name
-            ret = subprocess.run(['sudo', 'cp', tmp_path, path], check=False).returncode
-            os.remove(tmp_path)
-            if ret == 0:
-                ret = subprocess.run(['sudo', 'chmod', '644', path], check=False).returncode
-            if ret != 0:
-                click.secho(f"  [WARN] Failed to write {path}", fg='yellow')
-                return False
+        if not _write_rules_644(path, new_lines, sudo=(path != fleet_rules)):
+            click.secho(f"  [WARN] Failed to write {path}", fg='yellow')
+            return False
 
     subprocess.run(['sudo', 'udevadm', 'control', '--reload'], check=False)
     subprocess.run(['sudo', 'udevadm', 'trigger'], check=False)
