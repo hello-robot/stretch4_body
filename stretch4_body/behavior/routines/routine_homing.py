@@ -427,14 +427,9 @@ class RoutineRobotHome(RoutineHome):
         if success and self.robot.get_subsystem('end_of_arm') is not None:
             self.active_subroutine = RoutineEndOfArmHome(self.robot)
             success = success and self.active_subroutine._run_homing(cmd_id,*args, **kwargs)
-        if hasattr(self.robot,'power_periph'):
-            if success:
-                self.robot.power_periph.trigger_beep()
-            else:
-                self.robot.power_periph.trigger_beep()
-                self.robot.power_periph.push_command()
-                time.sleep(0.5)
-                self.robot.power_periph.trigger_beep()
+        # Beep only if homing worked
+        if success and hasattr(self.robot,'power_periph'):
+            self.robot.power_periph.trigger_beep()
 
         if success:
             self.logger.info(f'{self.name} homing successful')

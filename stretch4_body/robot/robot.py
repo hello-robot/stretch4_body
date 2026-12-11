@@ -232,8 +232,8 @@ class Robot(RobotCore):
             self.logger.info('--------- Homing EndOfArm ----')
             success = bool(self.end_of_arm.home())
 
-        # Let user know it is done
-        if self.get_subsystem('power_periph') is not None:
+        # Beep only if homing worked
+        if success and self.get_subsystem('power_periph') is not None:
             self.power_periph.trigger_beep()
             self.push_command()
 
