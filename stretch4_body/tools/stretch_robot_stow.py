@@ -17,11 +17,14 @@ else:
     from  stretch4_body.robot.robot import Robot
 
 r = Robot()
+success = False
 if r.startup():
     r.pull_status()
     if not r.is_runstopped():
-        r.stow()
+        success = r.stow()
     else:
         r.logger.warning('Cannot stow while run-stopped')
-    r.stop()
+r.stop()
+if not success:
+    sys.exit(1)
 

@@ -38,6 +38,22 @@ class RoutineHome(routine.Routine):
         Return True on success, False on failure."""
         raise NotImplementedError("Override _run_homing in subclass.")
 
+    def _run_end_of_arm_homing(self, cmd, timeout):
+        """
+        Send a homing command to the end_of_arm loop and wait for it to report a result.
+        Return True only if the end_of_arm reports that homing succeeded.
+        """
+        def last_count():
+            return self.robot.eoa_loop.status.get('homing_result', {}).get('count')
+        count_before = last_count()
+        self.robot.eoa_loop.q_cmd.put(cmd)
+        if not self.wait_on_cb(lambda: last_count() != count_before, timeout=timeout):
+            if not self.is_canceled:
+                self.logger.warning(f'{self.name.capitalize()} homing timed out')
+            self.cancel()
+            return False
+        return bool(self.robot.eoa_loop.status['homing_result']['success'])
+
 
 class RoutineEndOfArmHome(RoutineHome):
     def __init__(self,robot):
@@ -51,21 +67,9 @@ class RoutineEndOfArmHome(RoutineHome):
         if not hasattr(self.robot,'eoa_loop') or not self.robot.eoa_loop.is_valid:
             self.logger.warning('Not able to home %s. Hardware not present' % self.name.capitalize())
             return False
-        success = True
-        def is_not_homing():
-            return not self.robot.eoa_loop.status['is_homing']
-
         kwargs['wait_on_completion'] = False
-
         cmd = ['end_of_arm', 'home', cmd_id,args,kwargs]
-        
-        self.robot.eoa_loop.q_cmd.put(cmd)
-        self.wait_duration(1.5) #Let homing begin
-        
-        if not self.wait_on_cb(is_not_homing,timeout=45.0): #Will return on timeout or when status starts updating again
-            self.logger.warning('%s homing timed out' % self.name.capitalize())
-            self.cancel()
-            success = False
+        success = self._run_end_of_arm_homing(cmd, timeout=46.5)
 
         if success:
             self.logger.info('%s homing successful' % self.name.capitalize())
@@ -86,20 +90,9 @@ class RoutineWristJointHome(RoutineHome):
         if not hasattr(self.robot,'eoa_loop') or not self.robot.eoa_loop.is_valid:
             self.logger.warning('Not able to home %s. Hardware not present' % self.name.capitalize())
             return False
-        success = True
-        def is_not_homing():
-            return not self.robot.eoa_loop.status['is_homing']
-
         kwargs['wait_on_completion'] = False
-        
         cmd = ['end_of_arm', 'home_joint',cmd_id, args,kwargs]
-        
-        self.robot.eoa_loop.q_cmd.put(cmd)
-        self.wait_duration(1.5) #Let homing begin
-        
-        if not self.wait_on_cb(is_not_homing,timeout=15.0): #Will return on timeout or when status starts updating again
-            self.logger.warning('%s homing timed out' % self.name.capitalize())
-            success = False
+        success = self._run_end_of_arm_homing(cmd, timeout=16.5)
 
         if success:
             self.logger.info('%s homing successful' % kwargs['joint_name'].capitalize())
@@ -434,14 +427,9 @@ class RoutineRobotHome(RoutineHome):
         if success and self.robot.get_subsystem('end_of_arm') is not None:
             self.active_subroutine = RoutineEndOfArmHome(self.robot)
             success = success and self.active_subroutine._run_homing(cmd_id,*args, **kwargs)
-        if hasattr(self.robot,'power_periph'):
-            if success:
-                self.robot.power_periph.trigger_beep()
-            else:
-                self.robot.power_periph.trigger_beep()
-                self.robot.power_periph.push_command()
-                time.sleep(0.5)
-                self.robot.power_periph.trigger_beep()
+        # Beep only if homing worked
+        if success and hasattr(self.robot,'power_periph'):
+            self.robot.power_periph.trigger_beep()
 
         if success:
             self.logger.info(f'{self.name} homing successful')

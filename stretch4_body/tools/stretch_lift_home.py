@@ -2,6 +2,7 @@
 
 
 import argparse
+import sys
 import stretch4_body.core.hello_utils as hu
 hu.print_stretch_re_use()
 
@@ -16,8 +17,8 @@ else:
 
 l=Lift()
 if not l.startup():
-    exit()
-l.home()
+    sys.exit(1)
+success = l.home()
 l.stop()
-
-
+if not success:
+    sys.exit(1)
