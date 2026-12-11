@@ -458,12 +458,15 @@ def _push_esp32_udev(serial_no):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, 'w') as f:
                 f.writelines(new_lines)
+            os.chmod(path, 0o644)
         else:
             with tempfile.NamedTemporaryFile(mode='w', suffix='.rules', delete=False) as tmp:
                 tmp.writelines(new_lines)
                 tmp_path = tmp.name
             ret = subprocess.run(['sudo', 'cp', tmp_path, path], check=False).returncode
             os.remove(tmp_path)
+            if ret == 0:
+                ret = subprocess.run(['sudo', 'chmod', '644', path], check=False).returncode
             if ret != 0:
                 click.secho(f"  [WARN] Failed to write {path}", fg='yellow')
                 return False
