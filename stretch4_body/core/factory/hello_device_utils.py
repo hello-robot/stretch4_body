@@ -599,10 +599,21 @@ _ESP32_SYMLINK_PAT = re.compile(r'SYMLINK\+="hello-esp32"')
 _ESP32_SERIAL_PAT = re.compile(r'ATTRS\{serial\}=="([^"]*)"')
 
 
+def esp32_serial_match(serial_no):
+    """udev match value for an ESP32's USB serial, its MAC address. Older firmware
+    (and the ROM bootloader) report it with colons, B8:F8:62:CF:C6:2C, newer firmware
+    without, B8F862CFC62C; the board switches between them across a flash, so the rule
+    matches both."""
+    key = serial_no.replace(':', '').upper()
+    if len(key) != 12:
+        return serial_no
+    return key + '|' + ':'.join(key[i:i + 2] for i in range(0, 12, 2))
+
+
 def esp32_rule_line(serial_no):
     return (f'KERNEL=="ttyACM*", ATTRS{{idVendor}}=="{ESP32_VENDOR_ID}", '
             f'ATTRS{{idProduct}}=="{ESP32_PRODUCT_ID}",MODE:="0666", '
-            f'ATTRS{{serial}}=="{serial_no}", '
+            f'ATTRS{{serial}}=="{esp32_serial_match(serial_no)}", '
             f'SYMLINK+="hello-esp32", ENV{{ID_MM_DEVICE_IGNORE}}="1"\n')
 
 
@@ -740,8 +751,9 @@ def ensure_esp32_udev(timeout=30.0):
         return False
 
     fleet_rules = os.path.join(hello_utils.get_fleet_directory(), 'udev', ESP32_RULES_NAME)
-    if all(get_esp32_rule_serials(p) == [serial_no] for p in (ESP32_ETC_RULES, fleet_rules)):
-        click.secho(f"  hello-esp32 udev rule already matches serial {serial_no}.", fg='green')
+    want = esp32_serial_match(serial_no)
+    if all(get_esp32_rule_serials(p) == [want] for p in (ESP32_ETC_RULES, fleet_rules)):
+        click.secho(f"  hello-esp32 udev rule already matches serial {want}.", fg='green')
         return True
     click.secho(f"  hello-esp32 udev rule does not match ESP32 serial {serial_no} at {port}; updating it.",
                 fg='yellow')

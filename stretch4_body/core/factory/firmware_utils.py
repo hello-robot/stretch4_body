@@ -282,6 +282,13 @@ def flash_firmware_update(device_name, version_str, port, verbose, dummy=False):
             else:
                 subprocess.run(upload_command, check=True, capture_output=True, text=True)
             click.secho(f"Burned Arduino Sketch:{sketch_name} Successfully to port:{port}.", fg="green")
+            # esptool's hard_reset reboots into the new firmware, which re-enumerates on USB.
+            # Wait for the bootloader's port to drop so later checks see the rebooted board
+            # rather than the stale port (and its stale /dev/hello-esp32 symlink).
+            ts = time.time()
+            while os.path.exists(port) and time.time() - ts < 5.0:
+                time.sleep(0.05)
+            subprocess.run(['udevadm', 'settle', '--timeout=5'], check=False)
             return True
         except subprocess.CalledProcessError as e:
             if not verbose:
