@@ -69,6 +69,11 @@ QUIET = not (args.verbose or args.check_updates or args.repos or args.export is 
 
 logging.getLogger('stretch4_body').setLevel(logging.WARNING)
 logging.getLogger('stretch_body_client').setLevel(logging.WARNING)
+# Devices this check opens itself log under their own top-level names. Their INFO lines
+# (startup, PID, exit) would land between the results and through the working animation.
+# The line sensor's reader is a forked process, and inherits this level.
+for _device_logger in ('line_sensor_loop', 'esp32'):
+    logging.getLogger(_device_logger).setLevel(logging.WARNING)
 
 
 # ==============================================================================
@@ -160,13 +165,19 @@ def _heading(line, **style):
         _headings.pop()
     _headings.append([indent, click.style(line, **style), False])
 
-def _problem(line, **style):
+def _shown(line, **style):
+    """Print a line in every mode, along with the headings above it that haven't been shown yet."""
     global _problem_indent
     for heading in _headings:
         if not heading[2]:
             _echo(heading[1])
             heading[2] = True
     _echo(line, **style)
+    _problem_indent = None
+
+def _problem(line, **style):
+    global _problem_indent
+    _shown(line, **style)
     _problem_indent = _indent(line)
 
 def _detail(line, **style):
@@ -203,6 +214,10 @@ def print_skip(msg, indent=2, expected=False):
 
 def print_info(msg, indent=4):
     _detail(f'{" " * indent}{msg}', fg='white')
+
+def print_status(msg, indent=2):
+    """A [PASS] shown even without --verbose: it reports the robot's current state, which is worth seeing either way."""
+    _shown(f'{" " * indent}[PASS] {msg}', fg='green')
 
 
 def _animate(stop):
@@ -257,6 +272,9 @@ INSTALL_TOOLS_CMD = 'python3 -m pip install -U hello-robot-stretch4-install'
 # Item states reported by the stretch_update_* tools
 ITEM_OK, ITEM_UPDATE, ITEM_MISSING = 'ok', 'update', 'missing'
 ITEM_OPTIONAL, ITEM_ERROR, ITEM_INFO = 'optional', 'error', 'info'
+
+# Action of a stretch_update_services item that is installed but not running
+SERVICE_START_ACTION = 'Start'
 
 CORE_PIP = ('hello-robot-stretch4-body', 'hello-robot-stretch4-urdf')
 
@@ -498,11 +516,12 @@ UPDATES_SECTION = 'Updates'
 
 def check_available_updates(checks: dict[str, tuple[dict | None, str | None]]) -> None:
     """
-    Summarize the software updates found by stretch_update_python_packages and
-    stretch_update_ros_workspace. Firmware and services have their own sections.
+    Summarize the updates found by every stretch_update_* tool, one line each, shown with or
+    without --verbose so it is plain that all of them ran. Python packages and the ROS 2
+    workspace list their updates here; firmware and services are detailed in their own sections.
 
     Args:
-        checks: Results of run_update_checks(), including 'python_packages' and 'ros_workspace'.
+        checks: Results of run_update_checks() for every key of UPDATE_TOOLS.
 
     Returns:
         None.
@@ -520,9 +539,19 @@ def check_available_updates(checks: dict[str, tuple[dict | None, str | None]]) -
                 print_info(_item_text(item))
             print_info(f'Update with: {UPDATE_TOOLS[name]}', indent=4)
         elif result['complete']:
-            print_result(True, f'{label} up to date')
+            print_status(f'{label} up to date')
         for warning in result['warnings']:
             print_warn(f'{label}: {warning}')
+    for name, label in (('firmware', 'Firmware'), ('services', 'Services')):
+        result, _ = checks[name]
+        if result is None:
+            print_warn(f'{label}: could not be checked (see the {label} section)')
+        elif pending_items(result):
+            print_warn(f'{label}: {len(pending_items(result))} update(s) available (see the {label} section)')
+        elif result['complete']:
+            print_status(f'{label} up to date')
+        else:
+            print_warn(f'{label}: check incomplete (see the {label} section)')
     print_info('Update everything at once with: stretch_update', indent=2)
 
 
@@ -593,7 +622,12 @@ def check_services(checks: dict[str, tuple[dict | None, str | None]] | None = No
     print_section('Services')
     result, err = checks['services'] if checks and 'services' in checks else run_update_check('services')
     passed = print_update_result(result, err)
-    if pending_items(result):
+    pending = pending_items(result)
+    stopped = [i['name'] for i in pending if i['action'] == SERVICE_START_ACTION]
+    if stopped:
+        print_warn(f'Installed but not running: {", ".join(stopped)}. '
+                   f'Start with: {UPDATE_TOOLS["services"]}')
+    if len(pending) > len(stopped):
         print_info(f'Install with: {UPDATE_TOOLS["services"]}', indent=2)
     if passed is None:
         _SKIP_REASONS['Services'] = err or next(iter(result['warnings']), 'services could not be checked')
@@ -711,6 +745,56 @@ def check_updates() -> bool:
 
     # Exit status reflects whether the checks ran, not whether updates were found
     return not incomplete
+
+
+SERVER_MIN_RATE_FRACTION = 0.9      # of the target control loop rate
+SERVER_MAX_OVERRUN_FRACTION = 0.01  # of the loops run since the server started
+
+
+def check_server():
+    """Report what `stretch_body_server --status` does: state, control loop rate and overruns, owner and daemon."""
+    print_section('Stretch Body Server')
+    if args.direct:
+        _SKIP_REASONS['Server'] = 'run with --direct, so not through the server'
+        print_skip('Server status not read: run with --direct, so not through the server', expected=True)
+        return None
+    from stretch4_body.core.client_server import StretchBodyServer
+    from stretch4_body.tools.stretch_body_server import daemon_is_installed, daemon_is_running
+
+    server = r.status.get('server') or {}
+    loop = server.get('control_loop') or {}
+    state = server.get('state', 'UNKNOWN')
+    target, rate = loop.get('target_rate_hz', 0), loop.get('curr_rate_hz', 0.0)
+    # The current rate is one loop's 1/dt, and jitters by 10% from loop to loop: judge the average
+    avg_rate = loop.get('avg_rate_hz') or rate
+    loops, overruns = loop.get('num_loops', 0), loop.get('missed_loops', 0)
+    all_pass = True
+
+    if state == 'RUNNING':
+        print_status('State: RUNNING')
+    elif state == 'PAUSED':
+        print_warn('State: PAUSED: the control loop is not running the hardware')
+    else:
+        print_result(False, f'State: {state}')
+        all_pass = False
+
+    overrun_pct = 100 * overruns / loops if loops else 0.0
+    loop_text = (f'Control loop: {avg_rate:.1f} Hz average, {rate:.1f} Hz current (target {target} Hz), '
+                 f'{overruns} overruns in {loops} loops ({overrun_pct:.2f}%)')
+    if state == 'RUNNING' and target and avg_rate < SERVER_MIN_RATE_FRACTION * target:
+        print_warn(f'{loop_text}: running slow')
+    elif overrun_pct > 100 * SERVER_MAX_OVERRUN_FRACTION:
+        print_warn(f'{loop_text}: often missing its deadline')
+    else:
+        print_status(loop_text)
+
+    running, installed = daemon_is_running(), daemon_is_installed()
+    print_status(f'Running on user: {StretchBodyServer.get_server_owning_user()}, '
+                 f'as a daemon: {"yes" if running else "no"}, daemon installed: {"yes" if installed else "no"}')
+    if server.get('lease_holder'):
+        print_info(f'Lease held by: {server["lease_holder"]} (priority {server.get("lease_holder_priority")})', indent=2)
+    print_info('View the server logs with: stretch_body_server --logs', indent=2)
+    return all_pass
 
 
 def check_power_periph():
@@ -848,6 +932,253 @@ def check_esp32():
         print_info(f'Loop max     : {es["loop_time_us"]} us   Power task max: {es["power_task_time_us"]} us')
 
     return all_pass
+
+
+WIFI_WEAK_SIGNAL_PCT = 40
+WIFI_PROFILE_TYPE = '802-11-wireless'
+
+
+def _split_terse(line):
+    """Split one line of `nmcli -t` output into its fields, undoing nmcli's escaping of ':' and '\\'."""
+    fields, field, chars = [], [], iter(line)
+    for ch in chars:
+        if ch == '\\':
+            field.append(next(chars, ''))
+        elif ch == ':':
+            fields.append(''.join(field))
+            field = []
+        else:
+            field.append(ch)
+    fields.append(''.join(field))
+    return fields
+
+
+def _nmcli(*nmcli_args):
+    """Run nmcli in terse mode. Returns its rows split into fields, or None if it failed."""
+    try:
+        res = subprocess.run(['nmcli', '-t', *nmcli_args], capture_output=True, text=True,
+                             timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    return [_split_terse(line) for line in res.stdout.splitlines() if line]
+
+
+def _wifi_band(freq_mhz):
+    if freq_mhz < 3000:
+        return '2.4 GHz'
+    return '5 GHz' if freq_mhz < 5925 else '6 GHz'
+
+
+# nmcli device types that aren't network interfaces a person would plug in or connect
+NET_HIDDEN_TYPES = ('loopback', 'wifi-p2p')
+
+
+def _ip_addresses():
+    """
+    Each interface's kernel state and addresses, from `ip -j addr`.
+
+    Returns:
+        {name: {'state': operstate, 'v4': ['addr/prefix', ...], 'v6': [...]}}, with link-local
+        IPv6 addresses left out; empty if `ip` failed.
+    """
+    try:
+        res = subprocess.run(['ip', '-j', 'addr'], capture_output=True, text=True,
+                             timeout=10, stdin=subprocess.DEVNULL)
+        interfaces = json.loads(res.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return {}
+    addresses = {}
+    for iface in interfaces:
+        info = {'state': iface.get('operstate', 'UNKNOWN'), 'v4': [], 'v6': []}
+        for addr in iface.get('addr_info', []):
+            cidr = f'{addr.get("local")}/{addr.get("prefixlen")}'
+            if addr.get('family') == 'inet':
+                info['v4'].append(cidr)
+            elif addr.get('family') == 'inet6' and addr.get('scope') != 'link':
+                info['v6'].append(cidr)
+        addresses[iface.get('ifname')] = info
+    return addresses
+
+
+def _print_interfaces(interfaces, addresses):
+    """
+    Print which network interfaces are connected, then one row per interface.
+
+    Args:
+        interfaces: (name, type, state, connection) for each interface.
+        addresses: _ip_addresses()' result.
+    """
+    if not interfaces:
+        print_result(False, 'No network interfaces found')
+        return
+    connected = [i[0] for i in interfaces if i[2].startswith('connected') or i[2] == 'up']
+    if connected:
+        print_status(f'{len(connected)} of {len(interfaces)} network interfaces connected: {", ".join(connected)}')
+    else:
+        print_warn('No network interface is connected')
+    rows = []
+    for name, kind, state, connection in interfaces:
+        info = addresses.get(name, {})
+        addrs = info.get('v4', []) + (info.get('v6', []) if args.verbose else [])
+        rows.append((name, kind, state, f'"{connection}"' if connection else '', ', '.join(addrs)))
+    widths = [max(len(row[col]) for row in rows) for col in range(4)]
+    for row in rows:
+        _shown(('    ' + '  '.join(cell.ljust(width) for cell, width in zip(row, widths)) + '  ' + row[4]).rstrip(),
+               fg='white')
+
+
+def check_networking():
+    """Report the computer's network interfaces, which are connected, and its Wi-Fi (the ESP32 has its own)."""
+    print_section('Networking')
+    addresses = _ip_addresses()
+    have_nmcli = shutil.which('nmcli') is not None
+    devices = _nmcli('-f', 'DEVICE,TYPE,STATE,CONNECTION', 'device') if have_nmcli else None
+    if devices is not None:
+        interfaces = [tuple(d[:4]) for d in devices if len(d) >= 4 and d[1] not in NET_HIDDEN_TYPES]
+    else:
+        # Without NetworkManager, fall back on the kernel's view, which has no type or connection name
+        interfaces = [(name, '', info['state'].lower(), '') for name, info in addresses.items() if name != 'lo']
+    _print_interfaces(interfaces, addresses)
+
+    if devices is None:
+        reason = 'NetworkManager is not answering' if have_nmcli else 'nmcli not found'
+        _SKIP_REASONS['Networking'] = f'Wi-Fi not checked: {reason}'
+        print_skip(f'Wi-Fi not checked: {reason}')
+        return None
+    return _check_wifi(devices)
+
+
+def _check_wifi(devices):
+    """
+    Report the computer's Wi-Fi: adapters, connection, band, signal and auto-connect.
+
+    Args:
+        devices: `nmcli device` rows of DEVICE, TYPE, STATE, CONNECTION.
+
+    Returns:
+        False if there is no Wi-Fi adapter, else True: being disconnected or on a weak signal only warns.
+    """
+    print_group('\n  Wi-Fi')
+    adapters = [d for d in devices if len(d) >= 4 and d[1] == 'wifi']
+    if not adapters:
+        print_result(False, 'No Wi-Fi adapter found')
+        return False
+    if len(adapters) > 1:
+        print_warn(f'{len(adapters)} Wi-Fi adapters found ({", ".join(a[0] for a in adapters)}): '
+                   f'the robot may come up on either one, with different addresses')
+    else:
+        print_result(True, f'One Wi-Fi adapter ({adapters[0][0]})')
+
+    profiles = [p for p in _nmcli('-f', 'NAME,TYPE,AUTOCONNECT', 'connection', 'show') or []
+                if len(p) >= 3 and p[1] == WIFI_PROFILE_TYPE]
+    autoconnect = {p[0]: p[2] == 'yes' for p in profiles}
+
+    for dev, _, state, connection in adapters:
+        if not state.startswith('connected'):
+            print_warn(f'{dev}: not connected ({state})')
+            saved = [name for name, auto in autoconnect.items() if auto]
+            print_info(f'Saved networks set to auto-connect: {", ".join(saved)}' if saved else
+                       'No saved Wi-Fi network is set to auto-connect')
+            continue
+
+        access_points = _nmcli('-f', 'IN-USE,SSID,CHAN,FREQ,SIGNAL', 'device', 'wifi', 'list',
+                               'ifname', dev, '--rescan', 'no') or []
+        ap = next((a for a in access_points if len(a) >= 5 and a[0] == '*'), None)
+        auto = autoconnect.get(connection)
+        auto_text = {True: 'auto-connect on', False: 'auto-connect OFF', None: 'auto-connect unknown'}[auto]
+        if ap is None:
+            print_status(f'{dev}: connected to "{connection}" ({auto_text}); band and signal not reported')
+        else:
+            _, ssid, channel, freq, signal = ap[:5]
+            freq_mhz = int(freq.split()[0]) if freq.split() and freq.split()[0].isdigit() else 0
+            signal_pct = int(signal) if signal.isdigit() else None
+            band = f'{_wifi_band(freq_mhz)} (channel {channel}, {freq_mhz} MHz)' if freq_mhz else 'band unknown'
+            signal_text = f'signal {signal_pct}%' if signal_pct is not None else 'signal unknown'
+            print_status(f'{dev}: connected to "{ssid or connection}", {band}, {signal_text}, {auto_text}')
+            if signal_pct is not None and signal_pct < WIFI_WEAK_SIGNAL_PCT:
+                print_warn(f'{dev}: weak Wi-Fi signal ({signal_pct}%): expect dropouts and lag over the network')
+        if auto is False:
+            print_warn(f'"{connection}" is not set to auto-connect: Wi-Fi will not come back by itself '
+                       f'after a dropout or reboot')
+            print_info(f'Turn it on with: nmcli connection modify "{connection}" connection.autoconnect yes')
+
+    if args.verbose and profiles:
+        print_info('Saved Wi-Fi networks:', indent=2)
+        for name, auto in autoconnect.items():
+            print_info(f'{name}  (auto-connect {"on" if auto else "off"})')
+    return True
+
+
+def check_tool():
+    """Report the end-of-arm tool as set in stretch_user_params.yaml, and any custom tools installed."""
+    from stretch4_body.core.user_tool_paths import list_user_tools, user_tool_dirs
+    print_section('End-of-Arm Tool')
+
+    user_tool = (rp.RobotParams._user_params.get('robot') or {}).get('tool')
+    config_tool = (rp.RobotParams._config_params.get('robot') or {}).get('tool')
+    if user_tool:
+        source = 'set in stretch_user_params.yaml'
+    elif config_tool:
+        source = 'not set in stretch_user_params.yaml, so taken from stretch_configuration_params.yaml'
+    else:
+        source = "not set in stretch_user_params.yaml, so the robot model's default"
+    print_status(f'Tool: {TOOL_DISPLAY.get(stretch_tool, stretch_tool)} [{stretch_tool}] ({source})')
+
+    custom = list_user_tools()
+    if custom:
+        names = ', '.join(f'{t} (in use)' if t == stretch_tool else t for t in custom)
+        print_status(f'{len(custom)} custom tool(s) installed: {names}')
+    else:
+        print_status('No custom tools installed')
+    if args.verbose:
+        dirs = user_tool_dirs()
+        print_info(f'Custom tools are looked for in: {", ".join(dirs) if dirs else "(no user_tools directory exists)"}')
+    return True
+
+
+def check_events():
+    """Report the safety and motion events the robot is in right now: runstop, tilt, alerts, guarded contacts."""
+    print_section('Events')
+    ps = r.power_periph.status
+    events, faults = [], []
+
+    if ps.get('runstop_event'):
+        cause = ps.get('runstop_cause')
+        cause = cause.removeprefix('RUNSTOP_').replace('_', ' ').lower() if isinstance(cause, str) else None
+        events.append('Runstop active' + (f' (cause: {cause})' if cause else ''))
+    if ps.get('over_tilt_type'):
+        events.append(f'Over-tilt ({ps["over_tilt_type"]})')
+    for key, label in (('low_soc_alert', 'Low battery alert'),
+                       ('high_current_alert', 'High current alert'),
+                       ('high_current_eoa_alert', 'High end-of-arm current alert'),
+                       ('adapter_fault', 'Charger adapter fault')):
+        if ps.get(key):
+            events.append(label)
+
+    motors = [('Lift', r.lift.status.get('motor', {})), ('Arm', r.arm.status.get('motor', {}))]
+    motors += [(f'omni-{i}', r.omnibase.status.get(f'wheel_{i}', {})) for i in range(3)]
+    for name, ms in motors:
+        if ms.get('in_safety_event'):
+            events.append(f'{name}: in a safety event')
+        if ms.get('in_guarded_event'):
+            events.append(f'{name}: in a guarded (contact) event')
+        if ms.get('is_drv_fault'):
+            faults.append(f'{name}: motor driver fault')
+
+    for fault in faults:
+        print_result(False, fault)
+    for event in events:
+        print_warn(event)
+    if not events and not faults:
+        print_status('No events triggered')
+
+    if args.verbose:
+        print_info(f'Bump events since boot: {ps.get("bump_event_cnt", 0)}')
+        for name, ms in motors:
+            print_info(f'{name} guarded events since boot: {ms.get("guarded_event", 0)}')
+    return not faults
 
 LINE_SENSOR_MIN_HZ = 25.0
 LINE_SENSOR_MEASURE_S = 2.0
@@ -1180,21 +1511,25 @@ def check_eye_animations():
         return True
 
 
+AUDIO_BANNER_LINES = ('For use with S T R E T C H (R) from Hello Robot Inc.', '-' * 69)
+
+
 def check_audio():
     print_section('Audio')
     cmd = [sys.executable, '-m', 'stretch4_body.tools.stretch_audio_test', '--check-only']
     try:
-        if not QUIET:
-            return subprocess.run(cmd).returncode == 0
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     except Exception as e:
         print_result(False, f'Failed to run audio tests: {e}')
         return False
 
-    # Replay the audio test's report through the helpers above, so only its problems
-    # are shown. Its own summary only repeats them, so it is dropped.
+    # Replay the audio test's report through the helpers above, as subsections of this
+    # one, so without --verbose only its problems are shown. Its banner was already
+    # printed at the top, and its own summary only repeats its results, so both are dropped.
     in_summary, reported = False, False
     for line in res.stdout.splitlines():
+        if line.strip() in AUDIO_BANNER_LINES:
+            continue
         header = _RE_SECTION.match(line.strip())
         if header:
             in_summary = header.group('title') == 'Summary'
@@ -2259,13 +2594,13 @@ def export_diagnostics(export_dir):
 # ==============================================================================
 
 _ALL_CHECKS = [
-    'USB Devices', 'Firmware', 'Services',
-    'Power/Battery', 'ESP32', 'Line Sensors',
+    'USB Devices', 'Firmware', 'Services', 'Server', 'Networking', 'Tool',
+    'Power/Battery', 'Events', 'ESP32', 'Line Sensors',
     'Eye LEDs', 'Calibrations', 'Audio',
     'OmniBase', 'Arm', 'Lift', 'End-of-Arm', 'IMU',
 ]
 _REQUIRE_SERVER = {
-    'Power/Battery', 'ESP32', 'OmniBase', 'Arm', 'Lift', 'End-of-Arm', 'IMU'
+    'Server', 'Power/Battery', 'Events', 'ESP32', 'OmniBase', 'Arm', 'Lift', 'End-of-Arm', 'IMU'
 }
 
 
@@ -2325,6 +2660,8 @@ def main():
         results['Firmware']    = check_firmware_versions(update_checks)
         results['Services']    = check_services(update_checks)
         results['Calibrations'] = check_calibrations()
+        results['Networking']   = check_networking()
+        results['Tool']         = check_tool()
 
         if args.direct:
             from stretch4_body.robot.robot import Robot
@@ -2347,6 +2684,7 @@ def main():
             r = None
         else:
             r.pull_status()
+            results['Server'] = check_server()
 
         results['Line Sensors'] = check_line_sensors()
         results['Eye LEDs']     = check_eye_animations()
@@ -2354,6 +2692,7 @@ def main():
 
         if r is not None:
             results['Power/Battery'] = check_power_periph()
+            results['Events']        = check_events()
             results['ESP32']         = check_esp32()
             results['OmniBase']      = check_omnibase()
             results['Arm']           = check_arm()
