@@ -27,7 +27,6 @@ def main():
             else:
                 r.logger.error('Cannot home while run-stopped')
         r.stop()
-        print('Homing successful' if success else 'Homing FAILED')
         return success
 
 if __name__ == '__main__':

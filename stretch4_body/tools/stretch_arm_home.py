@@ -15,10 +15,8 @@ else:
 
 a=Arm()
 if not a.startup():
-    print('Homing FAILED: unable to start up')
     sys.exit(1)
 success = a.home()
 a.stop()
-print('Homing successful' if success else 'Homing FAILED')
 if not success:
     sys.exit(1)

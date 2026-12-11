@@ -1279,7 +1279,9 @@ class WristJointClient(SubsystemClient):
         if wait_on_completion:
             finished = self._wait_on_routine(rid, timeout=timeout)
             success = finished and self.status['routines'].get('last_routine_successful', False)
-            if not success:
+            if success:
+                self.logger.info(f'Successfully homed {self.joint_name}.')
+            else:
                 self.logger.error(f'Failed to home wrist joint {self.joint_name}.')
             return success
         return False
