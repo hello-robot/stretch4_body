@@ -15,13 +15,41 @@ from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraCo
 from stretch4_body.subsystem.cameras.adapters.camera_adapter import CameraAdapter
 from stretch4_body.subsystem.cameras.models.image_frame import ImageFrame
 
+import contextlib
 import tempfile
 import json
 import os
 import glob
 
+from stretch4_body.utils import file_access_utils
+
 CACHE_FILE_PATH = os.path.join(tempfile.gettempdir(), f"luxonis_device_cache_{os.getuid()}.json")
 CACHE_EXPIRY_SECONDS = 24 * 60 * 60  # Invalidate after 24 hours
+
+# Shared by every user, since the USB devices are: a probe by one user's process can collide with
+# another user's process booting the same device.
+DEVICE_LOCK_PATH = os.path.join(tempfile.gettempdir(), "luxonis_device_open.lock")
+
+
+@contextlib.contextmanager
+def luxonis_device_lock():
+    """Holds an exclusive, cross-process lock while finding and booting a Luxonis device.
+
+    Finding a device can mean opening every uncached device to read its product name, and opening
+    one boots it, which takes it off the list of available devices until it is closed again. Two
+    processes doing this at once (e.g. the head and gripper camera nodes from one launch file) can
+    try to open the same device at the same moment, or find their own device missing because the
+    other process is probing it, and fail to connect. The lock is a flock, so the kernel releases it
+    if its holder dies.
+    """
+    if not file_access_utils.acquire_lock(DEVICE_LOCK_PATH, blocking=False):
+        logger.info("Waiting for another process to finish opening its Luxonis device...")
+        file_access_utils.acquire_lock(DEVICE_LOCK_PATH, blocking=True)
+    try:
+        yield
+    finally:
+        file_access_utils.release_lock(DEVICE_LOCK_PATH)
+
 
 def _load_cache():
     try:
@@ -33,11 +61,17 @@ def _load_cache():
     return {}
 
 def _save_cache(cache_data):
+    # Written to a temporary file and renamed over the cache, so that a reader never sees a
+    # half-written file.
+    tmp_path = f"{CACHE_FILE_PATH}.{os.getpid()}.tmp"
     try:
-        with open(CACHE_FILE_PATH, 'w') as f:
+        with open(tmp_path, 'w') as f:
             json.dump(cache_data, f)
+        os.replace(tmp_path, CACHE_FILE_PATH)
     except Exception as e:
         logger.warning(f"Failed to save device cache: {e}")
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
 
 def clear_device_cache():
     try:
@@ -168,8 +202,11 @@ class LuxonisCameraAdapter(CameraAdapter):
 
     @staticmethod
     def create_pipeline(luxonis_device_product_name:str) -> tuple[dai.Pipeline, dai.Device]:
-        device_port = get_device_port_by_product_name(luxonis_device_product_name)
-        device = dai.Device(maxUsbSpeed=dai.UsbSpeed.SUPER_PLUS, nameOrDeviceId=device_port)
+        # Held until our device is booted and claimed, so the next process to look for its device
+        # sees ours as taken rather than mid-boot.
+        with luxonis_device_lock():
+            device_port = get_device_port_by_product_name(luxonis_device_product_name)
+            device = dai.Device(maxUsbSpeed=dai.UsbSpeed.SUPER_PLUS, nameOrDeviceId=device_port)
         pipeline = dai.Pipeline(defaultDevice=device)
 
         logger.info(f"DeviceID: {device.getDeviceInfo().getDeviceId()}")
