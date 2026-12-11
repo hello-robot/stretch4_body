@@ -408,19 +408,19 @@ class FeetechSMHello(Device):
 
     def check_servo_errors(self):
         if self.status['overload_error']:
-            msg = 'WARNING: Servo %s in error state: overload_error. Reboot servo with stretch_robot_feetech_reboot' % self.name
+            msg = 'WARNING: Servo %s in error state: overload_error. Reboot servo with stretch_feetech_reboot' % self.name
             self.logger.warning(msg)
             self.warn_error = True
             return False
 
         if self.status['overtemp_error']:
-            msg = 'WARNING: Servo %s in error state: overtemp_error. Reboot servo with stretch_robot_feetech_reboot' % self.name
+            msg = 'WARNING: Servo %s in error state: overtemp_error. Reboot servo with stretch_feetech_reboot' % self.name
             self.logger.warning(msg)
             self.warn_error = True
             return False
 
         if self.status['overcurrent_error']:
-            msg = 'WARNING: Servo %s in error state: overcurrent_error. Reboot servo with stretch_robot_feetech_reboot' % self.name
+            msg = 'WARNING: Servo %s in error state: overcurrent_error. Reboot servo with stretch_feetech_reboot' % self.name
             self.logger.warning(msg)
             self.warn_error = True
             return False
