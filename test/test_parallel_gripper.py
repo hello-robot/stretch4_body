@@ -26,7 +26,6 @@ def test_conversions():
         'kR': 22.0,
         'kT0': 44.0,
         'kX0': 10.5,
-        'range_deg': [0, 116.5],
         'range_mm': 80.0
     }
 
@@ -182,7 +181,6 @@ def test_parallel_gripper_direct_commands():
         'kR': 22.0,
         'kT0': 44.0,
         'kX0': 10.5,
-        'range_deg': [0, 116.5],
         'range_mm': 80.0
     }
 

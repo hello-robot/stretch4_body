@@ -19,11 +19,13 @@ class ParallelGripper(FeetechSMHello):
     it only works if pull_status() is called in a loop while the gripper moves.
     """
     def __init__(self, chain=None, usb=None, name='parallel_gripper',is_direct=False):
-        FeetechSMHello.__init__(self, name, chain, usb,is_direct=is_direct)
+        self.tool_metadata = ParallelGripperMetadata()
+        # The joint limits are derived from 'range_mm' through the linkage, not set as a param
+        FeetechSMHello.__init__(self, name, chain, usb, params={'range_deg': self.tool_metadata.range_deg},
+                                is_direct=is_direct)
         self.status['pos_mm'] = 0.0
         self.contact_guard = ContactGuard(self.params.get('contact_guard'))
         self.status['contact_guard'] = self.contact_guard.get_status()
-        self.tool_metadata = ParallelGripperMetadata()
         self.poses = self.tool_metadata.poses
 
     def startup(self):
