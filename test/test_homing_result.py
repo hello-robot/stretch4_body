@@ -121,7 +121,7 @@ def test_direct_robot_home_fails_on_lift_and_stops():
     assert Robot.home(robot) is False
     robot.arm.home.assert_not_called()
     robot.end_of_arm.home.assert_not_called()
-    assert robot.power_periph.trigger_beep.call_count == 1
+    robot.power_periph.trigger_beep.assert_not_called()
 
 
 def test_direct_robot_home_fails_on_end_of_arm():
