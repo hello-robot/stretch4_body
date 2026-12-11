@@ -636,9 +636,17 @@ def set_esp32_rule(lines, serial_no):
     return out
 
 
+def _make_rules_readable(path):
+    """If the rules file exists but this user can't read it (an /etc copy left at
+    0600 by an older tool), set it to 644 with sudo."""
+    if os.path.isfile(path) and not os.access(path, os.R_OK):
+        subprocess.run(['sudo', 'chmod', '644', path], check=False)
+
+
 def get_esp32_rule_serials(rules_path):
     """Serial numbers pinned by the active hello-esp32 rules in `rules_path`
     (None for a rule with no serial match). None if the file can't be read."""
+    _make_rules_readable(rules_path)
     try:
         with open(rules_path, 'r') as f:
             lines = f.readlines()
@@ -707,13 +715,14 @@ def push_esp32_udev(serial_no):
 
     for path in (fleet_rules, ESP32_ETC_RULES):
         lines = []
+        _make_rules_readable(path)
         if os.path.isfile(path):
             try:
                 with open(path, 'r') as f:
                     lines = f.readlines()
-            except OSError:  # e.g. an /etc copy left at 0600 by an older tool
-                lines = subprocess.run(['sudo', 'cat', path], check=False, capture_output=True,
-                                       text=True).stdout.splitlines(keepends=True)
+            except OSError as e:
+                click.secho(f"  [WARN] Unable to read {path}: {e}", fg='yellow')
+                return False
         new_lines = set_esp32_rule(lines, serial_no)
         if not _write_rules_644(path, new_lines, sudo=(path != fleet_rules)):
             click.secho(f"  [WARN] Failed to write {path}", fg='yellow')
