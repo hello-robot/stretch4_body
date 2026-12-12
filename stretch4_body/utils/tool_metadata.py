@@ -409,19 +409,11 @@ class ToolMetadata(ABC):
         """
         This tool's motion-profile velocity limit, in actuator units (rad/s).
 
-        Raises if the tool has no motion params, which includes any tool that is not the
-        configured one.
+        Raises KeyError if the tool has no motion params for `profile`, which includes any tool
+        that is not the configured one.
         """
         _, robot_params = RobotParams.get_params()
-        motion = robot_params.get(self.tool_name, {}).get("motion", {})
-        prof = motion.get(profile) or motion.get("default")
-        if not prof or "vel" not in prof:
-            raise ToolConfigurationError(
-                f"No motion velocity limit for tool '{self.tool_name}' "
-                f"(looked for robot_params['{self.tool_name}']['motion']['{profile}']['vel']). "
-                "Is this the configured tool?"
-            )
-        return float(prof["vel"])
+        return float(robot_params[self.tool_name]["motion"][profile]["vel"])
 
     def velocity_limit(self, unit_type: str, at: float, profile: str = "default") -> float:
         """
@@ -518,14 +510,28 @@ class ParallelGripperMetadata(ToolMetadata):
 
     @property
     def actuator_range(self) -> tuple[float, float]:
-        """(closed, open) bounds in servo angle (radians)."""
-        range_deg = self._params.get("range_deg", [0.0, 116.5])
-        return deg_to_rad(range_deg[0]), deg_to_rad(range_deg[1])
+        """
+        (closed, open) bounds in servo angle (radians). Closed is the servo zero, set by homing
+        to the closed hardstop; open is the servo angle that gives the 'range_mm' aperture
+        through the linkage, so 'range_mm' is the only travel parameter.
+        """
+        return 0.0, self.aperture_to_actuator(self._range_m)
+
+    @property
+    def range_deg(self) -> list[float]:
+        """actuator_range in degrees, as the Feetech driver's 'range_deg' joint-limit param."""
+        low, high = self.actuator_range
+        return [rad_to_deg(low), rad_to_deg(high)]
+
+    @property
+    def _range_m(self) -> float:
+        """Fully-open fingertip aperture (meters), from the 'range_mm' param."""
+        return self._params["range_mm"] / 1000.0
 
     @property
     def position_tolerance(self) -> float:
         """User-supplied 'position_tolerance' (URDF units, meters) from robot_params if set, else the default fraction of urdf_range."""
-        user_value = self._params.get("position_tolerance")
+        user_value = self._params.get("position_tolerance")  # Optional
         return (
             float(user_value) if user_value is not None else super().position_tolerance
         )
@@ -545,7 +551,7 @@ class ParallelGripperMetadata(ToolMetadata):
         The URDF follows the gripper convention of `lower` = closed, `upper` = open.
         """
         lower, upper = self._finger_joint_limits
-        range_m = self._params.get("range_mm", 80.0) / 1000.0
+        range_m = self._range_m
         if lower == upper:
             return 0.0
         pct = (urdf - lower) / (upper - lower)
@@ -558,7 +564,7 @@ class ParallelGripperMetadata(ToolMetadata):
         """
         aperture_m = command
         lower, upper = self._finger_joint_limits
-        range_m = self._params.get("range_mm", 80.0) / 1000.0
+        range_m = self._range_m
         if range_m == 0:
             return lower
         pct = aperture_m / range_m
@@ -581,16 +587,12 @@ class ParallelGripperMetadata(ToolMetadata):
         x_mm = (
             aperture * 1000.0
         )  # Calibration constants below (kL/kR/kX0) are specified in mm
-        L = self._params.get("kL", 30.25)  # Length of the connecting linkage rod (mm)
-        r = self._params.get(
-            "kR", 22.0
-        )  # Radius of rotation of the servo horn pivot (mm)
-        finger_offset = self._params.get(
-            "kX0", 10.5
-        )  # Horizontal distance from slider pivot to fingertip contact face (mm)
-        kT0_rad = math.radians(
-            self._params.get("kT0", 44.0)
-        )  # Angular offset aligning servo zero with the kinematic reference frame
+        L = self._params["kL"]  # Length of the connecting linkage rod (mm)
+        r = self._params["kR"]  # Radius of rotation of the servo horn pivot (mm)
+        # Horizontal distance from slider pivot to fingertip contact face (mm)
+        finger_offset = self._params["kX0"]
+        # Angular offset aligning servo zero with the kinematic reference frame
+        kT0_rad = math.radians(self._params["kT0"])
 
         # A: The horizontal position of the slider pivot relative to the motor axis center (mm)
         A = -(x_mm / 2.0 + finger_offset)
@@ -604,16 +606,12 @@ class ParallelGripperMetadata(ToolMetadata):
 
     def actuator_to_aperture(self, actuator: float) -> float:
         """Converts raw servo angle (radians) to fingertip aperture (meters), the inverse of `aperture_to_actuator`."""
-        L = self._params.get("kL", 30.25)  # Length of the connecting linkage rod (mm)
-        r = self._params.get(
-            "kR", 22.0
-        )  # Radius of rotation of the servo horn pivot (mm)
-        finger_offset = self._params.get(
-            "kX0", 10.5
-        )  # Horizontal distance from slider pivot to fingertip contact face (mm)
-        kT0 = self._params.get(
-            "kT0", 44.0
-        )  # Angular offset aligning servo zero with the kinematic reference frame (deg)
+        L = self._params["kL"]  # Length of the connecting linkage rod (mm)
+        r = self._params["kR"]  # Radius of rotation of the servo horn pivot (mm)
+        # Horizontal distance from slider pivot to fingertip contact face (mm)
+        finger_offset = self._params["kX0"]
+        # Angular offset aligning servo zero with the kinematic reference frame (deg)
+        kT0 = self._params["kT0"]
 
         # q_eff: Effective angle of the servo arm relative to the vertical axis
         q_eff = -1 * actuator + math.radians(kT0)
@@ -654,9 +652,9 @@ class ParallelGripperMetadata(ToolMetadata):
         With q = kT0 - actuator and term = L^2 - (r*cos q)^2:
             d(x_mm)/d(actuator) = 2 * (r*cos q - r^2*sin q*cos q / sqrt(term))
         """
-        L = self._params.get("kL", 30.25)
-        r = self._params.get("kR", 22.0)
-        kT0_rad = math.radians(self._params.get("kT0", 44.0))
+        L = self._params["kL"]
+        r = self._params["kR"]
+        kT0_rad = math.radians(self._params["kT0"])
 
         q = kT0_rad - actuator
         term = L**2 - (r * math.cos(q)) ** 2
@@ -671,7 +669,7 @@ class ParallelGripperMetadata(ToolMetadata):
     @property
     def _params(self) -> dict:
         _, robot_params = RobotParams.get_params()
-        return robot_params.get("parallel_gripper", {})
+        return robot_params["parallel_gripper"]
 
     @cached_property
     def _finger_joint_limits(self) -> tuple[float, float]:
@@ -763,7 +761,7 @@ class StretchGripperMetadata(ToolMetadata):
     def position_tolerance(self) -> float:
         """User-supplied 'position_tolerance' (URDF units, radians) from robot_params if set, else the default fraction of urdf_range."""
         _, robot_params = RobotParams.get_params()
-        user_value = robot_params.get("stretch_gripper", {}).get("position_tolerance")
+        user_value = robot_params["stretch_gripper"].get("position_tolerance")  # Optional
         return (
             float(user_value) if user_value is not None else super().position_tolerance
         )
@@ -798,16 +796,12 @@ class StretchGripperMetadata(ToolMetadata):
         """
         Converts percentage to servo angle (radians)
         """
-        _, robot_params = RobotParams.get_params()
-        sg_params = robot_params.get("stretch_gripper", {})
-        range_deg_0 = sg_params.get("range_deg", [-100.0, 0.0])[0]
+        range_deg_0 = self._range_deg[0]
         return deg_to_rad(range_deg_0) * command / -100.0
 
     def actuator_to_command(self, actuator: float) -> float:
         """Converts servo angle (radians) to percentage"""
-        _, robot_params = RobotParams.get_params()
-        sg_params = robot_params.get("stretch_gripper", {})
-        range_deg_0 = sg_params.get("range_deg", [-100.0, 0.0])[0]
+        range_deg_0 = self._range_deg[0]
         return -100.0 * actuator / deg_to_rad(range_deg_0)
 
     # SG4's urdf/command/actuator conversions are affine, so their gain is constant. Only the
@@ -868,15 +862,13 @@ class StretchGripperMetadata(ToolMetadata):
     @property
     def _range_deg(self) -> tuple[float, float]:
         _, robot_params = RobotParams.get_params()
-        range_deg = robot_params.get("stretch_gripper", {}).get(
-            "range_deg", [-100.0, 0.0]
-        )
+        range_deg = robot_params["stretch_gripper"]["range_deg"]
         return float(range_deg[0]), float(range_deg[1])
 
     @property
     def _gripper_conversion_params(self) -> dict:
         _, robot_params = RobotParams.get_params()
-        return robot_params.get("stretch_gripper", {}).get("gripper_conversion", {})
+        return robot_params["stretch_gripper"]["gripper_conversion"]
 
     @staticmethod
     def _angle_from_chord_length_and_radius(radius_m: float, chord_m: float) -> float:
@@ -1240,7 +1232,7 @@ def get_tool_metadata(tool_name: str | None = None) -> ToolMetadata:
     _, robot_params = RobotParams.get_params()
 
     if tool_name is None:
-        tool_name = robot_params.get("robot", {}).get("tool")
+        tool_name = robot_params["robot"]["tool"]
 
     if not tool_name:
         raise ToolConfigurationError(
