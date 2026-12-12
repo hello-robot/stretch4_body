@@ -5,20 +5,36 @@ from unittest.mock import PropertyMock, patch
 
 from stretch4_body.core.gamepad_enums import MotionProfile
 from stretch4_body.core.robot_params import RobotParams
+from stretch4_body.robot.robot_params_SE4 import SE4_stretch_gripper_DW4
 from stretch4_body.utils.stretch_pose_models import RobotJoints
 from stretch4_body.utils.tool_metadata import ParallelGripperMetadata
 
 
-def _patched_parallel_gripper_params(params):
+def _patched_tool_params(tool_name, params):
     """
     Context manager that makes RobotParams.get_params() report `params` under
-    robot_params['parallel_gripper'], leaving everything else (including robot/model_name,
+    robot_params[tool_name], leaving everything else (including robot/model_name,
     needed by ParallelGripperMetadata._finger_joint_limits to load the real URDF) untouched.
     """
     _user, real_robot_params = RobotParams.get_params()
     patched_robot_params = dict(real_robot_params)
-    patched_robot_params['parallel_gripper'] = params
+    patched_robot_params[tool_name] = params
     return patch.object(RobotParams, 'get_params', return_value=(_user, patched_robot_params))
+
+
+def _patched_parallel_gripper_params(params):
+    """Report `params` as robot_params['parallel_gripper']."""
+    return _patched_tool_params('parallel_gripper', params)
+
+
+def _patched_stretch_gripper_params(params=SE4_stretch_gripper_DW4):
+    """
+    Report `params` as robot_params['stretch_gripper'].
+    The robot's params only carry the configured tool's section, so StretchGripperMetadata needs
+    this to run on a robot that has a different tool installed.
+    """
+    return _patched_tool_params('stretch_gripper', params)
+
 
 def test_conversions():
     params = {
@@ -111,7 +127,8 @@ def test_robot_joints_properties():
 
     # Test stretch_gripper conversion
     from unittest.mock import MagicMock, PropertyMock, patch
-    with patch.object(RobotJoints, 'gripper_name', new_callable=PropertyMock, return_value='stretch_gripper'):
+    with patch.object(RobotJoints, 'gripper_name', new_callable=PropertyMock, return_value='stretch_gripper'), \
+            _patched_stretch_gripper_params():
         # For stretch_gripper, urdf_to_command converts the URDF finger angle (radians) to
         # percent. A finger angle of 0 rad is the closed end of the servo range, -100%.
         val_pct = RobotJoints.gripper.urdf_to_command(0.0)
@@ -324,18 +341,20 @@ def test_finger_vel_is_the_derivative_of_finger_rad():
         ParallelGripperMetadata,
         StretchGripperMetadata,
     )
-    for meta in (ParallelGripperMetadata(), StretchGripperMetadata()):
-        low, high = meta.actuator_range
-        for i in range(1, 6):
-            at = low + (high - low) * i / 6
-            position_of = lambda x: meta.status_to_metadata(
-                {"pos": x, "vel": 0.0, "effort": 0.0}
-            )["finger_rad"]
-            expected = _numeric_derivative(position_of, at)
-            reported = meta.status_to_metadata({"pos": at, "vel": 1.0, "effort": 0.0})["finger_vel"]
-            assert math.isclose(reported, expected, rel_tol=1e-5), (
-                f"{type(meta).__name__} at {at}: finger_vel {reported} != d(finger_rad)/dt {expected}"
-            )
+    # The SG4 section is patched in, since the robot's params only carry the configured tool's section
+    with _patched_stretch_gripper_params():
+        for meta in (ParallelGripperMetadata(), StretchGripperMetadata()):
+            low, high = meta.actuator_range
+            for i in range(1, 6):
+                at = low + (high - low) * i / 6
+                position_of = lambda x: meta.status_to_metadata(
+                    {"pos": x, "vel": 0.0, "effort": 0.0}
+                )["finger_rad"]
+                expected = _numeric_derivative(position_of, at)
+                reported = meta.status_to_metadata({"pos": at, "vel": 1.0, "effort": 0.0})["finger_vel"]
+                assert math.isclose(reported, expected, rel_tol=1e-5), (
+                    f"{type(meta).__name__} at {at}: finger_vel {reported} != d(finger_rad)/dt {expected}"
+                )
 
 
 def test_same_unit_type_conversions_are_identities():
