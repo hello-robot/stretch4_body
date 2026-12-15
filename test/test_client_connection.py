@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 
+import logging
 import os
 import socket
 import threading
 import time
+from unittest.mock import MagicMock
 import pytest
 import zmq
 
-from stretch4_body.core.client_server import StretchBodyServer
+from stretch4_body.core.client_server import StretchBodyClient, StretchBodyServer
 from stretch4_body.robot.robot_client import RobotClient
+from stretch4_body.robot.robot_server import RobotServer, LOOP_STATE_RUNNING
 
 # Keep reference to the original ZMQ methods for delegation
 _original_bind = zmq.Socket.bind
@@ -418,6 +421,115 @@ def test_client_gc_no_hang_on_offline_server_with_pending_messages(running_robot
     duration = time.monotonic() - start_time
 
     assert duration < 1.5, f"Garbage collection took {duration:.3f}s, indicating a destructor/Context.term() hang!"
+
+
+class RunstopServer:
+    """
+    A StretchBodyServer that hands its messages to the RobotServer dispatchers, on a
+    RobotServer built without hardware, reading its sockets once per control cycle.
+    """
+    def __init__(self):
+        self.robot = RobotServer.__new__(RobotServer)
+        self.robot.name = 'robot'
+        self.robot.logger = logging.getLogger('robot')
+        self.robot.state = LOOP_STATE_RUNNING
+        self.robot.cmd_results = {}
+        self.robot.power_periph = MagicMock(spec=['trigger_runstop'])
+        self.robot.subsystems = {'power_periph': self.robot.power_periph, 'omnibase': MagicMock(spec=['set_velocity'])}
+        self.robot.routine_manager = MagicMock()
+        self.robot.routine_manager.status = {'active_routine': 'routine_nop'}
+
+        self.server = StretchBodyServer()
+        assert self.server.startup() is True
+        self.reading = threading.Event()
+        self.reading.set()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        status = {"server": {"state": "RUNNING"}, "routines": {"active_routine": None}, "safety_layer": {}}
+        while not self._stop.is_set():
+            if self.reading.is_set():
+                self.server.dispatch_admin_messages(self.robot._cb_admin_dispatch)
+                self.server.dispatch_command_messages(self.robot._cb_command_dispatch, False)
+                self.server.publish_status(status)
+            time.sleep(0.03)
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=1.0)
+        self.server.stop()
+
+
+@pytest.fixture
+def runstop_server(monkeypatch):
+    # Bypass pusher lock file to allow clean pushing in tests without lock file issues
+    monkeypatch.setattr("stretch4_body.utils.freeable_file_lock.FreeableFileLock.acquire", lambda self: True)
+    s = RunstopServer()
+    yield s
+    s.stop()
+
+
+def test_runstop_reaches_the_server_while_another_client_holds_the_lease(runstop_server):
+    """
+    A run-stop from a client that does not hold the command lease must still reach the power board on the server.
+    """
+    holder = StretchBodyClient(name="lease_holder")
+    assert holder.startup(verbose=False) is True
+    holding = threading.Event()
+    holding.set()
+
+    def hold_lease():
+        while holding.is_set():
+            holder._do_send_cmd({'omnibase': ['omnibase', 'set_velocity', 'hold', (0.1, 0.0, 0.0), {}]})
+            time.sleep(0.01)
+
+    t = threading.Thread(target=hold_lease, daemon=True)
+    t.start()
+
+    r = RobotClient(client_id="runstop_client")
+    try:
+        assert r.startup(verbose=False) is True
+        deadline = time.monotonic() + 5.0
+        while runstop_server.server.lease_holder_id != "lease_holder":
+            assert time.monotonic() < deadline, "The lease holder never got the lease"
+            time.sleep(0.01)
+
+        r.power_periph.trigger_runstop()
+        r.push_command()
+        time.sleep(0.1)
+
+        assert runstop_server.server.lease_holder_id == "lease_holder"
+        runstop_server.robot.power_periph.trigger_runstop.assert_called()
+    finally:
+        holding.clear()
+        t.join(timeout=1.0)
+        r.stop()
+        holder.stop()
+
+
+def test_runstop_that_cannot_be_delivered_is_reported_within_a_second(runstop_server):
+    """
+    When the server does not answer, the caller is told within 1 s, and the next request goes through once it answers again.
+    """
+    r = RobotClient(client_id="runstop_client")
+    try:
+        assert r.startup(verbose=False) is True
+
+        runstop_server.reading.clear()
+        time.sleep(0.1)
+        start_time = time.monotonic()
+        delivered = r.trigger_runstop()
+        duration = time.monotonic() - start_time
+
+        assert delivered is False
+        assert duration < 1.0
+
+        runstop_server.reading.set()
+        assert r.trigger_runstop() is True
+    finally:
+        r.stop()
 
 
 if __name__ == '__main__':
