@@ -16,7 +16,7 @@ class ParallelGripper(FeetechSMHello):
     Units are in meters
     Contact guard (params 'contact_guard'): closing on an object holds a virtual goal just past the contact
     instead of stalling into the servo overcurrent protection, and opening against an obstruction holds just
-    short of it instead of stalling there and overheating. It runs in pull_status(), so in direct mode
+    short of it for a moment before opening commands are accepted again. It runs in pull_status(), so in direct mode
     it only works if pull_status() is called in a loop while the gripper moves.
     """
     def __init__(self, chain=None, usb=None, name='parallel_gripper',is_direct=False):

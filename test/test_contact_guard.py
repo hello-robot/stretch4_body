@@ -3,7 +3,7 @@ import pytest
 from stretch4_body.subsystem.end_of_arm.contact_guard import ContactGuard
 
 PARAMS = {'enabled': 1, 'contact_mA': 200.0, 'contact_s': 0.06, 'squeeze_rad': 0.1}
-OPEN_PARAMS = dict(PARAMS, open_contact_mA=60.0, open_contact_s=0.15, open_backoff_rad=0.02)
+OPEN_PARAMS = dict(PARAMS, open_contact_mA=60.0, open_contact_s=0.06, open_hold_s=0.5, open_backoff_rad=0.02)
 
 
 def make_contact(cg, pos=1.0, t0=0.0):
@@ -128,8 +128,8 @@ def make_open_contact(cg, pos=1.98, t0=0.0):
     """Open toward a goal past an open hardstop at pos and stall there. Returns the virtual goal."""
     assert cg.filter_goal(2.03) == 2.03
     assert cg.step(pos, 150.0, t0) is None
-    assert cg.step(pos, 150.0, t0 + 0.1) is None
-    return cg.step(pos, 150.0, t0 + 0.16)
+    assert cg.step(pos, 150.0, t0 + 0.03) is None
+    return cg.step(pos, 150.0, t0 + 0.07)
 
 
 def test_open_stall_holds_short_of_contact():
@@ -151,7 +151,7 @@ def test_free_open_no_contact():
     cg = ContactGuard(OPEN_PARAMS)
     cg.filter_goal(2.0)
     for i in range(50):  # Brief acceleration spike, then low current while moving
-        assert cg.step(0.5 + i * 0.03, 300.0 if i < 5 else 50.0, i * 0.02) is None
+        assert cg.step(0.5 + i * 0.03, 300.0 if i < 3 else 32.0, i * 0.02) is None
     assert not cg.in_contact
 
 
@@ -191,12 +191,30 @@ def test_squeeze_current_is_not_open_contact():
     cg.step(0.98, 300.0, 0.1)  # Holding the object
     cg.filter_goal(2.03)  # Open: releases the closing contact
     assert not cg.in_contact
-    for i in range(10):  # Current still high from squeezing, gripper hasn't moved yet
-        assert cg.step(0.98, 300.0, 0.2 + i * 0.1) is None
+    for i in range(15):  # Current still high from squeezing, gripper hasn't moved yet
+        assert cg.step(0.98, 300.0, 0.2 + i * 0.02) is None
     assert not cg.in_contact
     for i in range(20):  # Now opening freely
         assert cg.step(1.0 + i * 0.04, 50.0, 1.2 + i * 0.02) is None
     assert not cg.in_contact
+
+
+def test_fingertips_held_shut_while_opening_off_grasp():
+    """The current never drops and the gripper never moves, which must not leave detection disarmed forever."""
+    cg = ContactGuard(OPEN_PARAMS)
+    make_contact(cg, pos=1.0)
+    cg.step(0.98, 300.0, 0.1)  # Holding the object
+    cg.filter_goal(2.03)  # Open, with the fingertips held
+    t_contact = None
+    for i in range(50):
+        t = 0.12 + i * 0.02
+        if cg.step(0.98, 300.0, t) is not None:
+            t_contact = t
+            break
+    assert cg.in_contact
+    assert cg.contact_dir == 1
+    assert cg.virtual_goal == pytest.approx(0.96)
+    assert t_contact - 0.12 < 0.6
 
 
 def test_open_stall_after_grasp_still_detected():
@@ -223,21 +241,65 @@ def test_close_contact_after_open_contact_still_detected():
     assert cg.contact_dir == -1
 
 
-def test_high_current_while_still_advancing_open_is_not_contact():
-    """Opening with high current (eg a fast move) is not contact while the gripper keeps advancing."""
+def test_held_fingertips_giving_way_is_open_contact():
+    """A hand holding the fingertips gets pushed open, so the gripper never stalls. The high current alone is contact."""
+    cg = ContactGuard(OPEN_PARAMS)
+    pos = 1.147
+    for i in range(50):
+        cg.filter_goal(min(pos + 0.22, 1.904))  # Gamepad move_by
+        vg = cg.step(pos, 900.0, i * 0.02)
+        if vg is not None:
+            break
+        pos += 0.02  # 1 rad/s
+    assert cg.in_contact
+    assert cg.contact_dir == 1
+    assert i * 0.02 <= 0.08
+    assert vg == pytest.approx(pos - 0.02)
+    assert cg.filter_goal(1.904) == vg  # Still holding the open button
+
+
+def test_interrupted_push_is_not_open_contact():
     cg = ContactGuard(OPEN_PARAMS)
     cg.filter_goal(2.0)
-    for i in range(30):
-        assert cg.step(0.5 + i * 0.03, 150.0, i * 0.02) is None
+    for i in range(40):  # High current for 0.04 s at a time
+        assert cg.step(0.5 + i * 0.03, 30.0 if i % 4 == 3 else 300.0, i * 0.02) is None
     assert not cg.in_contact
 
 
-def test_open_stall_detected_after_free_motion_with_high_current():
+def test_opening_resumes_after_hold():
     cg = ContactGuard(OPEN_PARAMS)
-    cg.filter_goal(2.0)
-    for i in range(10):  # Opening with high current
-        cg.step(0.5 + i * 0.03, 150.0, i * 0.02)
-    assert cg.step(1.0, 150.0, 0.2) is None  # Blocked here
-    assert cg.step(1.005, 150.0, 0.3) is None  # Creeping, but less than the motion margin
-    assert cg.step(1.01, 150.0, 0.36) == pytest.approx(0.98)
-    assert cg.contact_pos == pytest.approx(1.0)
+    vg = make_open_contact(cg, pos=1.2)  # Contact at t=0.07
+    assert cg.step(vg, 13.0, 0.5) is None
+    assert cg.filter_goal(1.9) == vg  # Still holding
+    assert cg.step(vg, 13.0, 0.58) is None
+    assert not cg.in_contact
+    assert cg.filter_goal(1.9) == 1.9  # Opening again without having closed first
+    for i in range(20):  # Obstruction gone
+        assert cg.step(vg + i * 0.02, 30.0, 0.6 + i * 0.02) is None
+    assert not cg.in_contact
+
+
+def test_open_contact_detected_again_after_hold():
+    cg = ContactGuard(OPEN_PARAMS)
+    vg = make_open_contact(cg, pos=1.2)
+    cg.step(vg, 13.0, 0.58)
+    assert make_open_contact(cg, pos=1.2, t0=0.6) == pytest.approx(1.18)
+    assert cg.n_contacts == 2
+
+
+def test_velocity_open_resumes_after_hold():
+    cg = ContactGuard(OPEN_PARAMS)
+    cg.filter_velocity(1.0)
+    cg.step(1.2, 150.0, 0.0)
+    vg = cg.step(1.2, 150.0, 0.07)
+    assert cg.filter_velocity(1.0) == vg
+    cg.step(vg, 13.0, 0.58)
+    assert cg.filter_velocity(1.0) is None  # Passes through to the servo again
+
+
+def test_closing_contact_does_not_time_out():
+    cg = ContactGuard(OPEN_PARAMS)
+    vg = make_contact(cg)
+    cg.step(0.95, 300.0, 60.0)
+    assert cg.in_contact
+    assert cg.filter_goal(0.0) == vg

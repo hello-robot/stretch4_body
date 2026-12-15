@@ -12,8 +12,10 @@ class ContactGuard:
     Opening is guarded the same way when open_contact_mA is set. A gripper commanded open against an
     obstruction (or an open hardstop short of the goal) stalls below the overcurrent trip and slowly
     overheats. When the current stays above open_contact_mA for open_contact_s, the goal is replaced by a
-    virtual goal open_backoff_rad short of the contact so the servo stops pushing. Further opening commands
-    are clamped to it, and commanding the gripper closed past the contact position clears the contact.
+    virtual goal open_backoff_rad short of the contact so the servo stops pushing. This counts even if the
+    gripper is still advancing, as an obstruction that gives way (eg a hand holding the fingertips) never stalls
+    it. Further opening commands are clamped to the virtual goal for open_hold_s, then the contact clears and
+    opening commands pass through again. Commanding the gripper closed past the contact clears it sooner.
 
     Detection runs in ParallelGripper.pull_status(). Under stretch_body_server that is called by the
     end-of-arm loop (~50 Hz). In direct mode (is_direct=True, eg stretch_gripper_jog -d) the guard only
@@ -23,6 +25,7 @@ class ContactGuard:
     """
     MOTION_MARGIN_RAD = 0.02  # Goal must be this far past pos to count as closing / opening
     RELEASE_MARGIN_RAD = 0.02  # Goal this far back past contact clears the contact
+    OPEN_ARM_TIMEOUT_S = 0.3  # Current left over from squeezing is gone this long after opening starts
 
     def __init__(self, params=None):
         p = params or {}
@@ -31,7 +34,8 @@ class ContactGuard:
         self.contact_s = p.get('contact_s', 0.06)
         self.squeeze_rad = p.get('squeeze_rad', 0.1)
         self.open_contact_mA = p.get('open_contact_mA')  # None disables the guard while opening
-        self.open_contact_s = p.get('open_contact_s', 0.5)
+        self.open_contact_s = p.get('open_contact_s', 0.06)
+        self.open_hold_s = p.get('open_hold_s', 0.5)
         self.open_backoff_rad = p.get('open_backoff_rad', 0.02)
         self.n_contacts = 0
         self._prev_mA = 0.0  # Current on the previous step. Kept across reset() as it is a measurement
@@ -46,9 +50,11 @@ class ContactGuard:
         self.virtual_goal = None
         self._t_hi = None
         self._pos_hi = None
+        self._t_contact = None
         self._dir = 0  # Direction of motion on the previous step
         self._armed = False  # Detection armed for the current move
         self._pos_move_start = None
+        self._t_move_start = None
 
     def filter_goal(self, x):
         """Called with every requested position goal. Returns the goal to send to the servo."""
@@ -78,6 +84,8 @@ class ContactGuard:
         """Called with every new status sample. Returns a new virtual goal to command when contact is detected, else None."""
         prev_mA, self._prev_mA = self._prev_mA, abs(current_mA)
         if self.in_contact:
+            if self.contact_dir > 0 and now - self._t_contact >= self.open_hold_s:
+                self.reset()  # The servo keeps holding the virtual goal until the next command
             return None
         d = self._motion_dir(pos)
         if d == 0:
@@ -92,23 +100,28 @@ class ContactGuard:
             # the gripper starts moving.
             self._armed = prev_mA < thresh_mA
             self._pos_move_start = pos
+            self._t_move_start = now
         self._dir = d
         if not self._armed and (not hi or d * (pos - self._pos_move_start) > self.MOTION_MARGIN_RAD):
+            self._armed = True
+        if not self._armed and d > 0 and now - self._t_move_start > self.OPEN_ARM_TIMEOUT_S:
+            # Still high and not moving: the gripper is held shut (eg fingertips held while opening off a
+            # grasp), so neither condition above would ever arm it.
             self._armed = True
         if not self._armed or not hi:
             self._t_hi = None
             return None
-        if self._t_hi is None or (d > 0 and pos - self._pos_hi > self.MOTION_MARGIN_RAD):
-            # Mark where the current first rose: that is the contact position. While opening, high current
-            # only counts once the gripper stops advancing, so free motion can't trip the lower threshold.
+        if self._t_hi is None:  # Mark where the current first rose
             self._t_hi = now
             self._pos_hi = pos
         if now - self._t_hi < contact_s:
             return None
         self.in_contact = True
+        self._t_contact = now
         self.contact_dir = d
         self.n_contacts += 1
-        self.contact_pos = self._pos_hi
+        # While opening the obstruction may be moving with the gripper, so contact is where it is now
+        self.contact_pos = self._pos_hi if d < 0 else pos
         if d < 0:
             self.virtual_goal = self.contact_pos - self.squeeze_rad
             if self.user_goal is not None:

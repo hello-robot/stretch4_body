@@ -275,9 +275,10 @@ SE4_parallel_gripper_DW4={
             'contact_mA': 200.0,  # Current while closing that means contact
             'contact_s': 0.06,  # sustained this long
             'squeeze_rad': 0.1,  # Virtual goal past contact
-            # Detect stalling while opening (eg against the open hardstop) and hold just short of it.
-            'open_contact_mA': 60.0,  # Current while opening that means contact
-            'open_contact_s': 0.15,  # sustained this long without the gripper advancing
+            # Detect an obstruction while opening (eg fingertips held shut) and hold just short of it.
+            'open_contact_mA': 60.0,  # Current while opening that means contact. Free motion measured <= 32 mA at 1 rad/s
+            'open_contact_s': 0.06,  # sustained this long
+            'open_hold_s': 0.5,  # Hold this long after contact, then accept opening commands again
             'open_backoff_rad': 0.02},  # Virtual goal short of contact
         'disable_torque_on_runstop': 0,
         'enable_torque_after_runstop': 1,
