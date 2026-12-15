@@ -100,6 +100,7 @@ class GamePadTeleop(Device):
 
         self._last_fn_btn_press = None
         self.start_button_counter = gc.ButtonPressCounter("start_button_pressed")
+        self._start_press_runstopped = None # Runstop state when Start was pressed, None once it changes during the press
         self.top_button_counter = gc.ButtonPressCounter("top_button_pressed")
         self.bottom_button_counter = gc.ButtonPressCounter("bottom_button_pressed")
         self.right_button_counter = gc.ButtonPressCounter("right_button_pressed")
@@ -645,11 +646,20 @@ class GamePadTeleop(Device):
         Manage the state of the Start button.
 
         - If the robot is NOT homed, pressing Start triggers homing.
+        - If the robot IS homed and runstopped, holding Start for START_BUTTON_HOLD_TIME_S (3s) clears the runstop.
         - If the robot IS homed, holding Start for START_BUTTON_HOLD_TIME_S (3s) changes gripper handedness with motion.
+
+        A hold only counts if the runstop state did not change since Start was pressed. Otherwise, holding on after
+        clearing the runstop would move the wrist, and a runstop triggered during a hold would be cleared right away.
 
         Args:
             robot (robot.Robot): Valid robot instance.
         """
+        is_runstopped = robot.is_runstopped()
+        if self.start_button_counter.is_released:
+            self._start_press_runstopped = is_runstopped
+        elif self._start_press_runstopped != is_runstopped:
+            self._start_press_runstopped = None
         self.start_button_counter.step(self.controller_state)
 
         if not robot.is_homed():
@@ -673,9 +683,26 @@ class GamePadTeleop(Device):
             return
 
 
-        if robot.is_homed() and not self.currently_stowing:
+        if self._start_press_runstopped is None: # Start must be released before it can be held again
+            return
+
+        if is_runstopped:
+            self.start_button_counter.trigger_on_hold(START_BUTTON_HOLD_TIME_S, lambda:self.clear_runstop(robot))
+        elif not self.currently_stowing:
             """If the user holds the start button, it will do the automatic handedness change motion"""
             self.start_button_counter.trigger_on_hold(START_BUTTON_HOLD_TIME_S, lambda:self.change_gripper_handedness(robot))
+
+    def clear_runstop(self, robot:Robot|RobotClient):
+        """
+        Clear the runstop and beep. Pushed here, as the main loop does not push commands while runstopped.
+
+        Args:
+            robot (robot.Robot): Valid robot instance.
+        """
+        self.logger.info('Clearing runstop')
+        robot.clear_runstop()
+        robot.power_periph.trigger_beep()
+        self._push_command(robot)
 
     @staticmethod
     def _tool_message(robot) -> str|None:
@@ -718,6 +745,12 @@ class GamePadTeleop(Device):
 
 
 
+    def _push_command(self, robot:Robot|RobotClient):
+        if self.use_server:
+            robot.push_command(ignore_control_lock=True,priority=1)
+        else:
+            robot.push_command()
+
     def step_mainloop(self,robot=None):
         """
         Execute a single step of the main control loop.
@@ -734,10 +767,7 @@ class GamePadTeleop(Device):
             robot = self.robot
         did_queue_motion = self.do_motion(robot=robot)
         if did_queue_motion:
-            if self.use_server:
-                robot.push_command(ignore_control_lock=True,priority=1)
-            else:
-                robot.push_command()
+            self._push_command(robot)
         time.sleep(self.sleep)
         if self.use_server:
             robot.pull_status()

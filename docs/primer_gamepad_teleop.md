@@ -50,6 +50,7 @@ Tap or hold the `Right Trigger + B` to change or cycle the strength of Stretch 4
 
 * **Homing**: If the robot is not homed, press the `Start` button to home the robot.
 * **Gripper Handedness**: If the robot is homed, hold the `Start` button for 3 seconds to switch gripper handedness (Left/Right).
+* **Clear Runstop**: If the robot is homed and runstopped, hold the `Start` button for 3 seconds to clear the runstop. Release `Start` before holding it again to switch gripper handedness.
 * **Stowing**: Hold the `Select` button for 3 seconds to stow the robot.
 
 ## Customization
