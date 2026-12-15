@@ -331,10 +331,11 @@ class GamePadTeleop(Device):
 
             if robot.is_homed():
                 if self.robot.is_runstopped():
-                    play_sound(get_sounds_dir()+f'/is_runstopped.wav')
-                    # If the robot is runstopped, vibrate
-                    self.gamepad_controller.vibrate(duration_ms=100, strong_magnitude=1.0, weak_magnitude=1.0)
-                    self.logger.error("Robot is runstopped, cannot move.")
+                    if not self.controller_state['start_button_pressed']: # Holding Start clears the runstop, so don't warn
+                        play_sound(get_sounds_dir()+f'/is_runstopped.wav')
+                        # If the robot is runstopped, vibrate
+                        self.gamepad_controller.vibrate(duration_ms=100, strong_magnitude=1.0, weak_magnitude=1.0)
+                        self.logger.error("Robot is runstopped, cannot move.")
                     return False
 
                 # Regular control
@@ -659,6 +660,8 @@ class GamePadTeleop(Device):
         if self.start_button_counter.is_released:
             self._start_press_runstopped = is_runstopped
         elif self._start_press_runstopped != is_runstopped:
+            if self._start_press_runstopped: # The runstop is now cleared
+                robot.power_periph.trigger_beep()
             self._start_press_runstopped = None
         self.start_button_counter.step(self.controller_state)
 
@@ -694,14 +697,14 @@ class GamePadTeleop(Device):
 
     def clear_runstop(self, robot:Robot|RobotClient):
         """
-        Clear the runstop and beep. Pushed here, as the main loop does not push commands while runstopped.
+        Clear the runstop. Pushed here, as the main loop does not push commands while runstopped.
+        Don't queue another power_periph command (eg. a beep) with it: RobotClient only keeps the last one per subsystem.
 
         Args:
             robot (robot.Robot): Valid robot instance.
         """
         self.logger.info('Clearing runstop')
         robot.clear_runstop()
-        robot.power_periph.trigger_beep()
         self._push_command(robot)
 
     @staticmethod

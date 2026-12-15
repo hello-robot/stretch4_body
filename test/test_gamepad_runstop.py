@@ -2,7 +2,7 @@
 """
 Hardware-free tests for clearing the runstop by holding the gamepad's Start button.
 """
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -46,6 +46,44 @@ def test_hold_clears_runstop(use_server, push_kwargs):
     rig.robot.clear_runstop.assert_called_once_with()
     rig.robot.push_command.assert_called_once_with(**push_kwargs)
     rig.gamepad.change_gripper_handedness.assert_not_called()
+
+
+def test_clear_runstop_reaches_the_server():
+    """RobotClient only keeps the last command queued per subsystem, so nothing may overwrite the clear"""
+    from stretch4_body.core.subsystem_client import SubsystemClient
+    from stretch4_body.robot.robot_client import RobotClient
+    robot = RobotClient()
+    robot.client = MagicMock()
+    sent = []
+    robot.client._do_send_cmd.side_effect = lambda cmd_dict, priority: sent.append([cmd_dict[k][:2] for k in cmd_dict.keys()])
+    with patch.object(SubsystemClient, 'connected', new_callable=PropertyMock, return_value=True):
+        Rig().gamepad.clear_runstop(robot)
+    assert sent == [[['power_periph', 'clear_runstop']]]
+
+
+def test_beeps_only_once_the_runstop_is_cleared():
+    rig = Rig()
+    rig.step(True, 3.5)
+    rig.robot.clear_runstop.assert_called_once()
+    rig.robot.power_periph.trigger_beep.assert_not_called()
+    rig.runstopped = False
+    rig.step(True, 1.0)
+    rig.robot.power_periph.trigger_beep.assert_called_once()
+
+
+@pytest.mark.parametrize('start_pressed', [True, False])
+def test_runstop_warning_is_quiet_while_holding_start(start_pressed):
+    rig = Rig()
+    gamepad = rig.gamepad
+    gamepad._i = 0
+    gamepad._logged_tool_message = None
+    gamepad.lock = MagicMock()
+    gamepad.gamepad_controller = MagicMock()
+    gamepad._update_modes = gamepad._update_input_pitch_inversion = MagicMock()
+    with patch('stretch4_body.core.gamepad_teleop.play_sound') as play_sound:
+        assert gamepad.do_motion(state={'start_button_pressed': start_pressed}) is False
+    assert gamepad.gamepad_controller.vibrate.called is not start_pressed
+    assert play_sound.called is not start_pressed
 
 
 def test_tap_does_not_clear_runstop():
