@@ -40,6 +40,7 @@ from importlib.metadata import version as pkg_version
 import click
 from stretch4_body.core import robot_params as rp
 from stretch4_body.subsystem.line_sensor import calibration_store
+from stretch4_body.utils.version_info import describe_version, get_version_report
 
 
 # ==============================================================================
@@ -107,12 +108,19 @@ except Exception:
 
 _model_display = 'Stretch 4' if stretch_model == 'SE4' else stretch_model
 
+# The installed stretch4_body and the one the running server uses, which can be older or another user's
+_versions = get_version_report()
+_installed_version = describe_version(_versions.installed)
+_running_version = _versions.running_text + (f' [started by user {_versions.other_user}]' if _versions.other_user else '')
+
 click.secho('\n======== Stretch 4 System Check ========', fg='cyan', bold=True)
 click.secho(f'  Model         : {_model_display}',                                  fg='bright_white')
 click.secho(f'  Serial Number : {stretch_serial_no}',                               fg='bright_white')
 click.secho(f'  Tool          : {TOOL_DISPLAY.get(stretch_tool, stretch_tool)}',    fg='bright_white')
 if args.verbose:
     click.secho(f'  Batch         : {stretch_batch}',                               fg='bright_white')
+click.secho(f'  Stretch4 Body : {_installed_version}',                              fg='bright_white')
+click.secho(f'  Running Server: {_running_version}',                                fg='bright_white')
 click.secho('========================================', fg='cyan', bold=True)
 if QUIET:
     click.secho('  Showing warnings and errors only. Run with --verbose to see every check.', fg='yellow')
@@ -456,6 +464,7 @@ def check_repos() -> bool:
 def print_software_versions() -> None:
     """
     List the installed Stretch software versions: pip packages, Python, ROS 2 packages.
+    Warns if the running server is not using the installed stretch4_body.
 
     Whether they are up to date is reported by check_available_updates().
 
@@ -467,13 +476,21 @@ def print_software_versions() -> None:
     core, pip_extras = discover_pip_packages()
     py_ver = f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}'
 
-    print_info(f'hello-robot-stretch4-body : {core["hello-robot-stretch4-body"]}')
+    print_info(f'hello-robot-stretch4-body : {_installed_version}')
+    print_info(f'  running server          : {_running_version}')
     print_info(f'hello-robot-stretch4-urdf : {core["hello-robot-stretch4-urdf"]}')
     print_info(f'Python                    : {py_ver}')
 
     ros_distro = os.environ.get('ROS_DISTRO', '')
     if ros_distro:
         print_info(f'ROS2 Distro               : {ros_distro}')
+
+    # After the rows above: without --verbose, lines that follow a problem are printed with it
+    if _versions.server_found:
+        if _versions.same:
+            print_result(True, _versions.verdict)
+        else:
+            print_warn(' '.join(filter(None, [_versions.verdict, _versions.other_user_text, _versions.advice])))
 
     if pip_extras:
         col = max(len(k) for k in pip_extras)
@@ -2243,6 +2260,8 @@ def _bundle_info():
         f'Serial Number : {stretch_serial_no}\n'
         f'Batch         : {stretch_batch}\n'
         f'Tool          : {TOOL_DISPLAY.get(stretch_tool, stretch_tool)}\n'
+        f'Stretch4 Body : {_installed_version}\n'
+        f'Running Server: {_running_version}\n'
         f'User          : {os.environ.get("USER", "N/A")}\n'
         f'Fleet path    : {os.environ.get("HELLO_FLEET_PATH", "N/A")}\n'
     )
@@ -2376,6 +2395,8 @@ started on this install."""
 
 Robot         : {_model_display} ({stretch_serial_no})
 Tool          : {TOOL_DISPLAY.get(stretch_tool, stretch_tool)}
+Stretch4 Body : {_installed_version}
+Running Server: {_running_version}
 Exported      : {datetime.now().isoformat()} by {os.environ.get('USER', 'N/A')}
 Created with  : stretch_system_check --export
 
@@ -2403,8 +2424,9 @@ the raw output does not.
 This file.
 
 ### bundle_info.txt
-Robot identity at export time: model, serial number, batch, tool, the user who
-ran the export, and HELLO_FLEET_PATH.
+Robot identity at export time: model, serial number, batch, tool, the installed
+stretch4_body version and the one the running server was using, the user who ran
+the export, and HELLO_FLEET_PATH.
 
 ### commands/
 Everything the export ran on the robot, one file per command, each starting
@@ -2418,7 +2440,8 @@ robot reproduces that file.
 
 Console output of a full system check. One [PASS] / [FAIL] / [SKIP] line per
 subsystem plus a summary at the end; it also records the installed software
-versions. Firmware shows as [SKIP] here because checking it requires stopping
+versions, and warns if the running server was using a different stretch4_body
+than the installed one. Firmware shows as [SKIP] here because checking it requires stopping
 the server -- see commands/stretch_system_check_updates.txt for the firmware
 table.
 
@@ -2767,6 +2790,17 @@ _RE_SERVICE   = re.compile(r'^\s*Active:\s*(?P<state>\S+)')
 # A FAIL/WARN message matching one of these gets a concrete remedy in the
 # Recommended actions list: (pattern, title, what to do, commands to run)
 _ACTION_HINTS = [
+    (re.compile(r'running and installed versions .*different user'),
+     "The robot server is running from another user's install",
+     "Another user started the server, and it isn't confirmed to be running this user's installed "
+     'stretch4_body. To switch to the installed version, check with them, then stop their server '
+     'and start a new one.',
+     ['stretch_body_server --kill', 'stretch_body_server --restart']),
+    (re.compile(r'running and installed versions'),
+     'The robot server is not confirmed to run the installed version',
+     'stretch4_body was probably updated after the server started, so the server is still running '
+     'the old code. Restart it to run the installed version.',
+     ['stretch_body_server --restart', 'stretch_body_server --version']),
     (re.compile(r'in use by the following process', re.I),
      'A camera is held by another process',
      'Another program has the Luxonis device open. Close the process named in the capture '
@@ -3187,6 +3221,8 @@ def _build_report(contents, captures):
             'serial': stretch_serial_no,
             'batch': stretch_batch,
             'tool': TOOL_DISPLAY.get(stretch_tool, stretch_tool),
+            'installed_version': _installed_version,
+            'running_version': _running_version,
             'user': os.environ.get('USER', 'N/A'),
             'fleet_dir': contents.get('fleet_dir') or 'N/A',
         },
@@ -3696,7 +3732,8 @@ function init() {
   document.getElementById('meta').innerHTML = '';
   const meta = document.getElementById('meta');
   [['Exported', DATA.exported.replace('T', ' ')], ['Tool', robot.tool],
-   ['Batch', robot.batch], ['User', robot.user]].forEach(([k, v], i) => {
+   ['Batch', robot.batch], ['User', robot.user],
+   ['Stretch4 Body', robot.installed_version], ['Running server', robot.running_version]].forEach(([k, v], i) => {
     if (i) meta.appendChild(document.createTextNode('  ·  '));
     meta.appendChild(document.createTextNode(k + ' '));
     meta.appendChild(el('b', null, v));

@@ -9,7 +9,8 @@ import pytest
 from stretch4_body.core import client_server
 from stretch4_body.robot.robot_server import RobotServer
 from stretch4_body.tools import stretch_body_server as sbs
-from stretch4_body.utils.version_info import get_version_info, is_same_version
+from stretch4_body.utils import version_info
+from stretch4_body.utils.version_info import describe_version, get_version_info, is_same_version
 
 INSTALLED = {'version': '2026.12.14', 'editable': True,
              'git': {'branch': 'main', 'commit': 'aaa111', 'commit_date': '2026-12-14 10:00:00 -0500'}}
@@ -22,10 +23,10 @@ RELEASE = {'version': '2026.11.1', 'editable': False, 'git': None}
 def isolated_server(monkeypatch, tmp_path):
     """Keeps these tests off the sockets of a server running on this machine, and fixes the installed version."""
     monkeypatch.setattr(client_server, 'is_user_in_group', lambda group: True)
-    monkeypatch.setattr(sbs, 'is_user_in_group', lambda group: True)
+    monkeypatch.setattr(version_info, 'is_user_in_group', lambda group: True)
     for port in ('PORT_ADMIN', 'PORT_COMMAND', 'PORT_STATUS'):
         monkeypatch.setattr(client_server, port, str(tmp_path / 'zmq' / port.lower()))
-    monkeypatch.setattr(sbs, 'get_version_info', lambda: copy.deepcopy(INSTALLED))
+    monkeypatch.setattr(version_info, 'get_version_info', lambda: copy.deepcopy(INSTALLED))
 
 
 @pytest.fixture
@@ -123,7 +124,7 @@ def test_no_server(capsys):
 
 def test_user_not_in_group(monkeypatch, capsys):
     """Being unable to connect isn't reported as no server running."""
-    monkeypatch.setattr(sbs, 'is_user_in_group', lambda group: False)
+    monkeypatch.setattr(version_info, 'is_user_in_group', lambda group: False)
     sbs.print_versions()
     running = capsys.readouterr().out.split('Running server:')[1]
     assert 'Unknown' in running and 'No server' not in running
@@ -143,3 +144,9 @@ def test_get_version_info():
     info = get_version_info()
     assert info['version'] == stretch4_body.__version__
     assert info['git'] is None or info['editable']
+
+
+def test_describe_version():
+    assert describe_version(RELEASE) == '2026.11.1'
+    assert describe_version(INSTALLED) == '2026.12.14 (editable install, main @ aaa111)'
+    assert describe_version({**INSTALLED, 'git': None}) == '2026.12.14 (editable install)'
