@@ -20,7 +20,7 @@ Safe motions act as a final layer of defense. They intercept the pending command
 **Role:** Predefined, autonomous macro sequences.
 Routines handle complex, multi-step actions like homing (`routine_homing`), stowing the arm (`routine_stow`), or docking to the charger (`routine_blind_dock`). When a routine is active, it takes over control of the robot, rejecting motion commands from external clients until the routine finishes or is explicitly canceled.
 
-The stow routine raises the lift to clear the base, homes the wrist, and only then retracts the arm, folds in the wrist and lowers the lift. `sentry_self_collision` is paused while the wrist homes and active for the rest of the stow. If it stops a joint, the stow aborts and leaves the lift up. A gripper that is already homed isn't homed again, so it keeps hold of an object.
+The stow routine raises the lift to clear the base, homes the wrist, and only then retracts the arm, folds in the wrist and lowers the lift. `sentry_self_collision` is paused while the wrist homes and active for the rest of the stow. If the whole wrist is already at its stow position, it stays folded and isn't homed. If `sentry_self_collision` stops a joint, the stow aborts and leaves the lift up. A gripper that is already homed isn't homed again, so it keeps hold of an object.
 
 ---
 

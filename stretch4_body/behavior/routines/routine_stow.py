@@ -75,7 +75,9 @@ class RoutineRobotStow(routine.Routine):
                 self.logger.warning(f'Lift failed to reach final position when stowing. Expecting {pos_lift} but got {self.robot.lift.status["pos"]:.3f}')
                 return False
 
-        if 'end_of_arm' in self.robot.subsystems:
+        if self.robot.is_wrist_stowed():
+            self.logger.info('Wrist is already stowed, not homing it')
+        elif 'end_of_arm' in self.robot.subsystems:
             self.logger.info('--------- Homing Wrist ----')
             if not self._home_wrist(cmd_id):
                 self.logger.warning('Wrist failed to home when stowing, aborting.')

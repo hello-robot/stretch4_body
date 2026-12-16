@@ -57,6 +57,8 @@ class FakeSentryManager:
 class FakeRobot:
     """Stands in for RobotServer, with end of arm commands applied on the next control cycle"""
     is_stowed = RobotCore.is_stowed
+    is_wrist_stowed = RobotCore.is_wrist_stowed
+    get_subsystem = RobotCore.get_subsystem
 
     def __init__(self, lift=0.1, arm=0.3):
         self.log = []
@@ -65,6 +67,7 @@ class FakeRobot:
         self.collision_active = True
         self.runstopped = False
         self.homing_succeeds = True
+        self.eoa_homed = True
         self.homing_ends = True
         self.wrist_stows = True
         self.solver_runs = True
@@ -72,7 +75,8 @@ class FakeRobot:
         self.lift, self.arm = FakeJoint(self, 'lift', lift), FakeJoint(self, 'arm', arm)
         eoa_status = {j: {'pos': 1.0} for j in STOW if j not in ('lift', 'arm')}
         eoa_status.update(is_homing=False, homing_result={'count': 0, 'success': False})
-        self.eoa_loop = SimpleNamespace(status=eoa_status, is_valid=True, q_cmd=SimpleNamespace(put=self._eoa_cmd))
+        self.eoa_loop = SimpleNamespace(status=eoa_status, is_valid=True, is_homed=lambda: self.eoa_homed,
+                                        q_cmd=SimpleNamespace(put=self._eoa_cmd))
         self.subsystems = {'lift': self.lift, 'arm': self.arm, 'end_of_arm': self.eoa_loop}
         self.status = {'lift': self.lift.status, 'arm': self.arm.status, 'end_of_arm': eoa_status}
         self.sentry_manager = FakeSentryManager(self)
@@ -128,6 +132,20 @@ def test_high_lift_is_not_lowered_before_the_wrist_is_stowed():
     robot = FakeRobot(lift=0.9)
     assert RoutineRobotStow(robot).run('id')
     assert robot.log[0][:2] == ('lift', 0.9)
+
+
+@pytest.mark.parametrize('stowed_joints, eoa_homed, homes', [
+    (WRIST, True, False),      # The gripper isn't stowed, but the wrist is
+    (WRIST[:2], True, True),   # All of the wrist has to be stowed
+    (WRIST, False, True),      # Positions mean nothing until homed
+])
+def test_stowed_wrist_is_not_homed_again(stowed_joints, eoa_homed, homes):
+    robot = FakeRobot()
+    robot.eoa_homed = eoa_homed
+    for j in stowed_joints:
+        robot.eoa_loop.status[j]['pos'] = STOW[j]
+    assert RoutineRobotStow(robot).run('id')
+    assert robot.steps() == ['lift'] + ['home'] * homes + ['collision_on', 'arm', 'stow', 'lift']
 
 
 def test_already_stowed_does_nothing():

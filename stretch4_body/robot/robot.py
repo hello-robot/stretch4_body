@@ -191,7 +191,9 @@ class Robot(RobotCore):
                 self.logger.warning(f'Lift failed to reach {pos_prestow:.3f} when stowing, at {self.lift.status["pos"]:.3f}. Aborting.')
                 return False
 
-        if self.get_subsystem('end_of_arm') is not None:
+        if self.is_wrist_stowed():
+            self.logger.info('Wrist is already stowed, not homing it')
+        elif self.get_subsystem('end_of_arm') is not None:
             self.logger.info('--------- Homing Wrist ----')
             if not self.end_of_arm.home(skip_homed_tool=True):
                 self.logger.warning('Wrist failed to home when stowing, aborting.')
