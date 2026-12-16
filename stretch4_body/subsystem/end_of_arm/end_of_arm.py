@@ -438,7 +438,7 @@ class EndOfArm(FeetechSMChain):
                                             'success': success}
         return success
 
-    def _home_all_joints(self):
+    def _home_all_joints(self, skip_homed_tool:bool=False):
         self.logger.info(f'Homing {self.name}')
         self.status['is_homing'] = True
         success = True
@@ -458,7 +458,9 @@ class EndOfArm(FeetechSMChain):
         joints = ['wrist_yaw', 'wrist_roll', 'wrist_pitch']
 
         joints = [name for name in joints if name in self.motors] # Remove yaw/roll/pitch if they aren't in self.motors.
-        joints += [name for name in self.motors if name not in joints]
+        joints += [name for name in self.motors if name not in joints
+                   and self.motors[name].params.get('req_calibration', 1)
+                   and not (skip_homed_tool and self.motors[name].is_homed())]
 
         self.logger.info(f"Homing joints: {joints}")
         for joint_name in joints:
@@ -469,20 +471,23 @@ class EndOfArm(FeetechSMChain):
             if self.cancel_homing_event.is_set():
                 self.logger.error(f"Homing canceled during {joint_name} homing.")
                 success = False
-                break
+                break # Homing the next joint would clear the cancel
 
         self.status['is_homing'] = False
 
         return success
 
-    def home(self, wait_on_completion:bool=True) -> bool|None:
+    def home(self, wait_on_completion:bool=True, skip_homed_tool:bool=False) -> bool|None:
         """
         Homes the wrist joints. Warning: self-collision detection is usually disabled during homing! If you are implementing a new tool, be sure to update the homing parameters for the joints, so that your tool does not collide with the robot.
+
+        skip_homed_tool: don't home tool joints (eg. the gripper) that are already homed. A gripper that is holding
+            something would take the object for its hardstop and lose its calibration.
         """
         if wait_on_completion:
-            return self._record_homing_result(self._home_all_joints)
+            return self._record_homing_result(self._home_all_joints, skip_homed_tool)
 
-        thread = threading.Thread(target=self._record_homing_result, args=(self._home_all_joints,))
+        thread = threading.Thread(target=self._record_homing_result, args=(self._home_all_joints, skip_homed_tool))
 
         thread.start()
 
