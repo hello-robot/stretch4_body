@@ -86,8 +86,6 @@ def calibrate_intrinsics_and_extrinsics_not_interactive(loggin_level = logging.W
         REx_calibrate_extrinsics_lidars(interactive=False)
         
         _print_title("Finished Intrinsics and Extrinsics Calibration")
-
-        exit(0)
     except KeyboardInterrupt:
         logger.error("\nCalibration sequence aborted by user.")
         raise
