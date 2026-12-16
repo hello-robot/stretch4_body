@@ -1279,10 +1279,11 @@ class FeetechSMHello(Device):
         return int(p * 10)
 
     def current_to_effort_pct(self, i_mA):
-        return 100 * max(0.0, min(1.0, i_mA / self.params['eeprom_cfg']['overcurrent']))
+        # eeprom_cfg 'overcurrent' is in register ticks, so convert it to mA
+        return 100 * max(0.0, min(1.0, i_mA / self.ticks_to_current(self.params['eeprom_cfg']['overcurrent'])))
 
     def effort_pct_to_current(self, e_pct):
-        return min(1.0, e_pct / 100.0) * self.params['eeprom_cfg']['overcurrent']
+        return min(1.0, e_pct / 100.0) * self.ticks_to_current(self.params['eeprom_cfg']['overcurrent'])
 
     def world_rad_to_ticks(self, r):
         #Convert from joint frame to servo frame
