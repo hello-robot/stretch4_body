@@ -3,13 +3,14 @@ from stretch4_body.core.device import Device
 import time
 import stretch4_body.core.hello_utils as hello_utils
 from stretch4_body.robot.robot_core import RobotCore
-from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, StretchBodyServer
+from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, ADMIN_VERSION_INFO, StretchBodyServer
 from stretch4_body.behavior.safe_motions.safe_motion_manager import SafeMotionManager
 from stretch4_body.behavior.sentries.sentry_manager import SentryManager
 from stretch4_body.behavior.routines.routine_manager import RoutineManager
 from stretch4_body.subsystem.line_sensor.line_sensor_loop import LineSensorLoop
 from stretch4_body.subsystem.power_periph import PowerPeriphDefn
 from stretch4_body.utils.freeable_file_lock import FreeableFileLock
+from stretch4_body.utils.version_info import get_version_info
 
 import json
 import logging
@@ -33,6 +34,8 @@ class RobotServer(RobotCore):
     """
 
     def __init__(self):
+        # Read once, at startup: the install can be updated while this server keeps running the old code
+        self.version_info = get_version_info()
         RobotCore.__init__(self)
         # Extend RobotCore with additional RobotServer specific subsystems and behaviors
 
@@ -181,11 +184,14 @@ class RobotServer(RobotCore):
             message: The raw admin request, e.g. b"ping" or b"firmware_info".
 
         Returns:
-            The reply payload for a query (firmware_info returns JSON), the message itself
+            The reply payload for a query (firmware_info and version_info return JSON), the message itself
             for a handled command, or None when the message is not recognized.
         """
         if message == ADMIN_FIRMWARE_INFO:
             return json.dumps(self.get_firmware_info()).encode('utf-8')
+
+        if message == ADMIN_VERSION_INFO:
+            return json.dumps(self.version_info).encode('utf-8')
 
         if message == b"ping":
             print("RobotServer PING!")

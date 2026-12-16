@@ -14,20 +14,19 @@ import tarfile
 import zipfile
 from datetime import datetime
 import fcntl
-import json
 import psutil
 import shutil
 import threading
-from importlib.metadata import distribution
 from pathlib import Path
 
 
-from stretch4_body.core.client_server import StretchBodyServer
+from stretch4_body.core.client_server import StretchBodyClient, StretchBodyServer
 import stretch4_body.core.hello_utils as hu
 import stretch4_body.robot.robot_server as robot_server
 from stretch4_body.core.robot_params import RobotParams
 from stretch4_body.robot.robot_client import RobotClient
 from stretch4_body.utils.file_access_utils import is_user_in_group
+from stretch4_body.utils.version_info import get_version_info, is_same_version
 
 
 
@@ -487,52 +486,76 @@ def tail_log_file(log_file:str, n:int=50):
         except:
             pass
 
-def _is_editable() -> bool:
-    for name in ['hello-robot-stretch4-body', 'hello_robot_stretch4_body']:
-        try:
-            dist = distribution(name)
-            direct_url_text = dist.read_text('direct_url.json')
-            if direct_url_text:
-                data = json.loads(direct_url_text)
-                if data.get('dir_info', {}).get('editable', False):
-                    return True
-        except Exception:
-            pass
-    return False
+def print_version_info(info:dict):
+    """Prints a version_info.get_version_info() dict, indented under a heading."""
+    print(f"  stretch4_body version: {info['version']}{' (editable install)' if info['editable'] else ''}")
+    if info['git']:
+        print(f"  Active branch: {info['git']['branch']}")
+        print(f"  Commit hash: {info['git']['commit']}")
+        print(f"  Commit date: {info['git']['commit_date']}")
 
-def _get_git_info():
-    import stretch4_body
-    pkg_dir = os.path.dirname(os.path.abspath(stretch4_body.__file__))
-    repo_dir = os.path.dirname(pkg_dir)
+
+def print_versions():
+    """
+    Prints the installed version and the running server's, then whether they are the same. They
+    differ if the install was updated since the server started, or if another user started it
+    from their own install.
+    """
+    installed = get_version_info()
+    print("Installed:")
+    print_version_info(installed)
+
+    print("\nRunning server:")
+    if not is_user_in_group('users'):
+        print("  Unknown: this user is not a member of the 'users' group, so it can't connect to the server.")
+        return
+
+    # Not a RobotClient, which needs the robot's params and tool: this has to work on a broken install too
+    client = StretchBodyClient()
     try:
-        branch = subprocess.check_output(
-            ['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
-            cwd=repo_dir,
-            stderr=subprocess.DEVNULL
-        ).decode('utf-8').strip()
-        
-        commit_hash = subprocess.check_output(
-            ['git', 'rev-parse', 'HEAD'],
-            cwd=repo_dir,
-            stderr=subprocess.DEVNULL
-        ).decode('utf-8').strip()
-        
-        commit_date = subprocess.check_output(
-            ['git', 'log', '-1', '--format=%ci'],
-            cwd=repo_dir,
-            stderr=subprocess.DEVNULL
-        ).decode('utf-8').strip()
-        
-        return branch, commit_hash, commit_date
-    except Exception:
-        return None
+        if not client.startup(verbose=False, allow_different_user_connection=True):
+            print("  No server is running.")
+            return
+        running = client.get_version_info()
+        other_user = None if StretchBodyServer.is_server_owned_by_current_user() else StretchBodyServer.get_server_owning_user()
+    finally:
+        client.stop()
+
+    if running is None:
+        print("  Unknown: the server did not report its version. It likely predates version reporting.")
+    else:
+        print_version_info(running)
+    print()
+
+    if other_user:
+        print(f"{Fore.YELLOW}The running server was started by a different user ({other_user}), from that user's install.{Style.RESET_ALL}")
+
+    same = None if running is None else is_same_version(installed, running)
+    if same:
+        # An editable install is compared by commit, which says nothing about edits on top of it
+        caveat = " (uncommitted changes are not compared)" if installed['editable'] else ""
+        print(f"{Fore.GREEN}The running and installed versions are the same{caveat}.{Style.RESET_ALL}")
+        return
+
+    if same is None:
+        print(f"{Fore.YELLOW}Can't tell if the running and installed versions are the same.{Style.RESET_ALL}")
+    else:
+        print(f"{Fore.YELLOW + Style.BRIGHT}The running and installed versions are different.{Style.RESET_ALL}")
+
+    if other_user:
+        # --restart refuses to replace another user's server
+        print(f"To run your installed version, first stop {other_user}'s server with `stretch_body_server --kill` "
+              "(check with them first), then run `stretch_body_server --restart`.")
+    else:
+        print("Run `stretch_body_server --restart` to run the installed version.")
+
 
 def _parse_args():
 
     parser=argparse.ArgumentParser(description='Interact with the Stretch Body Server')
 
     group = parser.add_mutually_exclusive_group(required=False)
-    group.add_argument("--version", help="Show the version of stretch4_body", action="store_true")
+    group.add_argument("--version", help="Show the installed version of stretch4_body, and the version the running server is using", action="store_true")
     group.add_argument("--launch", help="Launch the server from CLI", action="store_true")
     
     group.add_argument("--ping", help="Ping a running server",action="store_true")
@@ -595,19 +618,7 @@ def main() -> int:
     args = _parse_args()
 
     if args.version:
-        import stretch4_body
-        editable = _is_editable()
-        if editable:
-            git_info = _get_git_info()
-            if git_info:
-                branch, commit_hash, commit_date = git_info
-                print(f"Active branch: {branch}")
-                print(f"Commit hash: {commit_hash}")
-                print(f"Commit date: {commit_date}")
-            else:
-                print(f"stretch4_body version: {stretch4_body.__version__}")
-        else:
-            print(f"stretch4_body version: {stretch4_body.__version__}")
+        print_versions()
         return 0
 
     if args.export is not None:

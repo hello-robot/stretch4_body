@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -20,6 +21,9 @@ PORT_STATUS = f"{SERVER_ZMQ_SOCKET_DIR}/port_status"
 # Admin query answered with a JSON map of the server's board firmware. Servers that
 # predate it echo the request back unchanged.
 ADMIN_FIRMWARE_INFO = b"firmware_info"
+# Admin query answered with the JSON version_info.get_version_info() of the running server.
+# Servers that predate it echo the request back unchanged.
+ADMIN_VERSION_INFO = b"version_info"
 LEASE_TIMEOUT = 1.1 # Writers at >=1hz (0.909hz actually) keep control
 
 
@@ -273,6 +277,34 @@ class StretchBodyClient:
     def free_up_control(self):
         ack = self._do_send_recv_admin_str(b"free_up_control", timeout=3.0)
         self._server_connected = (ack == b"free_up_control")
+
+    @require_connection
+    def get_version_info(self, timeout: float = 3.0) -> dict | None:
+        """
+        Ask the server which stretch4_body it is running.
+
+        This can differ from the installed one, which may have been updated since the
+        server started.
+
+        Args:
+            timeout: Seconds to wait for the server's reply.
+
+        Returns:
+            The server's version_info.get_version_info(), or None if it did not answer or
+            predates this query.
+        """
+        reply = self._do_send_recv_admin_str(ADMIN_VERSION_INFO, timeout=timeout)
+        if reply is None:
+            # A REQ socket that missed its reply can't send again; reconnect it
+            self._connect_admin_socket()
+            return None
+        if reply == ADMIN_VERSION_INFO:
+            return None  # Older server: echoed the unknown request back
+        try:
+            return json.loads(reply.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.logger.warning('Server sent an unreadable version_info reply.')
+            return None
     
     def client_id(self): 
         pid = os.getpid()
