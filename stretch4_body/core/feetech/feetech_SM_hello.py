@@ -124,6 +124,7 @@ class FeetechSMHello(Device):
             self.dist_to_min_max = None  # track dist to min,max limits
             self.vel_brake_zone_thresh = 0.2  # initial/minimum brake zone thresh value
             self._prev_set_vel_ts = None
+            self._track_turns = False  # See _update_turns()
             self.a_des = None  # Last acceleration sent to the servo, used to compute the braking distance
             self._is_moving = False
 
@@ -319,6 +320,8 @@ class FeetechSMHello(Device):
             if not self.status['torque_enabled']:
                 self.enable_torque()
             self.motor.enable_pos()
+            if self.in_vel_mode and not self._refresh_pos_ticks():
+                return
             self.set_motion_params(force=True)
             self.in_vel_mode = False
         except (termios.error, FeetechCommError):
@@ -335,6 +338,7 @@ class FeetechSMHello(Device):
                 self.enable_torque()
             self.motor.enable_pwm()
             self.in_vel_mode = False
+            self._track_turns = False  # Homing finds the zero again
         except (termios.error, FeetechCommError):
             self.logger.warning('FeetechSMHello communication error during enable_pwm on %s: ' % self.name)
             self.comm_errors.add_error(rx=False, gsr=False)
@@ -349,12 +353,46 @@ class FeetechSMHello(Device):
             if not self.status['torque_enabled']:
                 self.enable_torque()
             self.motor.enable_vel()
+            self._track_turns = True
         except (termios.error, FeetechCommError):
             self.in_vel_mode = False
             self.logger.warning('FeetechSMHello communication error during enable_vel on %s: ' % self.name)
             self.comm_errors.add_error(rx=False, gsr=False)
             if self.bubble_up_comm_exception:
                 raise FeetechCommError
+
+    def _update_turns(self, x):
+        """
+        Velocity mode switches the encoder from multi-turn to single-turn, as PWM mode does during homing.
+        The position then jumps by whole turns when entering velocity mode, and each time it passes the end of a turn.
+        Shift the homing offset by the same amount so the joint position stays correct.
+        """
+        if not self._track_turns:
+            return
+        ticks_per_turn = 4096 / self.params['eeprom_cfg']['angular_resolution']
+        shift = int(round((x - self.status['pos_ticks']) / ticks_per_turn) * ticks_per_turn)
+        if shift:
+            self.home_pos_offset += shift
+            if self.status['pos_calibrated']:
+                self.range_t = [t + shift for t in self.range_t]
+                self.motor.set_hello_robot_pos_offset(self.home_pos_offset)  # SRAM, read back if the server restarts
+        self._track_turns = self.in_vel_mode  # One last check after leaving velocity mode
+
+    def _refresh_pos_ticks(self):
+        """
+        Read the position when leaving velocity mode. The last status may be from before a jump, and a position command
+        based on it would move the joint by a whole turn of the servo. Returns False, with torque off, if it can't be read.
+        """
+        for _ in range(3):
+            x = self.motor.get_pos()
+            if self.motor.last_comm_success and x is not None:
+                self._update_turns(x)
+                self.status['pos_ticks'] = x
+                self.status['pos'] = self.ticks_to_world_rad(float(x))
+                return True
+        self.logger.error(f'Not able to read the position of {self.name} when leaving velocity mode. Disabling torque')
+        self.disable_torque()
+        return False
 
     def enable_torque(self):
         if not self.hw_valid:
@@ -573,6 +611,7 @@ class FeetechSMHello(Device):
 
         if pos_valid:
             self.ts_last_comm_success = ts
+            self._update_turns(x)
             self.status['pos_ticks'] = x
             self.status['pos'] = self.ticks_to_world_rad(float(x))
         if vel_valid:
@@ -684,6 +723,8 @@ class FeetechSMHello(Device):
 
         if self.in_vel_mode or not self.status['torque_enabled']:
             self.enable_pos()
+            if self.in_vel_mode:  # Failed to leave velocity mode
+                return False
 
         if not self.is_direct:
             x_ticks = self.status['pos_ticks']
@@ -839,6 +880,8 @@ class FeetechSMHello(Device):
 
         if self.in_vel_mode or not self.status['torque_enabled']:
             self.enable_pos()
+            if self.in_vel_mode:  # Failed to leave velocity mode
+                return
         # print('Motion Params',v_des,a_des)
         self.set_motion_params(v_des, a_des)
         old_x_des = x_des
@@ -873,6 +916,8 @@ class FeetechSMHello(Device):
             return
         if self.in_vel_mode or not self.status['torque_enabled']:
             self.enable_pos()
+            if self.in_vel_mode:  # Failed to leave velocity mode
+                return
         try:
             if abs(x_des) > 0.00002:  # Avoid drift
                 if not self.is_direct:
