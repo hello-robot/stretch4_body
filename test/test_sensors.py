@@ -348,7 +348,7 @@ def test_imu_over_ros_has_gravity_removed_again():
                               orientation=LEVEL_OPTICAL_ORIENTATION)
     spec = StreamSpec("imu_gripper", use_ros=True)
     payload = PayloadBuilder().build(spec, {"ros:gripper_imu": None}, 0.0, {}, {"ros:gripper_imu": [Sample(1.0, reading)]})
-    assert decode_payload(payload, True, {}).linear_acceleration == pytest.approx([0.0, -1.0, 0.0], abs=1e-6)
+    assert decode_payload(True, payload, {}).linear_acceleration == pytest.approx([0.0, -1.0, 0.0], abs=1e-6)
 
 
 def test_rgbd_needs_a_lidar(client):

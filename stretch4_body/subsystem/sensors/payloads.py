@@ -196,7 +196,7 @@ def compress_for_network(payload: dict) -> dict:
     return compressed
 
 
-def decode_payload(payload: dict, is_rotate: bool, decoded: dict[int, np.ndarray]) -> Any:
+def decode_payload(is_rotate: bool, payload: dict, decoded: dict[int, np.ndarray]) -> Any:
     """The frame a payload describes. `decoded` caches images between the streams of one set, so a camera
     used by both its image and RGB-D streams is only decompressed once."""
     kind = payload["kind"]
