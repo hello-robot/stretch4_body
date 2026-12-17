@@ -398,6 +398,7 @@ class FeetechSMHello(Device):
         if not self.hw_valid:
             return
         self.motor.enable_torque()
+        self._clear_goal_vel()  # Again once torque is back: the servo can resume its old speed otherwise, even with a goal of 0
         self.status['torque_enabled'] = True
 
     def disable_torque(self):
@@ -408,7 +409,8 @@ class FeetechSMHello(Device):
         self.status['torque_enabled'] = False
 
     def _clear_goal_vel(self):
-        """In velocity mode, set the goal velocity to 0 so the joint does not resume its old speed when torque comes back."""
+        """In velocity mode, set the goal velocity to 0 so the joint does not resume its old speed when torque comes back.
+        Sending it before turning torque off is not enough: send it again right after turning torque on."""
         if self.in_vel_mode:
             self.motor.set_vel(0)
 
@@ -679,10 +681,14 @@ class FeetechSMHello(Device):
 
     def quick_stop(self) -> None:
         """
-        Toggle torque to stop motion by briefly cycling motor torque off and on.
+        Stop motion now.
+
+        In velocity mode, set the goal velocity to 0: the joint slows down at the current acceleration.
+        Cycling torque there can make the servo resume its old speed once torque is back, even with a goal of 0.
+        In position mode, briefly cycle motor torque off and on, which cancels the move.
 
         Warning:
-            Unsuitable for streaming control or holding load, as de-energizing
+            In position mode, unsuitable for streaming control or holding load, as de-energizing
             coils allows the joint to slip under gravity or external force.
 
         Returns:
@@ -691,9 +697,11 @@ class FeetechSMHello(Device):
         if not self.hw_valid:
             return
         try:
-            self._clear_goal_vel()
-            self.motor.disable_torque()
-            self.motor.enable_torque()
+            if self.in_vel_mode:
+                self.motor.set_vel(0)
+            else:
+                self.motor.disable_torque()
+                self.motor.enable_torque()
             self._is_moving = False
         except (termios.error, FeetechCommError):
             self.logger.warning('FeetechSMHello communication error during quick_stop on %s: ' % self.name)
