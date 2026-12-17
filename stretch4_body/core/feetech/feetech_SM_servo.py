@@ -830,7 +830,7 @@ class FeetechSMServo():
              v=abs(v)^0b1000000000000000
         self.write_reg(SMS_GOAL_VEL, v)
     def set_vel(self,v):
-        v=min(32767,max(-32767,v))
+        self.set_goal_vel(v)
     def set_profile_velocity(self, v):
         self.set_goal_vel(v)
     # ###############################################
