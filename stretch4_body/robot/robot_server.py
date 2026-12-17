@@ -9,6 +9,7 @@ from stretch4_body.behavior.sentries.sentry_manager import SentryManager
 from stretch4_body.behavior.routines.routine_manager import RoutineManager
 from stretch4_body.subsystem.line_sensor.line_sensor_loop import LineSensorLoop
 from stretch4_body.subsystem.power_periph import PowerPeriphDefn
+from stretch4_body.subsystem.sensors.sensor_server import SensorServerProcess
 from stretch4_body.utils.freeable_file_lock import FreeableFileLock
 
 import json
@@ -60,6 +61,9 @@ class RobotServer(RobotCore):
         self.server = StretchBodyServer(
             enable_network_access=self.params['server'].get('enable_network_access', None))
 
+        # Needs the sockets that self.server opens, so it is started after it
+        self.sensor_process = SensorServerProcess(self.server.enable_network_access)
+
         self.do_exit = False
         self.reinit_requested = False # Set to restart the server in place, eg. to load a new tool. See SentryToolSwap
         self.state = LOOP_STATE_INVALID
@@ -101,6 +105,7 @@ class RobotServer(RobotCore):
             self.routine_manager.startup() and
             self.safe_motion_manager.startup() and
             self.server.startup()):
+            self.sensor_process.start()
             self.logger.info("RobotServer started successfully.")
             self.state = LOOP_STATE_RUNNING
             self._turn_off_eyes_if_animations_disabled()
@@ -329,6 +334,13 @@ class RobotServer(RobotCore):
                 except psutil.NoSuchProcess:
                     pass
 
+            # Sensors
+            if self.sensor_process.pid is not None:
+                try:
+                    self.psutil_processes['sensors'] = psutil.Process(self.sensor_process.pid)
+                except psutil.NoSuchProcess:
+                    pass
+
             # Self Collision Loop
    
             # Located in sentry_manager -> sentries['self_collision_loop']
@@ -463,6 +475,8 @@ Use `stretch_status --rate 10` to view the status of the robot.
         RobotCore.stop(self)
         if hasattr(self, 'server') and hasattr(self.server, 'stop'):
             self.server.stop()
+        # Last, since closing the sensors can take a few seconds and the robot should not wait for it
+        self.sensor_process.stop()
 
 
 

@@ -17,6 +17,7 @@ from stretch4_body.subsystem.end_of_arm.end_of_arm import GripperHandedness, get
 from stretch4_body.subsystem.line_sensor import calibration
 from stretch4_body.subsystem.omnibase import OmnibaseStatus
 from stretch4_body.subsystem.power_periph import PowerPeriphStatus
+from stretch4_body.subsystem.sensors.sensor_client import SensorClient
 
 if TYPE_CHECKING:
     from stretch4_body.utils.tool_metadata import ToolMetadata
@@ -94,6 +95,10 @@ class RobotClient(SubsystemClient):
 
         self.subsystems['routines']=self.routines=RoutinesClient(parent=self)
 
+        # Not in self.subsystems, since it does not talk to the Stretch Body Server like they do.
+        # Nothing is opened until a stream is read.
+        self.sensors = SensorClient(ip_address=ip_address)
+
         # Note, self.status isn't a deepcopy, so it will automaticaly
         # update on pull_status of the subsystems
         for k in self.subsystems:
@@ -112,8 +117,14 @@ class RobotClient(SubsystemClient):
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        self.sensors.stop()
         if self.is_server_active():
             self.stop()
+
+    def stop(self):
+        if hasattr(self, 'sensors'):  # __del__ calls this even if __init__ failed
+            self.sensors.stop()
+        SubsystemClient.stop(self)
 
     @require_connection
     def get_firmware_info(self, timeout: float = 3.0) -> dict[str, dict] | None:

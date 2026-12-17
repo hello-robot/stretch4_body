@@ -16,6 +16,8 @@ SERVER_ZMQ_SOCKET_DIR = "/tmp/stretch_zmq"
 PORT_ADMIN = f"{SERVER_ZMQ_SOCKET_DIR}/port_admin"
 PORT_COMMAND = f"{SERVER_ZMQ_SOCKET_DIR}/port_command"
 PORT_STATUS = f"{SERVER_ZMQ_SOCKET_DIR}/port_status"
+PORT_SENSORS = f"{SERVER_ZMQ_SOCKET_DIR}/port_sensors"
+TCP_PORT_SENSORS = 23117
 
 # Admin query answered with a JSON map of the server's board firmware. Servers that
 # predate it echo the request back unchanged.
@@ -37,6 +39,24 @@ def require_connection(function):
 
         return function(self, *args, **kwargs)
     return wrapper_function
+
+
+def connect_status_socket(context, ip_address=None, latest_only=True):
+    """
+    Opens a subscription to the status messages of the Stretch Body Server on this machine, or on
+    the robot at `ip_address`. Any number of sockets can subscribe, each getting every message.
+    With `latest_only`, a message replaces the previous one if that was not read yet.
+    """
+    socket_status = context.socket(zmq.SUB)
+    if latest_only:
+        socket_status.setsockopt(zmq.CONFLATE, 1) # Only read latest message
+    socket_status.setsockopt(zmq.SUBSCRIBE, b"") # Subscribe to all topics
+    socket_status.setsockopt(zmq.LINGER, 0) # the purpose of this is to exit without hang when the server socket died, otherwise `socket.close()` waits for all queued commands to go out
+    if ip_address is not None:
+        socket_status.connect(f"tcp://{ip_address}:23116")
+    else:
+        socket_status.connect(f"ipc://{PORT_STATUS}")
+    return socket_status
 
 
 class StretchBodyServer:
@@ -111,9 +131,9 @@ class StretchBodyServer:
             if bind_host is None:
                 self.logger.info("Stretch Body Server network access is disabled (local IPC only). Set robot.server.enable_network_access to '*' or an IP address of this machine to allow remote clients.")
             elif bind_host == '*':
-                self.logger.warning('Stretch Body Server network access is ENABLED on ALL interfaces (TCP ports 23114-23116). Any host that can reach this machine can command the robot.')
+                self.logger.warning('Stretch Body Server network access is ENABLED on ALL interfaces (TCP ports 23114-23117). Any host that can reach this machine can command the robot.')
             else:
-                self.logger.warning(f'Stretch Body Server network access is ENABLED on {bind_host} (TCP ports 23114-23116). Any host that can reach that address can command the robot.')
+                self.logger.warning(f'Stretch Body Server network access is ENABLED on {bind_host} (TCP ports 23114-23117). Any host that can reach that address can command the robot.')
 
             return True
         except (zmq.ZMQError, RuntimeError) as z:
@@ -383,7 +403,7 @@ class StretchBodyClient:
                 self.logger.error(f"""
 ===============================================
 
-StretchBodyClient: Not able to connect to the Stretch Body Server at {self.ip_address} (TCP ports 23114-23116).
+StretchBodyClient: Not able to connect to the Stretch Body Server at {self.ip_address} (TCP ports 23114-23117).
 StretchBodyClient: Check that the server is running on that robot (stretch_body_server --launch).
 StretchBodyClient: Network access is disabled on the server by default.
 StretchBodyClient: {self._remote_user_params_location()}, set:
@@ -437,14 +457,7 @@ StretchBodyClient: You can run `stretch_body_server --kill` to forcefully end th
             self.socket_cmd.connect(f"ipc://{PORT_COMMAND}")
 
         # Start status SUB connection
-        self.socket_status = self.context.socket(zmq.SUB)
-        self.socket_status.setsockopt(zmq.CONFLATE, 1) # Only read latest message
-        self.socket_status.setsockopt(zmq.SUBSCRIBE, b"") # Subscribe to all topics
-        self.socket_status.setsockopt(zmq.LINGER, 0) # the purpose of this is to exit without hang when the server socket died, otherwise `socket.close()` waits for all queued commands to go out
-        if self.ip_address is not None:
-            self.socket_status.connect(f"tcp://{self.ip_address}:23116")
-        else:
-            self.socket_status.connect(f"ipc://{PORT_STATUS}")
+        self.socket_status = connect_status_socket(self.context, self.ip_address)
 
         return True
 
