@@ -54,12 +54,24 @@ class SubsystemClient(Device):
         if self.parent is None:
             if not self.client.startup(verbose=verbose, allow_different_user_connection=allow_different_user_connection, block_timeout_s=block_timeout_s):
                 return False
+            if not self._on_client_connected():
+                self.client.stop()
+                return False
         self.is_valid=True
         for k in self.subsystems:
             self.is_valid=self.is_valid and self.subsystems[k].startup()
         if self.is_valid and self.parent is None:
             self.pull_status(blocking=True) #must populate initial dict
         return self.is_valid
+
+    def _on_client_connected(self) -> bool:
+        """
+        Hook run on the connection owner after the client connects, before subsystems start.
+
+        Returns:
+            True to continue startup, False to abort and disconnect.
+        """
+        return True
 
     def stop(self):
         """`stop()` disconnects the client from the Stretch Body Server. If you are trying to stop robot motion, use `hard_stop()` or `set_velocity(0)`, instead of `stop()`. """
