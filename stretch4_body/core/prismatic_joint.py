@@ -3,6 +3,7 @@ from typing import TypedDict
 
 from stretch4_body.core.stepper import Stepper, StepperStatus
 from stretch4_body.core.device import Device
+from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
 
 import stretch4_body.core.hello_utils as hu
 import time
@@ -192,7 +193,7 @@ class PrismaticJoint(Device):
     def set_guarded_contact_sensitivity(self, mode_name=None):
         if self.motor.hw_valid and int(str(self.motor.board_info['protocol_version'])[1:]) < 8:
             raise NotImplementedError('This method not supported for firmware on protocol {0}.'.format(self.motor.board_info['protocol_version']))
-        mode_name = mode_name or 'medium_strength'
+        mode_name = resolve_guarded_contact_name(mode_name, self.logger)
         if mode_name == 'off':
             self.disable_guarded_mode()
             return
