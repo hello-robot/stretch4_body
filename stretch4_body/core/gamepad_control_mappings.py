@@ -81,7 +81,7 @@ class ControlMapping(Enum):
             description = "To move the robot, first point the gripper toward the object you wish to manipulate with the Right Stick\nand then move forward with the Left Stick to go toward it."
             rows = [
                 ("Left Stick", "Move toward object"),
-                ("Right Stick", "Point to object"),
+                ("Right Stick", "Point to object, base may help"),
                 ("D-Pad Up / Down", "Lift"),
                 ("D-Pad Left / Right", "Wrist Roll"),
                 ("A / B Buttons", "Close / Open Gripper"),
@@ -389,8 +389,10 @@ class ControlMapping(Enum):
         # Request the fastest of lift/arm. The flying gripper slows it down so that no joint exceeds its JOINT_SPACE speed.
         speed_limits = flying_gripper.commands.velocity_limits()
         v_vel = StretchJointVelocities()
+        wrist_turn_share = 1.0 # The base does the rest of a turn near the limits of the wrist's yaw joint
         if not right_trigger_pulled:
-            v_vel = flying_gripper.translation_velocities(v_desired * max(speed_limits.lift, speed_limits.arm))
+            v_vel, wrist_turn_share = flying_gripper.teleop_velocities(
+                v_desired * max(speed_limits.lift, speed_limits.arm), turn=rot_change[0])
 
         if do_nullspace_motion:
             v_ns = flying_gripper.move_base(*(base_input * speed_limits.base_x)).to_numpy()
@@ -404,7 +406,7 @@ class ControlMapping(Enum):
 
             # Wrist rotation steps the same as JOINT_SPACE mode, on top of the IK's yaw compensation
             # Yaw
-            yaw_cmd_rad = v_vel.wrist_yaw * WRIST_LOOKAHEAD_S + np.radians(gamepad_teleop.wrist_yaw_command.dx_deg * rot_change[0])
+            yaw_cmd_rad = v_vel.wrist_yaw * WRIST_LOOKAHEAD_S + np.radians(gamepad_teleop.wrist_yaw_command.dx_deg * rot_change[0] * wrist_turn_share)
             if abs(yaw_cmd_rad) > 0:
                 yaw_vel = None if rot_change[0] != 0 else abs(v_vel.wrist_yaw)
                 gamepad_teleop.wrist_yaw_command._move(
