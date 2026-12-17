@@ -9,6 +9,7 @@ import cv2
 
 from stretch4_body.subsystem.cameras.models.camera_calibration import RGBCameraCalibration
 from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
+from stretch4_body.subsystem.cameras.adapters.sensor_client_camera_adapter import is_sensor_server_running
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 from stretch4_body.subsystem.cameras import (
     stream_gripper_camera,
@@ -192,9 +193,45 @@ def create_rgbd_frame(camera_type:RGBCameras, frame:ImageFrame, pts_base:np.ndar
         depth_image=projection.depth_image,
     )
 
+def _stream_rgbd_from_sensor_client(camera_types: list[RGBCameras], use_left_lidar: bool, use_right_lidar: bool, is_rotate: bool) -> Generator[list[RGBDFrame], None, None]:
+    """Frames from the Stretch Body Server, which match each other and the lidars in time."""
+    from stretch4_body.subsystem.sensors import SensorClient
+    from stretch4_body.subsystem.sensors.sync import system_clock_offset
+
+    def convert(camera_type: RGBCameras, frame) -> RGBDFrame:
+        image = frame.image_frame
+        # The other camera functions use monotonic timestamps.
+        image_frame = ImageFrame(
+            timestamp=image.timestamp - system_clock_offset(), frame_number=image.frame_number, image=image.image)
+        image_frame.image_raw = image.image_raw
+        return RGBDFrame(
+            timestamp=image_frame.timestamp,
+            image_frame=image_frame,
+            camera_type=camera_type,
+            pointcloud=frame.pointcloud,
+            pointcloud_base=frame.pointcloud_base,
+            pointcloud_colors=frame.pointcloud_colors,
+            depth_image=frame.depth_image,
+        )
+
+    with SensorClient() as sensors:
+        streams = [
+            getattr(sensors, camera_type.base.name.replace("head_", "rgbd_"))(
+                use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, is_rotate=is_rotate)
+            for camera_type in camera_types
+        ]
+        for frames in zip(*streams):
+            yield [convert(camera_type, frame.data) for camera_type, frame in zip(camera_types, frames)]
+
+
 def stream_rgbd(camera_type: RGBCameras, use_left_lidar:bool=True, use_right_lidar:bool=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False, is_rotate:bool=True,) -> Generator[RGBDFrame, None, None]:
     if camera_type.is_synced_camera_type():
         raise RuntimeError(f"{camera_type} is a synced camera, use stream_rgbd_synced()")
+
+    if not use_ros_for_lidars and not use_ros_for_cameras and is_sensor_server_running():
+        for frames in _stream_rgbd_from_sensor_client([camera_type], use_left_lidar, use_right_lidar, is_rotate):
+            yield frames[0]
+        return
 
     def _lidar_camera_stream():
         lidar_stream = get_lidar_stream(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_lidars=use_ros_for_lidars)
@@ -259,6 +296,14 @@ def stream_rgbd_synced(camera_type: RGBCameras, use_left_lidar:bool=True, use_ri
     
     if not camera_type.is_synced_camera_type():
         raise RuntimeError(f"{camera_type} is not a synced camera, use stream_rgbd()")
+
+    if not use_ros_for_lidars and not use_ros_for_cameras and is_sensor_server_running():
+        camera_types = [RGBCameras.left(), RGBCameras.right()]
+        if camera_type.base == RGBCameras.synced_left_right_center():
+            camera_types.append(RGBCameras.center())
+        for frames in _stream_rgbd_from_sensor_client(camera_types, use_left_lidar, use_right_lidar, is_rotate):
+            yield SyncedRGBDFrame(frames[0].timestamp, *frames)
+        return
     
     def _lidar_camera_stream():
         lidar_stream = get_lidar_stream(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_lidars=use_ros_for_lidars)
