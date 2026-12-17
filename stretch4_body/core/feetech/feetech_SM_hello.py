@@ -763,22 +763,26 @@ class FeetechSMHello(Device):
                 if self.params['enable_torque_after_runstop']:
                     self.enable_torque()
         self.was_runstopped=is_runstopped
+        self._step_vel_watchdog()
+
+    def _step_vel_watchdog(self):
+        """
+        Stop and hold position if in velocity mode without a set_velocity() command for 1s, eg. if the client died.
+        The servo would otherwise keep turning at the last commanded velocity.
+        """
+        if not self.in_vel_mode or self._prev_set_vel_ts is None or time.time() - self._prev_set_vel_ts < 1.0:
+            return
+        self._is_moving = True  # hold_position() does nothing for a joint it believes is stopped
+        if self.hold_position():  # Tried again on the next step if it fails
+            self._prev_set_vel_ts = None
+            self.status['watchdog_errors'] = self.status['watchdog_errors'] + 1
+            self.logger.warning(f'Watchdog error during Velocity control for {self.name}. Holding position')
 
     def pause_sentry(self):
         self.sentry_paused = True
 
     def unpause_sentry(self):
         self.sentry_paused = False
-
-        if self.in_vel_mode:
-            #Watchdog on velocity control
-            # disable if a set_velocity() command is not passed above 1s
-            if self._prev_set_vel_ts:
-                if time.time() - self._prev_set_vel_ts >= 1:
-                    self.disable_torque()
-                    self._prev_set_vel_ts = None
-                    self.logger.warning(f'Watchdog error during Velocity control for {self.name}. Disabling torque')
-                    self.status['watchdog_errors'] = self.status['watchdog_errors'] + 1
 
     # ############## Position Control  #####################################
 
