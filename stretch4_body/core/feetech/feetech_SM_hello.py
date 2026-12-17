@@ -379,15 +379,18 @@ class FeetechSMHello(Device):
             # If the user intentionally sent 0, this is altered to mean "hold position" in move_to(). If it gets sent to this method though, 0 will default to the servo's "unlimited" vel profile.
             self.motor.set_profile_velocity(max(1, abs(self.world_rad_to_ticks_per_sec(v_des))))
 
-            a_des = abs(a_des) if a_des is not None else self.params['motion']['default']['accel']
-            a_des = min(self.params['motion']['max']['accel'], a_des)
-            self.motor.set_profile_acceleration(max(1, abs(self.world_rad_to_ticks_per_sec_sec(a_des))))
-            self.a_des = a_des
+            self._set_motion_accel(a_des)
         except (termios.error, FeetechCommError):
             self.logger.warning('FeetechSMHello communication error during set_motion_params on: %s' % self.name)
             self.comm_errors.add_error(rx=False, gsr=False)
             if self.bubble_up_comm_exception:
                 raise FeetechCommError
+
+    def _set_motion_accel(self, a_des=None):
+        a_des = abs(a_des) if a_des is not None else self.params['motion']['default']['accel']
+        a_des = min(self.params['motion']['max']['accel'], a_des)
+        self.motor.set_profile_acceleration(max(1, abs(self.world_rad_to_ticks_per_sec_sec(a_des))))
+        self.a_des = a_des
 
     # ############## Utility #####################################
 
@@ -980,7 +983,8 @@ class FeetechSMHello(Device):
 
         for i in range(nretry):
             try:
-                self.set_motion_params(a_des=a_des)
+                # Only the acceleration: set_motion_params would also write the default speed to the goal velocity register
+                self._set_motion_accel(a_des)
                 v_des = self.get_safe_velocity(v_des)
                 t_des = self.world_rad_to_ticks_per_sec(v_des)
                 self.motor.set_vel(t_des)
