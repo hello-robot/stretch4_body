@@ -64,10 +64,10 @@ SE4_wrist_yaw_DW4={
     },
     'motion': {
         # Predefined motion profiles (vel: rad/s, accel: rad/s^2)
-        'default': {'accel': 7.0, 'vel': 7.0},
-        'fast': {'accel': 9.0, 'vel': 9.0},
-        'max': {'accel': 12.0, 'vel': 12.0},
-        'slow': {'accel': 4.0, 'vel': 4.0},
+        'default': {'vel': 1.4, 'accel': 7.0},
+        'fast': {'vel': 1.6, 'accel': 9.0},
+        'max': {'vel': 1.8, 'accel': 12.0},
+        'slow': {'vel': 1.0, 'accel': 4.0},
         'vel_brakezone_factor': 1,
         'vel_is_moving_thresh': 0.01
     },
@@ -78,7 +78,7 @@ SE4_wrist_yaw_DW4={
         'usb_name': '/dev/hello-feetech-wrist',
         'retry_on_comm_failure': 1,
         'baud': 1000000,
-        'range_pad_deg': [ 0.0, 0.0 ],
+        'range_pad_deg': [1.0, 1.0],
         'range_deg': [-65, 245],
         'homing_offset_bias_t': -133,
         'homing_to_neg_limit': 1,
@@ -373,10 +373,10 @@ SE4_wrist_pitch_DW4={
     },
     'motion': {
         # Predefined motion profiles (vel: rad/s, accel: rad/s^2)
-        'default': {'accel': 7.0, 'vel': 7.0},
-        'fast': {'accel': 9.0, 'vel': 9.0},
-        'max': {'accel': 12.0, 'vel': 12.0},
-        'slow': {'accel': 4.0, 'vel': 4.0},
+        'default': {'vel': 1.4, 'accel': 7.0},
+        'fast': {'vel': 1.6, 'accel': 9.0},
+        'max': {'vel': 1.8, 'accel': 12.0},
+        'slow': {'vel': 1.0, 'accel': 4.0},
         'vel_brakezone_factor': 1,
         'vel_is_moving_thresh': 0.01
     },
@@ -428,10 +428,10 @@ SE4_wrist_roll_DW4={
     },
     'motion': {
         # Predefined motion profiles (vel: rad/s, accel: rad/s^2)
-        'default': {'accel': 7.0, 'vel': 7.0},
-        'fast': {'accel': 9.0, 'vel': 9.0},
-        'max': {'accel': 12.0, 'vel': 12.0},
-        'slow': {'accel': 4.0, 'vel': 4.0},
+        'default': {'vel': 1.4, 'accel': 7.0},
+        'fast': {'vel': 1.6, 'accel': 9.0},
+        'max': {'vel': 1.8, 'accel': 12.0},
+        'slow': {'vel': 1.0, 'accel': 4.0},
         'vel_brakezone_factor': 1,
         'vel_is_moving_thresh': 0.01
     },
