@@ -264,6 +264,7 @@ UPDATE_TOOLS = {
     'python_packages': 'stretch_update_python_packages',
     'ros_workspace':   'stretch_update_ros_workspace',
     'services':        'stretch_update_services',
+    'system':          'stretch_install_system',
     'firmware':        'stretch_update_firmware',
 }
 UPDATE_CHECK_TIMEOUT_S = 300
@@ -281,7 +282,7 @@ CORE_PIP = ('hello-robot-stretch4-body', 'hello-robot-stretch4-urdf')
 
 def run_update_check(name: str) -> tuple[dict | None, str | None]:
     """
-    Run one stretch_update_* tool with --check --json.
+    Run one stretch_update_* tool, or stretch_install_system, with --check --json.
 
     Args:
         name: Key of UPDATE_TOOLS, e.g. 'firmware'.
@@ -309,7 +310,7 @@ def run_update_check(name: str) -> tuple[dict | None, str | None]:
 
 def run_update_checks(names: list[str]) -> dict[str, tuple[dict | None, str | None]]:
     """
-    Run several stretch_update_* checks concurrently.
+    Run several checks concurrently.
 
     Args:
         names: Keys of UPDATE_TOOLS.
@@ -518,7 +519,7 @@ def check_available_updates(checks: dict[str, tuple[dict | None, str | None]]) -
     """
     Summarize the updates found by every stretch_update_* tool, one line each, shown with or
     without --verbose so it is plain that all of them ran. Python packages and the ROS 2
-    workspace list their updates here; firmware and services are detailed in their own sections.
+    workspace list their updates here; firmware, services and the system setup are detailed in their own sections.
 
     Args:
         checks: Results of run_update_checks() for every key of UPDATE_TOOLS.
@@ -542,7 +543,7 @@ def check_available_updates(checks: dict[str, tuple[dict | None, str | None]]) -
             print_status(f'{label} up to date')
         for warning in result['warnings']:
             print_warn(f'{label}: {warning}')
-    for name, label in (('firmware', 'Firmware'), ('services', 'Services')):
+    for name, label in (('firmware', 'Firmware'), ('services', 'Services'), ('system', 'System Setup')):
         result, _ = checks[name]
         if result is None:
             print_warn(f'{label}: could not be checked (see the {label} section)')
@@ -634,6 +635,30 @@ def check_services(checks: dict[str, tuple[dict | None, str | None]] | None = No
     return passed
 
 
+def check_system_setup(checks: dict[str, tuple[dict | None, str | None]] | None = None,
+                       groups: tuple[str, ...] | None = None) -> bool | None:
+    """
+    Report the computer's setup (network settings, firewall, lidar data, disk space), via stretch_install_system.
+
+    Args:
+        checks: Results of run_update_checks() that include 'system', or None to run the check here.
+        groups: Only report these groups of items, or None for all.
+
+    Returns:
+        None if the check couldn't run, else False if there is a problem. Settings that
+        stretch_install_system can repair only warn.
+    """
+    print_section('System Setup')
+    result, err = checks['system'] if checks else run_update_check('system')
+    passed = print_update_result(result, err, groups=groups)
+    if any(groups is None or item['group'] in groups for item in pending_items(result)):
+        # Shown even when the last item above passed, which would hide a print_info()
+        _shown(f'    Repair with: {UPDATE_TOOLS["system"]}', fg='white')
+    if passed is None:
+        _SKIP_REASONS['System Setup'] = err or 'the system setup could not be checked'
+    return passed
+
+
 def _print_pip_rows(result: dict) -> None:
     """
     Print the installed hello-robot-* packages as 'name : current → latest' rows.
@@ -689,7 +714,7 @@ def _print_firmware_table(result: dict) -> None:
 def check_updates() -> bool:
     """
     Report every available update (pip packages, ~/repos, ROS 2 workspace, services,
-    firmware) from the stretch_update_* tools, then print the commands to apply them.
+    system setup, firmware) from the stretch_update_* tools, then print the commands to apply them.
 
     Nothing is stopped: firmware is read through the running server.
 
@@ -712,6 +737,9 @@ def check_updates() -> bool:
 
     print_section('Services')
     print_update_result(*checks['services'])
+
+    print_section('System Setup')
+    print_update_result(*checks['system'])
 
     print_section('Firmware')
     result, err = checks['firmware']
@@ -2103,6 +2131,10 @@ def check_sensors():
         if not streaming:
             all_pass = False
 
+    # The lidars answer PTC even when the firewall drops their point clouds, so rule that out
+    if not all(stream_results.values()):
+        check_system_setup(groups=('Network',))
+
     print_section('Cameras')
     if not check_cameras():
         all_pass = False
@@ -2612,7 +2644,7 @@ def export_diagnostics(export_dir):
 # ==============================================================================
 
 _ALL_CHECKS = [
-    'USB Devices', 'Firmware', 'Services', 'Server', 'Networking', 'Tool',
+    'USB Devices', 'Firmware', 'Services', 'Server', 'Networking', 'System Setup', 'Tool',
     'Power/Battery', 'Events', 'ESP32', 'Line Sensors',
     'Eye LEDs', 'Calibrations', 'Audio',
     'OmniBase', 'Arm', 'Lift', 'End-of-Arm', 'IMU',
@@ -2679,6 +2711,7 @@ def main():
         results['Services']    = check_services(update_checks)
         results['Calibrations'] = check_calibrations()
         results['Networking']   = check_networking()
+        results['System Setup'] = check_system_setup(update_checks)
         results['Tool']         = check_tool()
 
         if args.direct:
@@ -2767,6 +2800,11 @@ _RE_SERVICE   = re.compile(r'^\s*Active:\s*(?P<state>\S+)')
 # A FAIL/WARN message matching one of these gets a concrete remedy in the
 # Recommended actions list: (pattern, title, what to do, commands to run)
 _ACTION_HINTS = [
+    (re.compile(r'^Firewall \(ufw\)|^UDP receive buffer|^ARP settings|^Routes to the lidars'),
+     "The computer's network setup differs from what the robot needs",
+     'This can stop lidar or Jetson data from arriving. stretch_install_system lists what is wrong '
+     'and offers to repair it.',
+     ['stretch_install_system']),
     (re.compile(r'in use by the following process', re.I),
      'A camera is held by another process',
      'Another program has the Luxonis device open. Close the process named in the capture '
