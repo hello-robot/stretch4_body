@@ -124,6 +124,7 @@ class FeetechSMHello(Device):
             self.dist_to_min_max = None  # track dist to min,max limits
             self.vel_brake_zone_thresh = 0.2  # initial/minimum brake zone thresh value
             self._prev_set_vel_ts = None
+            self.a_des = None  # Last acceleration sent to the servo, used to compute the braking distance
             self._is_moving = False
 
             self.ts_collision_stop = {'pos': 0.0, 'neg': 0.0}
@@ -381,6 +382,7 @@ class FeetechSMHello(Device):
             a_des = abs(a_des) if a_des is not None else self.params['motion']['default']['accel']
             a_des = min(self.params['motion']['max']['accel'], a_des)
             self.motor.set_profile_acceleration(max(1, abs(self.world_rad_to_ticks_per_sec_sec(a_des))))
+            self.a_des = a_des
         except (termios.error, FeetechCommError):
             self.logger.warning('FeetechSMHello communication error during set_motion_params on: %s' % self.name)
             self.comm_errors.add_error(rx=False, gsr=False)
@@ -765,17 +767,6 @@ class FeetechSMHello(Device):
     def unpause_sentry(self):
         self.sentry_paused = False
 
-        if not self.is_calibration_required():
-            delta1, delta2 = self.get_dist_to_limits()  # calculate dist to min,max limits
-            self.dist_to_min_max = [delta1, delta2]
-
-            if self.dist_to_min_max[0] < self.vel_brake_zone_thresh or self.dist_to_min_max[1] < self.vel_brake_zone_thresh:
-                self.logger.debug(f"In Vel-Braking Zone.")
-                self.in_vel_brake_zone = True
-            else:
-                self.in_vel_brake_zone = False
-            self._update_safety_vel_brake_zone()
-
         if self.in_vel_mode:
             #Watchdog on velocity control
             # disable if a set_velocity() command is not passed above 1s
@@ -909,6 +900,31 @@ class FeetechSMHello(Device):
 
     # #############Safe Velocity Control ########################
 
+    def get_safe_velocity(self, v_des, v_deadband=0.001, pad_rad=deg_to_rad(1.0)):
+        """
+        Return v_des, or 0 if the joint has to start braking now to stop before its range limit.
+        v_des: velocity to check (rad/s)
+        v_deadband: velocities below this are passed through, to filter noise if v_des is a measured velocity (rad/s)
+        pad_rad: distance from the limit to stop at (rad)
+        """
+        if not self.params['set_safe_velocity'] or abs(v_des) < v_deadband:
+            return v_des
+
+        lim_lower = min(self.ticks_to_world_rad(self.range_t[0]),
+                        self.ticks_to_world_rad(self.range_t[1]))
+        lim_upper = max(self.ticks_to_world_rad(self.range_t[0]),
+                        self.ticks_to_world_rad(self.range_t[1]))
+
+        x_curr = self.status['pos']
+        v_eval = max(abs(self.status['vel']), abs(v_des))
+        d_brake = abs(self.get_braking_distance(v=v_eval, acc=self.a_des)) + pad_rad
+
+        if v_des > 0 and x_curr >= lim_upper - d_brake:
+            return 0.0
+        if v_des < 0 and x_curr <= lim_lower + d_brake:
+            return 0.0
+        return v_des
+
     def set_velocity(self, v_des: float, a_des: float | None = None) -> None:
         """
         Command the motor to move at a target velocity.
@@ -958,22 +974,18 @@ class FeetechSMHello(Device):
             self.logger.warning('Feetech not calibrated: %s' % self.name)
             print('Feetech not calibrated:', self.name)
             return
-        success = False
 
         if not self.in_vel_mode or not self.status['torque_enabled']:
             self.enable_velocity_ctrl()
 
         for i in range(nretry):
             try:
-                if self.params['set_safe_velocity'] and self.in_vel_brake_zone:  # in_vel_brake_zone only when sentry is active
-                    self._step_vel_braking(v_des, a_des)
-                else:
-                    self.set_motion_params(a_des=a_des)
-                    t_des = self.world_rad_to_ticks_per_sec(v_des)
-                    self.motor.set_vel(t_des)
-                    self._prev_set_vel_ts = time.time()
+                self.set_motion_params(a_des=a_des)
+                v_des = self.get_safe_velocity(v_des)
+                t_des = self.world_rad_to_ticks_per_sec(v_des)
+                self.motor.set_vel(t_des)
+                self._prev_set_vel_ts = time.time()
                 self._is_moving = True
-                success = True
                 break
             except(termios.error, FeetechCommError, IndexError):
                 self.logger.warning('FeetechSMHello communication error during set_velocity on %s: ' % self.name)
@@ -981,89 +993,19 @@ class FeetechSMHello(Device):
                 if self.bubble_up_comm_exception:
                     raise FeetechCommError
 
-    def _step_vel_braking(self, v_des, a_des):
+    def get_braking_distance(self, v=None, acc=None):
         """
-        In velocity mode while using set_velocity() command, when the joint is in a braking zone,
-        the input velocities are tapered till the joint limits  to zero and smoothly braked at the limits to
-        avoid hitting the hardstops.
+        Compute signed distance to brake the joint from velocity v (default: the current velocity).
+        The sign is the direction of motion, which the self collision sentry relies on.
         """
-        if self._prev_set_vel_ts is None:
-            self._prev_set_vel_ts = time.time()
-
-        if self.status[
-            'timestamp_pc'] > self._prev_set_vel_ts:  # Braking control syncs with the pull status's freaquency for accurate motion control
-            # Honor joint limits in velocity mode
-            lim_lower = min(self.ticks_to_world_rad(self.range_t[0]),
-                            self.ticks_to_world_rad(self.range_t[1]))
-            lim_upper = max(self.ticks_to_world_rad(self.range_t[0]),
-                            self.ticks_to_world_rad(self.range_t[1]))
-
-            v_curr = self.status['vel']
-            x_curr = self.status['pos']
-
-            to_min = abs(x_curr - lim_lower)
-            to_max = abs(x_curr - lim_upper)
-
-            c1 = to_min < to_max and v_des > 0  # if v_des -ve
-            c2 = to_min > to_max and v_des < 0  # if v_des +ve
-            opp_vel = c1 or c2
-
-            t_brake = abs(v_curr / self.params['motion']['max']['accel'])  # How long to brake from current speed (s)
-            d_brake = t_brake * abs(v_curr) / 2  # How far it will go before breaking (pos/neg)
-            d_brake = d_brake + deg_to_rad(5.0)  # Pad out by 5 degrees to give a bit of safety margin
-            v = 0
-            if opp_vel:
-                self.set_motion_params(a_des=a_des)
-                v = v_des  # allow input velocity if direction is opposite to nearest limit
-            elif (v_des > 0 and x_curr + d_brake >= lim_upper) or (v_des <= 0 and x_curr - d_brake <= lim_lower) or min(
-                    to_max, to_max) < 0.1:
-                self.set_motion_params(a_des=self.params['motion']['max']['accel'])
-                v = 0  # apply brakes if the braking distance is >= limits
-            else:
-                self.set_motion_params(a_des=self.params['motion']['max']['accel'])
-                taper = min(to_max, to_min) / self.vel_brake_zone_thresh  # normalized (0~1) distance to limits
-                v = v_des * taper  # apply tapered velocity inside braking zone
-            # self.logger.warning(f"Applied safety brakes near limits. reduced set_vel={v} rad/s")
-            self.motor.set_vel(self.world_rad_to_ticks_per_sec(v))
-            self._prev_set_vel_ts = time.time()
-
-    def _update_safety_vel_brake_zone(self):
-        """
-        dynamically update the braking zone thresh based on it is propotional nature to the
-        current velocity and the inverse of distance left to reach the nearest hardstop.
-        """
-        delta1, delta2 = self.dist_to_min_max
-        distance_to_limit = min(delta1, delta2)
-        brake_zone_factor = self.params['motion'][
-            'vel_brakezone_factor']  # Propotional value, for now value 1 seems to work fine with all fee joints
-        if distance_to_limit != 0:
-            brake_zone_thresh = brake_zone_factor * abs(self.status['vel']) / distance_to_limit
-            brake_zone_thresh = self.bound_value(brake_zone_thresh, 0, self.total_range / 2)
-            brake_zone_thresh = brake_zone_thresh + 0.3  # 0.3 rad is minimum brake zone thresh
-            self._set_vel_brake_thresh(brake_zone_thresh)
-
-    def _set_vel_brake_thresh(self, thresh):
-        self.vel_brake_zone_thresh = thresh
-
-    def get_dist_to_limits(self, threshold=0.2):
-        current_position = self.status['pos']
-        min_position = self.get_soft_motion_limits()[0]
-        max_position = self.get_soft_motion_limits()[1]
-        delta1 = abs(current_position - min_position)
-        delta2 = abs(current_position - max_position)
-
-        if delta2 < threshold or delta1 < threshold:
-            return delta1, delta2
-        else:
-            return delta1, delta2
-
-    def get_braking_distance(self, acc=None):
-        """Compute signed distance to brake the joint from the current velocity"""
-        v_curr = self.status['vel']
+        if v is None:
+            v = self.status['vel']
         if acc is None:
             acc = self.params['motion']['max']['accel']
-        t_brake = abs(v_curr / acc)  # How long to brake from current speed (s)
-        d_brake = t_brake * v_curr / 2  # How far it will go before breaking (pos/neg)
+        if acc <= 0:
+            return 0.0
+        t_brake = abs(v / acc)  # How long to brake from this speed (s)
+        d_brake = t_brake * v / 2  # How far it will go before stopping (pos/neg)
         return d_brake
 
 
