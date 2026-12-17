@@ -105,6 +105,7 @@ A camera can only be open in one program at a time. So when the Stretch Body Ser
 There are a few differences when the frames come from the server:
 
 * The server always captures JPEG. The functions without `_compressed` in their name still give you decoded BGR images, but those have been through JPEG compression at quality 90.
+* When you stream the center camera together with the left and right ones, its image is about 0.14 s older than theirs, instead of about 0.04 s. Use `is_direct=True` if that matters.
 * A custom `config` or `configs`, and `enable_pointcloud`, aren't available from the server. If you pass one, the camera is opened directly and a warning is logged. This fails while another program is using that camera through the server.
 
 Pass `is_direct=True` to always open the camera yourself.
