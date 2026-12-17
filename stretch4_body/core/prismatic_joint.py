@@ -34,7 +34,7 @@ class PrismaticJoint(Device):
         self.i_feedforward_payload=0
         self.vel_r = self.translate_m_to_motor_rad(self.params['motion']['default']['vel_m'])
         self.accel_r = self.translate_m_to_motor_rad(self.params['motion']['default']['accel_m'])
-        self.accel_r_last = self.accel_r  # Acceleration of the last motion command, used to compute the braking distance
+        self.accel_r_last = self.accel_r
         self.soft_motion_limits = {'hard': [self.params['range_m'][0], self.params['range_m'][1]],
                                    'current': [self.params['range_m'][0], self.params['range_m'][1]],
                                    'user': [None, None]}
@@ -469,7 +469,7 @@ class PrismaticJoint(Device):
 
     def get_braking_distance(self, v=None, acc=None):
         """
-        Compute signed distance to brake the joint from velocity v (default: the current velocity).
+        Compute signed distance to brake the joint from velocity v (default current status['vel'])
         The sign is the direction of motion, which the self collision sentry relies on.
         """
         if v is None:
@@ -478,7 +478,7 @@ class PrismaticJoint(Device):
             acc = self.params['motion']['max']['accel_m']
         if acc <= 0:
             return 0.0
-        t_brake = abs(v / acc)  # How long to brake from this speed (s)
+        t_brake = abs(v / acc)  # How long to brake from speed (s)
         d_brake = t_brake * v / 2  # How far it will go before stopping (pos/neg)
         return d_brake
 
@@ -491,7 +491,7 @@ class PrismaticJoint(Device):
         v_deadband: velocities below this are passed through, to filter noise if v_des is a measured velocity (m/s)
         pad_m: distance from the limit to stop at (m)
         """
-        if not self.params['set_safe_velocity'] or abs(v_des) < v_deadband:
+        if not self.params['set_safe_velocity'] or abs(v_des) < v_deadband: # m/s, filter noise if v_des is encoder signal, not controller setp
             return v_des
 
         x_curr = self.status['pos']

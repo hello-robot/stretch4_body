@@ -1010,7 +1010,7 @@ class FeetechSMHello(Device):
 
     def get_braking_distance(self, v=None, acc=None):
         """
-        Compute signed distance to brake the joint from velocity v (default: the current velocity).
+        Compute signed distance to brake the joint from velocity v (default current status['vel'])
         The sign is the direction of motion, which the self collision sentry relies on.
         """
         if v is None:
@@ -1019,7 +1019,7 @@ class FeetechSMHello(Device):
             acc = self.params['motion']['max']['accel']
         if acc <= 0:
             return 0.0
-        t_brake = abs(v / acc)  # How long to brake from this speed (s)
+        t_brake = abs(v / acc)  # How long to brake from speed (s)
         d_brake = t_brake * v / 2  # How far it will go before stopping (pos/neg)
         return d_brake
 

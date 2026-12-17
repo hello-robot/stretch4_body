@@ -5,8 +5,8 @@ from stretch4_body.behavior.safe_motions.safe_motion import SafeMotion
 
 class SafeMotionVelocityBrake(SafeMotion):
     """
-    Monitor the lift and arm while in velocity mode, and brake them in time to stop before their soft motion limits.
-    Overrides the commanded velocity with a safe velocity.
+    Monitor joints in velocity mode using the safe_velocity logic, which anticipates collisions with the hardstop.
+    Override the command velocity with a safe velocity.
     """
 
     def __init__(self, robot):
@@ -14,12 +14,13 @@ class SafeMotionVelocityBrake(SafeMotion):
         self.status = {
             'lift': {'in_vel_brake_zone': False, 'in_vel_mode': False},
             'arm': {'in_vel_brake_zone': False, 'in_vel_mode': False},
+            'end_of_arm': {}  # Filled in by step(), per joint
         }
 
     def step(self):
         # Return True if a velocity was overridden
         safe_motion_triggered = False
-        for name in self.status:
+        for name in ['lift', 'arm']:
             joint = self.robot.get_subsystem(name)
             if joint is None:
                 continue
@@ -32,4 +33,13 @@ class SafeMotionVelocityBrake(SafeMotion):
                     joint.set_velocity(v_allowed)  # Override
                     self.status[name]['in_vel_brake_zone'] = True
                     safe_motion_triggered = True
+
+        end_of_arm = self.robot.get_subsystem('end_of_arm')
+        if end_of_arm is not None:
+            end_of_arm.step_safe_motion_velocity_brake(self.robot.status)
+            joints = self.robot.status['end_of_arm'].get('safe_motion_velocity_brake', {})
+            self.status['end_of_arm']['safe_motion_velocity_brake'] = joints
+            for j in joints:
+                safe_motion_triggered = safe_motion_triggered or joints[j]['safe_motion_triggered']
+
         return safe_motion_triggered
