@@ -8,10 +8,16 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, require_connection
+from stretch4_body.utils.fleet_directory import ensure_fleet_directory, is_nominal_fleet_directory
+
+# Must precede the imports below, which load RobotParams.
+ensure_fleet_directory()
+
+from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, ADMIN_ROBOT_PARAMS, require_connection
 from stretch4_body.core.feetech.feetech_SM_hello import FeetechSMHelloStatus
 from stretch4_body.core.hello_utils import rad_to_deg
 from stretch4_body.core.prismatic_joint import PrismaticJointStatus
+from stretch4_body.core.robot_params import RobotParams
 from stretch4_body.core.subsystem_client import SubsystemClient
 from stretch4_body.subsystem.end_of_arm.end_of_arm import GripperHandedness, get_handedness_lift_min
 from stretch4_body.subsystem.line_sensor import calibration
@@ -45,11 +51,39 @@ class RobotClient(SubsystemClient):
         if robot is None: raise Exception("Could not start robot client")
     ```
     """
-    def __init__(self, client_id=None, ip_address=None):
+    def __init__(self, client_id: str | None = None, ip_address: str | None = None):
         """
         Initialize the RobotClient and its subsystems.
+
+        With ip_address set, `startup()` rebuilds the subsystems from the robot's parameters,
+        replacing subsystem objects obtained before it.
+
+        Args:
+            client_id: Client name. None generates one.
+            ip_address: Robot address for TCP. None connects locally over IPC.
         """
         SubsystemClient.__init__(self, name='robot', client_id=client_id, parent=None, ip_address=ip_address)
+        self._build_subsystems()
+
+        # Not in self.subsystems, since it does not talk to the Stretch Body Server like they do.
+        # Nothing is opened until a stream is read.
+        self.sensors = SensorClient(ip_address=ip_address)
+
+    def _build_subsystems(self) -> None:
+        """
+        Recreate the subsystem clients from the loaded parameters, discarding previous ones.
+
+        Returns:
+            None.
+        """
+        for k, subsystem in list(self.subsystems.items()):
+            self.status.pop(k, None)
+            if getattr(self, k, None) is subsystem:
+                delattr(self, k)
+        for k in ('base', 'pimu'):  # Legacy status aliases
+            self.status.pop(k, None)
+        self.subsystems = {}
+        self.params = self.robot_params.get(self.name, {})
 
         # Add on subsystems
         for k in self.params['subsystems']:
@@ -72,9 +106,14 @@ class RobotClient(SubsystemClient):
                 eoa_class = None
 
                 if 'client_module_name' in eoa_params and 'client_class_name' in eoa_params:
-                    from stretch4_body.core.robot_params import RobotParams
-                    declared_module = RobotParams.import_user_tool_module(
-                        self.eoa_name, eoa_params['client_module_name'], is_server=False)
+                    try:
+                        declared_module = RobotParams.import_user_tool_module(
+                            self.eoa_name, eoa_params['client_module_name'], is_server=False)
+                    except ImportError as e:
+                        self.logger.warning(
+                            f"Could not import client module '{eoa_params['client_module_name']}' for tool "
+                            f"'{self.eoa_name}' ({e}). Using the generic EndOfArmClient.")
+                        declared_module = None
                     declared = getattr(declared_module, eoa_params['client_class_name'], None)
                     # 'client_class_name' may instead name a client for the tool's own joint,
                     # which EndOfArmClient resolves through the tool's metadata.
@@ -95,10 +134,6 @@ class RobotClient(SubsystemClient):
                 self.subsystems[k] = self.line_sensor_loop
 
         self.subsystems['routines']=self.routines=RoutinesClient(parent=self)
-
-        # Not in self.subsystems, since it does not talk to the Stretch Body Server like they do.
-        # Nothing is opened until a stream is read.
-        self.sensors = SensorClient(ip_address=ip_address)
 
         # Note, self.status isn't a deepcopy, so it will automaticaly
         # update on pull_status of the subsystems
@@ -126,6 +161,54 @@ class RobotClient(SubsystemClient):
         if hasattr(self, 'sensors'):  # __del__ calls this even if __init__ failed
             self.sensors.stop()
         SubsystemClient.stop(self)
+
+    def _on_client_connected(self) -> bool:
+        """
+        Over TCP or on the nominal stand-in, load the robot's parameters and rebuild the subsystems.
+
+        Keeps the current parameters if the server does not answer.
+
+        Returns:
+            True.
+        """
+        if self.client.ip_address is None and not is_nominal_fleet_directory():
+            return True
+        reply = self.get_robot_params()
+        if reply is None:
+            self.logger.warning("Could not get the robot's parameters; using this machine's.")
+            return True
+        RobotParams.replace_params(reply['user_params'], reply['robot_params'])
+        self._build_subsystems()
+        self.logger.debug(f"Using the parameters of robot {reply.get('fleet_id')} (tool: {self.params.get('tool')}).")
+        return True
+
+    def get_robot_params(self, timeout: float = 3.0) -> dict | None:
+        """
+        Ask the server for the parameters it is running with.
+
+        Args:
+            timeout: Seconds to wait for the server's reply.
+
+        Returns:
+            A dict with 'fleet_id', 'user_params' and 'robot_params', or None on no reply,
+            an older server, or an unreadable reply.
+        """
+        reply = self.client.do_send_recv_admin_str(ADMIN_ROBOT_PARAMS, timeout=timeout)
+        if reply is None:
+            # A REQ socket that missed its reply can't send again; reconnect it
+            self.client._connect_admin_socket()
+            return None
+        if reply == ADMIN_ROBOT_PARAMS:
+            return None  # Older server: echoed the unknown request back
+        try:
+            params = json.loads(reply.decode('utf-8'))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.logger.warning('Server sent an unreadable robot_params reply.')
+            return None
+        if not isinstance(params, dict) or not {'user_params', 'robot_params'} <= params.keys():
+            self.logger.warning('Server sent a robot_params reply without user_params/robot_params.')
+            return None
+        return params
 
     @require_connection
     def get_firmware_info(self, timeout: float = 3.0) -> dict[str, dict] | None:

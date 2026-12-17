@@ -3,13 +3,14 @@ from stretch4_body.core.device import Device
 import time
 import stretch4_body.core.hello_utils as hello_utils
 from stretch4_body.robot.robot_core import RobotCore
-from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, StretchBodyServer
+from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, ADMIN_ROBOT_PARAMS, StretchBodyServer
 from stretch4_body.behavior.safe_motions.safe_motion_manager import SafeMotionManager
 from stretch4_body.behavior.sentries.sentry_manager import SentryManager
 from stretch4_body.behavior.routines.routine_manager import RoutineManager
 from stretch4_body.subsystem.line_sensor.line_sensor_loop import LineSensorLoop
 from stretch4_body.subsystem.power_periph import PowerPeriphDefn
 from stretch4_body.subsystem.sensors.sensor_server import SensorServerProcess
+from stretch4_body.utils.fleet_directory import is_nominal_fleet_directory
 from stretch4_body.utils.freeable_file_lock import FreeableFileLock
 
 import json
@@ -99,7 +100,19 @@ class RobotServer(RobotCore):
         # We delay process map initialization until startup or first update to ensure processes are running?
 
 
-    def startup(self):
+    def startup(self) -> bool:
+        """
+        Start the hardware, safety layer and client sockets. Refuses on the nominal stand-in fleet directory.
+
+        Returns:
+            True if every part started, False otherwise.
+        """
+        if is_nominal_fleet_directory():
+            self.logger.error(
+                "RobotServer will not start on the nominal stand-in fleet directory "
+                f"({hello_utils.get_fleet_directory()}). Set HELLO_FLEET_PATH and HELLO_FLEET_ID "
+                "to this robot's fleet directory.")
+            return False
         if (RobotCore.startup(self) and
             self.sentry_manager.startup() and
             self.routine_manager.startup() and
@@ -191,6 +204,13 @@ class RobotServer(RobotCore):
         """
         if message == ADMIN_FIRMWARE_INFO:
             return json.dumps(self.get_firmware_info()).encode('utf-8')
+
+        if message == ADMIN_ROBOT_PARAMS:
+            return json.dumps({
+                'fleet_id': hello_utils.get_fleet_id(),
+                'user_params': self.user_params,
+                'robot_params': self.robot_params,
+            }, default=str).encode('utf-8')
 
         if message == b"ping":
             print("RobotServer PING!")
