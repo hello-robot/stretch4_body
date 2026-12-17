@@ -256,18 +256,33 @@ class FlyingGripper:
         """Makes the next move_base() hold the pose that the gripper has then."""
         self.velocity_controller.reset()
 
-    def translation_velocities(self, linear: Sequence[float]) -> StretchJointVelocities:
+    def teleop_velocities(self, linear: Sequence[float], turn: float = 0.0) -> tuple[StretchJointVelocities, float]:
         """
-        The joint velocities that move the gripper forward, left and up, in m/s in its own frame.
+        The joint velocities for gamepad teleop. They are not commanded, since teleop adds its own wrist motion.
 
-        This is gamepad teleop's motion. It is not commanded, since teleop adds its own wrist motion. Unlike
-        set_velocity(), it does not correct for the wrist yaw, which holds the heading while the base rotates, also
-        shifting the gripper a little. A person steering does not notice.
+        Unlike set_velocity(), this does not correct for the wrist yaw, which holds the heading while the base rotates,
+        also shifting the gripper a little. A person steering does not notice.
+
+        Args:
+            linear: Velocity of the gripper forward, left and up, in m/s in its own frame.
+            turn: How much the person wants to turn the gripper, from -1 (right) to 1 (left). The base does this near
+                the limits of the wrist's yaw joint, by driving around the wrist.
+
+        Returns:
+            The joint velocities, and how much of `turn` is left for teleop to do with the wrist, from 0 to 1.
         """
         self._update_limits()
         twist = np.concatenate([np.asarray(linear, dtype=float), np.zeros(3)])
-        velocities = self.kinematics.differential_ik(self.get_joint_positions(), FLYING_GRIPPER_FRAME, twist)
-        return self.velocity_controller.scale_to_velocity_limits(velocities)
+        q = self.get_joint_positions()
+        controller = self.velocity_controller
+        velocities = controller.scale_to_velocity_limits(self.kinematics.differential_ik(q, FLYING_GRIPPER_FRAME, twist))
+        velocities = controller.extend_yaw(q, velocities)
+
+        wrist_share = controller.get_wrist_yaw_share(q, turn)
+        if wrist_share < 1:
+            base_turn = controller.get_base_yaw_velocity(q, turn * (1 - wrist_share))
+            velocities = StretchJointVelocities.from_numpy(velocities.to_numpy() + base_turn.to_numpy())
+        return controller.scale_to_velocity_limits(velocities), wrist_share
 
     def send_body_velocities(self, velocities: StretchJointVelocities) -> None:
         """Queues commands for the base, lift and arm, and ignores the wrist's velocities."""
