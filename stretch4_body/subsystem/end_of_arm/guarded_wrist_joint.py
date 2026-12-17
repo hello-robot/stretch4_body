@@ -3,6 +3,7 @@ import time
 
 from stretch4_body.core.feetech.feetech_SM_hello import FeetechSMHello
 from stretch4_body.core.feetech.feetech_SM_servo import FeetechCommError
+from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
 import stretch4_body.core.hello_utils as hu
 from stretch4_body.subsystem.end_of_arm.servo_guarded_contact import ServoGuardedContact
 
@@ -80,7 +81,7 @@ class GuardedWristJoint(FeetechSMHello):
         g = self.guarded_contact
         if not g.enabled:
             return
-        if not g.set_sensitivity(sensitivity_name or ServoGuardedContact.DEFAULT_SENSITIVITY):
+        if not g.set_sensitivity(resolve_guarded_contact_name(sensitivity_name, self.logger)):
             self.logger.error(f'{self.name}: unknown guarded contact sensitivity {sensitivity_name}, '
                               f'keeping {g.sensitivity}')
             return

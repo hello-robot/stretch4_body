@@ -12,6 +12,11 @@ class GuardedContactSensitivity(Enum):
     medium_strength = auto() # Medium Strength (default in Stretch Body)
     high_strength = auto() # High Strength
 
+    # DEPRECATED names, kept for backward compatibility. Do not use in new code.
+    HIGH_SENSITIVITY_MANIPULATION = low_strength
+    MEDIUM = medium_strength
+    STRONG_MANIPULATION = high_strength
+
     def _get_cycleable_options(self):
         # return list(type(self))
         return [GuardedContactSensitivity.low_strength, GuardedContactSensitivity.medium_strength, GuardedContactSensitivity.high_strength]
