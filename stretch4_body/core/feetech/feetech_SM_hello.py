@@ -365,8 +365,14 @@ class FeetechSMHello(Device):
     def disable_torque(self):
         if not self.hw_valid:
             return
+        self._clear_goal_vel()
         self.motor.disable_torque()
         self.status['torque_enabled'] = False
+
+    def _clear_goal_vel(self):
+        """In velocity mode, set the goal velocity to 0 so the joint does not resume its old speed when torque comes back."""
+        if self.in_vel_mode:
+            self.motor.set_vel(0)
 
     def set_motion_params(self, v_des=None, a_des=None, force=False):
         try:
@@ -646,6 +652,7 @@ class FeetechSMHello(Device):
         if not self.hw_valid:
             return
         try:
+            self._clear_goal_vel()
             self.motor.disable_torque()
             self.motor.enable_torque()
             self._is_moving = False
