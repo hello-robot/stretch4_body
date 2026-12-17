@@ -8,6 +8,7 @@ import traceback
 from serial import SerialException
 import time
 from stretch4_body.robot.robot_core import RobotCore
+from stretch4_body.utils.stow_utils import describe_unstowed_joints
 import stretch4_body.core.hello_utils as hello_utils
 
 class Robot(RobotCore):
@@ -207,7 +208,7 @@ class Robot(RobotCore):
         self.pull_status()
         stowed = self.is_stowed()
         if not stowed:
-            self.logger.warning('Stow finished but the robot is not at its stow positions')
+            self.logger.warning(f'Stow finished but the robot is not at its stow positions: {describe_unstowed_joints(self)}')
         return stowed
 
 
