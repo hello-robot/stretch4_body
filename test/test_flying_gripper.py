@@ -9,6 +9,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from stretch4_body.core import flying_gripper as fg
+from stretch4_body.core.gamepad_control_mappings import ControlMapping
 from stretch4_kinematics.controllers.flying_gripper_velocity_controller import REACTION_TIME_S
 from stretch4_kinematics.kinematic_models import ToolFrameKinematics
 
@@ -334,6 +335,72 @@ def test_move_base_holds_the_gripper(make):
     robot.push_command()
     end = true_pose(robot, gripper)
     assert np.linalg.norm(end[:3, 3] - start[:3, 3]) < 0.03
+
+
+class Teleop:
+    """The parts of GamePadTeleop that the flying gripper mapping uses, on a simulated robot."""
+
+    def __init__(self, robot, gripper):
+        self.robot = robot
+        self.flying_gripper = gripper
+        self.use_devices = {"gripper": False}
+        self.invert_pitch = False
+        gripper.commands.base.motion_profile_angular = "slow"  # One lower than the others, like GamePadTeleop
+        for joint in fg.WRIST_JOINTS:
+            setattr(self, f"{joint}_command", getattr(gripper.commands, joint))
+        for joint in ("base", "lift", "arm"):
+            setattr(self, f"{joint}_command", getattr(gripper.commands, joint))
+
+    def hold(self, seconds, **controller_state):
+        """Holds these sticks and buttons for a while."""
+        self.controller_state = {"right_trigger_pulled": 0.0} | controller_state
+        for _ in range(round(seconds * 15)):
+            self.robot.pull_status()
+            ControlMapping.FLYING_GRIPPER_IK.do_motion(self.robot, self)
+            self.robot.push_command()
+            self.robot.sleep(1 / 15)
+
+
+def heading(gripper):
+    x_axis = gripper.get_pose("odom")[:3, 0]
+    return np.arctan2(x_axis[1], x_axis[0])
+
+
+@pytest.mark.parametrize("stick, wrist_yaw", [(1.0, -0.5), (-1.0, 3.6)])
+def test_teleop_keeps_turning_past_the_wrist_yaw_limit(make, stick, wrist_yaw):
+    robot, gripper = make(wrist_yaw=wrist_yaw)
+    teleop = Teleop(robot, gripper)
+    teleop.hold(3.0, right_stick_x=stick)
+    start, base_start, position = heading(gripper), robot.q["theta"], gripper.get_pose("odom", "wrist_yaw_link")[:2, 3]
+    teleop.hold(3.0, right_stick_x=stick)
+    turned = (heading(gripper) - start + np.pi) % (2 * np.pi) - np.pi
+    assert turned * -stick > 0.4
+    assert robot.q["theta"] - base_start == pytest.approx(turned, abs=0.1)  # The base did all of it
+    assert np.linalg.norm(gripper.get_pose("odom", "wrist_yaw_link")[:2, 3] - position) < 0.02  # Around the wrist
+    assert np.hypot(robot.v["x"], robot.v["y"]) < 0.16
+
+    teleop.hold(1.0)  # Letting go stops the base
+    assert all(abs(v) < 1e-6 for v in robot.v.values())
+    base = dict(robot.q)
+    teleop.hold(0.5, right_stick_x=-stick)  # Turning back only needs the wrist
+    assert (robot.q["wrist_yaw"] - base["wrist_yaw"]) * stick > 0.5
+    assert np.hypot(robot.q["x"] - base["x"], robot.q["y"] - base["y"]) < 0.005
+
+
+def test_teleop_does_not_move_the_base_to_turn_away_from_the_limits(make):
+    robot, gripper = make(wrist_yaw=0.0)
+    Teleop(robot, gripper).hold(0.3, right_stick_x=-1.0)
+    assert robot.q["wrist_yaw"] > 0.5
+    assert robot.q["x"] == robot.q["y"] == robot.q["theta"] == 0
+
+
+def test_teleop_holds_the_heading_when_moving_sideways_at_the_wrist_yaw_limit(make):
+    robot, gripper = make(wrist_yaw=-1.1)
+    start = gripper.get_pose("odom")
+    Teleop(robot, gripper).hold(2.0, left_stick_x=-1.0)  # To the left rotates the base left, and so the wrist right
+    offset = np.linalg.inv(start) @ gripper.get_pose("odom")
+    assert offset[1, 3] > 0.1
+    assert np.degrees(angle_between(np.eye(4), offset)) < 3
 
 
 def test_robot_stops_by_itself_when_commands_stop(make):
