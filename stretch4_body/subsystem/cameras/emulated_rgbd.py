@@ -111,72 +111,85 @@ def apply_shadow_filter(sparse_depth_image: np.ndarray, window_size: int=5, dept
     filtered_depth[shadowed] = 0.0
     return filtered_depth, shadowed
 
+def transform_points(points: np.ndarray, T: np.ndarray) -> np.ndarray:
+    """(N, 3) points moved by a 4x4 transform, in the same dtype they came in.
+
+    Not `points @ R.T`, because NumPy hands that to a multithreaded BLAS. Its threads busy-wait between calls,
+    which for clouds of this size used ten times the CPU of the work itself.
+    """
+    if len(points) == 0:
+        return points.copy()
+    return cv2.transform(points.reshape(-1, 1, 3), T[:3].astype(np.float64)).reshape(-1, 3)
+
+
+@dataclass
+class DepthProjection:
+    """Points projected into a camera. `rows`, `columns` and both point arrays line up, one entry per pixel with depth."""
+    depth_image: np.ndarray
+    rows: np.ndarray
+    columns: np.ndarray
+    points_cam: np.ndarray
+    points_base: np.ndarray
+
+
+def project_points_to_depth(pts_base:np.ndarray, T_base_to_cam:np.ndarray, calib:RGBCameraCalibration, image_shape:tuple[int, int]) -> DepthProjection:
+    """Projects points in the base frame into a camera's raw image, keeping the nearest point per pixel."""
+    h, w = image_shape
+    no_pixels = np.zeros(0, dtype=np.intp)
+    no_points = np.zeros((0, 3), dtype=pts_base.dtype)
+    empty = DepthProjection(np.zeros((h, w), dtype=np.float32), no_pixels, no_pixels, no_points, no_points)
+
+    pts_cam = transform_points(pts_base, T_base_to_cam)
+    in_front = pts_cam[:, 2] > 0
+    pts_cam = pts_cam[in_front]
+    pts_base = pts_base[in_front]
+    if len(pts_cam) == 0:
+        return empty
+
+    img_pts = project_points(
+        pts_cam, np.zeros(3), np.zeros(3), calib.camera_matrix, calib.distortion_coefficients, calib.distortion_model
+    ).reshape(-1, 2)
+    u, v = np.rint(img_pts).astype(int).T
+
+    in_image = np.flatnonzero((u >= 0) & (u < w) & (v >= 0) & (v < h))
+    if len(in_image) == 0:
+        return empty
+
+    # Write the farthest points first, so that the nearest point on each pixel is the one that stays.
+    far_to_near = in_image[np.argsort(-pts_cam[in_image, 2])]
+    pixels = v[far_to_near] * w + u[far_to_near]
+    depth_img = np.zeros(h * w, dtype=np.float32)
+    depth_img[pixels] = pts_cam[far_to_near, 2]
+    point_of_pixel = np.empty(h * w, dtype=np.intp)
+    point_of_pixel[pixels] = far_to_near
+
+    # Apply high-speed sparsity shadow filter
+    depth_img, _ = apply_shadow_filter(depth_img.reshape(h, w), window_size=5, depth_threshold=0.3)
+
+    surviving_pixels = np.flatnonzero(depth_img)
+    surviving_points = point_of_pixel[surviving_pixels]
+
+    return DepthProjection(
+        depth_image=depth_img,
+        rows=surviving_pixels // w,
+        columns=surviving_pixels % w,
+        points_cam=pts_cam[surviving_points],
+        points_base=pts_base[surviving_points],
+    )
+
+
 def create_rgbd_frame(camera_type:RGBCameras, frame:ImageFrame, pts_base:np.ndarray, T_base_to_cam:np.ndarray, calib:RGBCameraCalibration) -> RGBDFrame:
-    pts_cam_all = pts_base @ T_base_to_cam[:3, :3].T + T_base_to_cam[:3, 3]
-
-    valid_idx = pts_cam_all[:, 2] > 0
-    pts_cam_valid = pts_cam_all[valid_idx]
-    pts_base_valid = pts_base[valid_idx]
-
-    depth_img = np.zeros(frame.image_raw.shape[:2], dtype=np.float32)
-
-    pts_cam = np.zeros((0, 3))
-    pts_world = np.zeros((0, 3))
-    cols = np.zeros((0, 3))
-
-    if len(pts_cam_valid) > 0:
-        rvec = np.zeros(3)
-        tvec = np.zeros(3)
-        img_pts = project_points(
-            pts_cam_valid, rvec, tvec, calib.camera_matrix, calib.distortion_coefficients, calib.distortion_model
-        ).reshape(-1, 2)
-
-        h, w = frame.image_raw.shape[:2]
-
-        img_pts_int = np.round(img_pts).astype(int)
-        u = img_pts_int[:, 0]
-        v = img_pts_int[:, 1]
-
-        valid_uv = (u >= 0) & (u < w) & (v >= 0) & (v < h)
-
-        u_valid = u[valid_uv]
-        v_valid = v[valid_uv]
-
-        if len(v_valid) > 0:
-            z_vals = pts_cam_valid[valid_uv, 2]
-            sort_idx = np.argsort(z_vals)[::-1]
-            v_sorted = v_valid[sort_idx]
-            u_sorted = u_valid[sort_idx]
-            z_sorted = z_vals[sort_idx]
-            
-            orig_indices = np.arange(len(v_valid))[sort_idx]
-            
-            depth_img[v_sorted, u_sorted] = z_sorted
-            
-            index_img = np.full((h, w), -1, dtype=np.int32)
-            index_img[v_sorted, u_sorted] = orig_indices
-            
-            # Apply high-speed sparsity shadow filter
-            depth_img, shadowed = apply_shadow_filter(depth_img, window_size=5, depth_threshold=0.3)
-            
-            valid_mask = depth_img > 0
-            surviving_indices = index_img[valid_mask]
-            
-            pts_cam = pts_cam_valid[valid_uv][surviving_indices]
-            pts_world = pts_base_valid[valid_uv][surviving_indices]
-            
-            v_filtered, u_filtered = np.where(valid_mask)
-            colors_bgr = frame.image_raw[v_filtered, u_filtered]
-            cols = colors_bgr[:, ::-1]  # BGR to RGB
+    projection = project_points_to_depth(pts_base, T_base_to_cam, calib, frame.image_raw.shape[:2])
+    colors_bgr = frame.image_raw[projection.rows, projection.columns]
 
     return RGBDFrame(
         timestamp=frame.timestamp,
         image_frame=frame,
         camera_type=camera_type,
-        pointcloud=pts_cam,
-        pointcloud_base=pts_world,
-        pointcloud_colors=cols,
-        depth_image=depth_img,
+        pointcloud=projection.points_cam,
+        pointcloud_base=projection.points_base,
+        pointcloud_colors=colors_bgr[:, ::-1],  # BGR to RGB
+        depth_image=projection.depth_image,
     )
 
 def stream_rgbd(camera_type: RGBCameras, use_left_lidar:bool=True, use_right_lidar:bool=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False, is_rotate:bool=True,) -> Generator[RGBDFrame, None, None]:

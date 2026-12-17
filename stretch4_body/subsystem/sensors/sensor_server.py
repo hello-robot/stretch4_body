@@ -1,0 +1,227 @@
+"""Serves the robot's sensors to `SensorClient`s. It is part of the Stretch Body Server.
+
+It runs in a process of its own, so that working on images cannot hold up the server's control loop.
+"""
+import argparse
+import logging
+import logging.config
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import zmq
+
+from stretch4_body.core import client_server
+from stretch4_body.subsystem.sensors.errors import SensorTimeoutError
+from stretch4_body.subsystem.sensors.hub import SensorHub
+from stretch4_body.subsystem.sensors.payloads import compress_for_network
+from stretch4_body.subsystem.sensors.server_connection import LEASE_TTL_S, PROTOCOL_VERSION
+from stretch4_body.subsystem.sensors.streams import StreamSpec
+from stretch4_body.subsystem.sensors.wire import pack, unpack
+
+logger = logging.getLogger(__name__)
+
+PROGRESS_PERIOD_S = 1.0
+MAX_TIMEOUT_S = 60.0
+"""Bounds how long one request can keep a worker busy."""
+RESTART_DELAY_S = 5.0
+NICENESS = 10
+"""Lowers the priority of the sensor process, so the control loop gets the CPU first."""
+
+
+class SensorServer:
+    """Answers requests for synchronized frames. Sensors stay off until a client asks for them.
+
+    Programs on this machine can always connect. `host` also lets in other computers. It is the address to
+    listen on, as in `robot.server.enable_network_access`.
+    """
+
+    def __init__(self, host: str | None = None, hub: SensorHub | None = None):
+        self._hub = hub if hub is not None else SensorHub()
+        self._stop = threading.Event()
+        self._workers = ThreadPoolExecutor(max_workers=16, thread_name_prefix="SensorRequest")
+        self._in_flight: dict[tuple[bytes, int], None] = {}
+        self._clients: dict[str, float] = {}
+
+        self._context = zmq.Context()
+        self._socket = self._context.socket(zmq.ROUTER)
+        self._socket.bind(f"ipc://{client_server.PORT_SENSORS}")
+        if host is not None:
+            self._socket.bind(f"tcp://{host}:{client_server.TCP_PORT_SENSORS}")
+        # ZMQ sockets belong to one thread, so workers hand their replies to the thread running serve_forever().
+        self._replies = self._context.socket(zmq.PULL)
+        self._replies.bind("inproc://replies")
+        self._reply_sender = self._context.socket(zmq.PUSH)
+        self._reply_sender.connect("inproc://replies")
+        self._reply_lock = threading.Lock()
+
+    def serve_forever(self):
+        poller = zmq.Poller()
+        poller.register(self._socket, zmq.POLLIN)
+        poller.register(self._replies, zmq.POLLIN)
+        last_progress = time.monotonic()
+        try:
+            while not self._stop.is_set():
+                ready = dict(poller.poll(200))
+                if self._socket in ready:
+                    identity, *frames = self._socket.recv_multipart()
+                    self._handle(identity, frames)
+                if self._replies in ready:
+                    identity, request_id, *frames = self._replies.recv_multipart(copy=False)
+                    self._in_flight.pop((identity.bytes, int(request_id.bytes)), None)
+                    self._socket.send_multipart([identity, *frames], copy=False)
+                if time.monotonic() - last_progress > PROGRESS_PERIOD_S:
+                    last_progress = time.monotonic()
+                    for identity, request_id in self._in_flight:
+                        self._socket.send_multipart([identity, *pack({"kind": "working", "id": request_id})])
+                    self._forget_silent_clients()
+        finally:
+            self._hub.stop()
+            self._workers.shutdown(wait=True)
+            self._context.destroy(linger=0)
+
+    def stop(self):
+        """Ends `serve_forever()`. Safe to call from another thread or a signal handler."""
+        self._stop.set()
+
+    def _handle(self, identity: bytes, frames: list[bytes]):
+        request_id = 0
+        try:
+            request = unpack(frames)
+            request_id = int(request.get("id", 0))
+            if request["version"] != PROTOCOL_VERSION:
+                raise ValueError("The client and this robot have different versions of stretch4_body. Update both.")
+            owner = str(request["owner"])
+            streams = [StreamSpec.from_dict(spec) for spec in request["streams"]]
+            if streams and owner not in self._clients:
+                logger.info(f"Client {owner[:8]} connected.")
+            self._hub.set_lease(owner, streams, ttl_s=LEASE_TTL_S)
+            if streams:
+                self._clients[owner] = time.monotonic()
+            if request["kind"] == "next":
+                specs = [StreamSpec.from_dict(spec) for spec in request["specs"]]
+                after = {str(channel): float(timestamp) for channel, timestamp in request["after"].items()}
+                timeout_s = min(float(request["timeout_s"]), MAX_TIMEOUT_S)
+                self._in_flight[(identity, request_id)] = None
+                self._workers.submit(self._answer, identity, request_id, specs, after, timeout_s,
+                                     bool(request["is_over_network"]))
+        except Exception as error:
+            logger.warning(f"Ignored a bad request: {error!r}")
+            self._socket.send_multipart([identity, *pack(_error_reply(request_id, error))])
+
+    def _answer(self, identity: bytes, request_id: int, specs: list[StreamSpec], after: dict[str, float],
+                timeout_s: float, is_over_network: bool):
+        try:
+            bundle = dict(vars(self._hub.next_bundle(specs, after, timeout_s)))
+            if is_over_network:
+                bundle["payloads"] = {key: compress_for_network(payload) for key, payload in bundle["payloads"].items()}
+            frames = pack({"kind": "bundle", "id": request_id, "bundle": bundle})
+        except Exception as error:
+            if not self._stop.is_set():
+                logger.warning(f"Could not answer a request for {', '.join(spec.name for spec in specs)}: {error}")
+            frames = pack(_error_reply(request_id, error))
+        with self._reply_lock:
+            self._reply_sender.send_multipart([identity, str(request_id).encode(), *frames], copy=False)
+
+    def _forget_silent_clients(self):
+        for owner, last_heard in list(self._clients.items()):
+            if time.monotonic() - last_heard > LEASE_TTL_S:
+                logger.info(f"Client {owner[:8]} disconnected.")
+                del self._clients[owner]
+        if not self._clients:
+            self._hub.rest()
+
+
+def _error_reply(request_id: int, error: Exception) -> dict:
+    return {"kind": "error", "id": request_id, "message": str(error), "is_timeout": isinstance(error, SensorTimeoutError)}
+
+
+class SensorServerProcess:
+    """Runs a `SensorServer` in a process of its own, and restarts it if it crashes."""
+
+    def __init__(self, host: str | None):
+        self._host = host
+        self._stopping = threading.Event()
+        self._process: subprocess.Popen | None = None
+        self._supervisor: threading.Thread | None = None
+
+    @property
+    def pid(self) -> int | None:
+        return self._process.pid if self._process is not None else None
+
+    def start(self):
+        self._stopping.clear()
+        self._launch()
+        self._supervisor = threading.Thread(target=self._supervise, name="SensorServerSupervisor", daemon=True)
+        self._supervisor.start()
+
+    def stop(self):
+        self._stopping.set()
+        if self._process is None:
+            return
+        self._process.terminate()
+        try:
+            self._process.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
+        self._process = None
+
+    def _launch(self):
+        # A fresh interpreter rather than a fork, which would inherit the body server's sockets and file locks
+        # and keep them busy after the body server is gone.
+        command = [sys.executable, "-m", "stretch4_body.subsystem.sensors.sensor_server",
+                   "--log_level", logging.getLevelName(logging.getLogger().level)]
+        if self._host is not None:
+            command += ["--host", self._host.strip()]
+        self._process = subprocess.Popen(command)
+
+    def _supervise(self):
+        process = self._process
+        while process is not None:
+            code = process.wait()
+            if self._stopping.is_set():
+                return
+            logger.error(f"The sensor process exited with code {code}. Restarting it in {RESTART_DELAY_S:.0f} s.")
+            if self._stopping.wait(RESTART_DELAY_S):
+                return
+            self._launch()
+            process = self._process
+
+
+def _stop_when_orphaned(server: SensorServer, parent_pid: int):
+    """Frees the sensors if the body server was killed without the chance to stop this process."""
+    while os.getppid() == parent_pid:
+        time.sleep(1.0)
+    logger.warning("The Stretch Body Server is gone. Stopping the sensors.")
+    server.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="The Stretch Body Server's sensor process. stretch_body_server starts this.")
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--log_level", default="INFO")
+    args = parser.parse_args()
+
+    from stretch4_body.core.robot_params import RobotParams
+
+    parent_pid = os.getppid()
+    os.nice(NICENESS)
+    logging.config.dictConfig(RobotParams.get_params()[1]["logging"])
+    logging.getLogger().setLevel(args.log_level)
+
+    server = SensorServer(host=args.host)
+    signal.signal(signal.SIGTERM, lambda *_: server.stop())
+    # On Ctrl+C, the body server decides when this stops. Not SIG_IGN, which ROS 2 nodes launched from here would inherit.
+    signal.signal(signal.SIGINT, lambda *_: None)
+    threading.Thread(target=_stop_when_orphaned, args=(server, parent_pid), daemon=True).start()
+    logger.info("The sensors are available. They stay off until a client asks for them.")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

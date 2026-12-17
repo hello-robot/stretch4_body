@@ -1,12 +1,13 @@
 import logging
 
 logger = logging.getLogger(__name__)
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 
 from stretch4_body.subsystem.cameras.controllers.camera_pipeline_controller import RGBPipelineController, RGBPipelineControllerROS
 
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 from stretch4_body.subsystem.cameras.models.image_frame import ImageFrame, SyncedImageFrame
+from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
 from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
 from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
 
@@ -26,7 +27,10 @@ def _start_camera(camera_type:RGBCameras, is_rotate:bool, is_rectify:bool, is_cr
 
     return rgb_pipeline_controller.get_frame(is_run_pipeline=is_run_pipeline)
 
-def _start_synced_camera(camera_type:RGBCameras, is_rotate:bool, is_rectify:bool, is_crop: bool, ai_models_to_use: list[AIModelWrapper]|None, detect_aruco_marker_size: float|None, use_ros_for_cameras:bool=False, is_run_pipeline:bool=True, enable_pointcloud:bool=False, configs:dict[RGBCameras, RGBCameraConfig]|None=None) -> Generator[SyncedImageFrame, None, None]:
+def _start_synced_camera(camera_type:RGBCameras, is_rotate:bool, is_rectify:bool, is_crop: bool, ai_models_to_use: list[AIModelWrapper]|None, detect_aruco_marker_size: float|None, use_ros_for_cameras:bool=False, is_run_pipeline:bool=True, enable_pointcloud:bool=False, configs:dict[RGBCameras, RGBCameraConfig]|None=None, on_imu:Callable[[ImuSample], None]|None=None) -> Generator[SyncedImageFrame, None, None]:
+    if on_imu is not None and use_ros_for_cameras:
+        raise ValueError("on_imu reads the camera directly. Over ROS 2, use stream_gripper_imu() from stretch_python_bridge.")
+    imu_kwargs = {"on_imu": on_imu} if on_imu is not None else {}  # RGBPipelineControllerROS does not take it.
     cls = RGBPipelineControllerROS if use_ros_for_cameras else RGBPipelineController
     rgb_pipeline_controller = cls(
         camera_type=camera_type,
@@ -39,6 +43,7 @@ def _start_synced_camera(camera_type:RGBCameras, is_rotate:bool, is_rectify:bool
         detect_aruco_marker_size=detect_aruco_marker_size,
         enable_pointcloud=enable_pointcloud,
         camera_configs=configs,
+        **imu_kwargs,
     )
 
     return rgb_pipeline_controller.get_frame_synced(is_run_pipeline=is_run_pipeline)
@@ -64,9 +69,9 @@ def stream_left_right_center_camera(*, configs:dict[RGBCameras, RGBCameraConfig]
     """Stream the center, left and right head cameras"""
     return _start_synced_camera(camera_type=RGBCameras.head_left_right_center, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, use_ros_for_cameras=use_ros_for_cameras, is_run_pipeline=is_run_pipeline, configs=configs)
 
-def stream_gripper_camera(*, configs:dict[RGBCameras, RGBCameraConfig]|None=None, is_rotate:bool=True, is_rectify:bool=False, is_crop: bool=False, ai_models_to_use: list[AIModelWrapper]|None=None, detect_aruco_marker_size: float|None=None, use_ros_for_cameras:bool=False, is_run_pipeline:bool=True, enable_pointcloud:bool=False) -> Generator[SyncedImageFrame, None, None]:
-    """Stream the gripper RGBD camera"""
-    return _start_synced_camera(camera_type=RGBCameras.gripper_rgbd, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, use_ros_for_cameras=use_ros_for_cameras, is_run_pipeline=is_run_pipeline, configs=configs, enable_pointcloud=enable_pointcloud)
+def stream_gripper_camera(*, configs:dict[RGBCameras, RGBCameraConfig]|None=None, is_rotate:bool=True, is_rectify:bool=False, is_crop: bool=False, ai_models_to_use: list[AIModelWrapper]|None=None, detect_aruco_marker_size: float|None=None, use_ros_for_cameras:bool=False, is_run_pipeline:bool=True, enable_pointcloud:bool=False, on_imu:Callable[[ImuSample], None]|None=None) -> Generator[SyncedImageFrame, None, None]:
+    """Stream the gripper RGBD camera. `on_imu` is also called with every reading of its IMU (100 Hz)."""
+    return _start_synced_camera(camera_type=RGBCameras.gripper_rgbd, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, use_ros_for_cameras=use_ros_for_cameras, is_run_pipeline=is_run_pipeline, configs=configs, enable_pointcloud=enable_pointcloud, on_imu=on_imu)
 
 
 # The MJPEG variants below stream the same cameras, but the device encodes to JPEG on-chip. Frames
@@ -94,9 +99,9 @@ def stream_left_right_center_camera_compressed(*, configs:dict[RGBCameras, RGBCa
     """Stream the center, left and right head cameras, MJPEG encoded on-device"""
     return _start_synced_camera(camera_type=RGBCameras.head_left_right_center_compressed, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, use_ros_for_cameras=use_ros_for_cameras, is_run_pipeline=is_run_pipeline, configs=configs)
 
-def stream_gripper_camera_compressed(*, configs:dict[RGBCameras, RGBCameraConfig]|None=None, is_rotate:bool=True, is_rectify:bool=False, is_crop: bool=False, ai_models_to_use: list[AIModelWrapper]|None=None, detect_aruco_marker_size: float|None=None, use_ros_for_cameras:bool=False, is_run_pipeline:bool=True, enable_pointcloud:bool=False) -> Generator[SyncedImageFrame, None, None]:
+def stream_gripper_camera_compressed(*, configs:dict[RGBCameras, RGBCameraConfig]|None=None, is_rotate:bool=True, is_rectify:bool=False, is_crop: bool=False, ai_models_to_use: list[AIModelWrapper]|None=None, detect_aruco_marker_size: float|None=None, use_ros_for_cameras:bool=False, is_run_pipeline:bool=True, enable_pointcloud:bool=False, on_imu:Callable[[ImuSample], None]|None=None) -> Generator[SyncedImageFrame, None, None]:
     """Stream the gripper RGBD camera, MJPEG encoded on-device. The depth map is never compressed."""
-    return _start_synced_camera(camera_type=RGBCameras.gripper_rgbd_compressed, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, use_ros_for_cameras=use_ros_for_cameras, is_run_pipeline=is_run_pipeline, configs=configs, enable_pointcloud=enable_pointcloud)
+    return _start_synced_camera(camera_type=RGBCameras.gripper_rgbd_compressed, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, use_ros_for_cameras=use_ros_for_cameras, is_run_pipeline=is_run_pipeline, configs=configs, enable_pointcloud=enable_pointcloud, on_imu=on_imu)
 
 
 if __name__ == "__main__":
