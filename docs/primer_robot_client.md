@@ -74,6 +74,49 @@ with RobotClient() as robot:
 
 See [Streaming Synced Sensors](https://docs.hello-robot.com/stretch4_docs/working-with-stretch/sensor_basics/streaming-synced-sensors) for every stream, and for using them over ROS 2 or from another computer.
 
+### Moving the Gripper to a Pose
+
+`robot.end_of_arm.gripper.move_gripper_to_pose()` moves the gripper through space in a straight line, using the base, lift, arm, and wrist together:
+
+```python
+with RobotClient() as robot:
+    gripper = robot.end_of_arm.gripper
+
+    # 0.8 m in front of the robot's center and 0.9 m above the floor, pointing forward
+    reached = gripper.move_gripper_to_pose(xyz=[0.8, 0.0, 0.9], rpy=[0, 0, 0])
+
+    # 5 cm further in the direction it points, without turning
+    reached = gripper.move_gripper_to_pose(xyz=[0.05, 0, 0], frame='gripper')
+```
+
+It waits until the gripper is there, and returns `False` and logs why if it can't get there. The robot is stopped either way.
+
+> **Warning:** This moves the base too, and does not plan around obstacles. When the wrist can't turn any further, the base drives in an arc around it. Pass `allow_base_translation=False` to only let the base rotate.
+
+| `frame` | Where the pose is measured from |
+| --- | --- |
+| `'base'` (default) | The floor under the robot's center, with x forward, y left, and z up. `robot.sensors` gives points in this frame. |
+| `'odom'` | The base's odometry, which stays in place when the robot moves. |
+| `'gripper'` | The gripper's current pose. |
+
+The pose is that of `tool_attachment_site_link`, where the tool is mounted on the wrist. For the SG4 gripper, pass `tool_frame='grasp_center_link'` to use the point between the fingertips instead.
+
+To steer the gripper continuously, for example toward something a camera sees, use its `flying_gripper` in a control loop:
+
+```python
+with RobotClient() as robot:
+    flying_gripper = robot.end_of_arm.gripper.flying_gripper
+    while True:
+        robot.pull_status()
+        flying_gripper.set_velocity(linear=[0.05, 0, 0])  # m/s, in the direction the gripper points
+        robot.push_command()
+        time.sleep(1 / 30)
+```
+
+Like other velocity commands, it has to be repeated. The robot stops by itself about 1 second after the last one. `flying_gripper` can also drive the base while the gripper holds still (`move_base()`), and tell you where the gripper is (`get_pose()`). Gamepad teleop's Flying Gripper mode uses it too. See [flying_gripper.py](https://github.com/hello-robot/stretch4_body/blob/main/stretch4_body/core/flying_gripper.py) for all options.
+
+> Note: A tool with no actuator, such as the tablet or a bare wrist, has no `robot.end_of_arm.gripper`, and a user tool that declares its own joint client only has these methods if that client is based on `ToolJointClient`. With those, create the controller yourself: `FlyingGripper(robot)`, from `stretch4_body.core.flying_gripper`.
+
 ## 3. The User Control Loop Design Pattern
 
 Stretch is designed around Client and Server control loops. The Client relies on two primary functions: `pull_status()` and `push_command()`to communicate with the Server.
