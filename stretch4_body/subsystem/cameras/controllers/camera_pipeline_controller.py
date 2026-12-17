@@ -61,6 +61,7 @@ class RGBPipelineController:
         recording_chunk_seconds: float | None = DEFAULT_RECORDING_CHUNK_SECONDS,
         camera_configs: "dict[RGBCameras, RGBCameraConfig] | None" = None,
         on_imu: "Callable[[ImuSample], None] | None" = None,
+        is_use_sensor_client: bool = False,
     ):
         """
         `detect_aruco_marker_size`: Runs ArUco detection if a float >= 0.0 is provided. If length is 0.0, the ArUco markers will be detected, but distance will not be printed. If length > 0.0 and calibration is available, ArUco pose and L2 distance to the marker will be displayed.
@@ -75,6 +76,9 @@ class RGBPipelineController:
 
         `on_imu`: Called from a driver thread with every reading of the gripper camera's IMU (100 Hz).
         Only for `RGBCameras.gripper_rgbd`.
+
+        `is_use_sensor_client`: Gets frames from the Stretch Body Server, which must be running, instead of
+        opening the camera. The camera's settings, such as its exposure, cannot be changed then.
         """
         self.recording_directory = recording_directory
         self.recording_file_format = recording_file_format
@@ -92,6 +96,7 @@ class RGBPipelineController:
         self.is_rotate = is_rotate
         self.enable_pointcloud = enable_pointcloud
         self.on_imu = on_imu
+        self.is_use_sensor_client = is_use_sensor_client
 
         self.ai_models: list[AIModelWrapper] = []
         self.rectify_maps: "RectifyMaps | None" = None
@@ -162,7 +167,16 @@ class RGBPipelineController:
         return self.camera_type.config_or(self.camera_configs.get(self.camera_type.base))
 
     def open_camera(self):
-        if self.camera_type.is_synced_camera_type():
+        if self.is_use_sensor_client:
+            from stretch4_body.subsystem.cameras.adapters.sensor_client_camera_adapter import (
+                SensorClientCameraAdapter,
+                SensorClientSyncedCamera,
+            )
+            if self.camera_type.is_synced_camera_type():
+                self._camera = SensorClientSyncedCamera(self.camera_type, on_imu=self.on_imu)
+            else:
+                self._camera = SensorClientCameraAdapter(self.camera_config, stop_event=self.stop_event)
+        elif self.camera_type.is_synced_camera_type():
             self._camera = self.camera_type.start_synced(stop_event=self.stop_event,enable_pointcloud=self.enable_pointcloud, configs=self.camera_configs, on_imu=self.on_imu)
         else:
             self._camera = self.camera_type.start(stop_event=self.stop_event, config=self.camera_configs.get(self.camera_type.base))

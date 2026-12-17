@@ -41,7 +41,6 @@ class ReceivedBundle:
     robot_id: str | None
     cursor: dict[str, float]
 
-
     def prepend_imu_history(self, dropped: "ReceivedBundle"):
         """Keeps the IMU readings of a set that this one replaces before anyone used it."""
         for key, payload in self.payloads.items():
@@ -96,7 +95,9 @@ class ServerConnection:
         self._specs = specs
         self._wake.put(None)
 
-    def next_bundle(self, group_id: int, specs: list[StreamSpec], after: dict[str, float], timeout: float) -> ReceivedBundle:
+    def next_bundle(self, group_id: int, specs: list[StreamSpec], after: dict[str, float], timeout: float,
+                    block: bool = True) -> ReceivedBundle | None:
+        """The newest set that was not handed out yet. With `block=False`, None if there is none right now."""
         keys = {spec.key for spec in specs}
         with self._updated:
             group = self._groups.setdefault(group_id, _Group())
@@ -105,6 +106,10 @@ class ServerConnection:
                 group.cursor, group.newest, group.request_id = after, None, None
             group.specs, group.timeout = specs, timeout
             group.waiting += 1
+            if not block and group.error is not None:
+                error, group.error = group.error, None
+                group.waiting -= 1
+                raise error
             group.error = None
             self._wake.put(None)
             try:
@@ -117,6 +122,8 @@ class ServerConnection:
                     if group.newest is not None and keys <= group.newest.payloads.keys():
                         bundle, group.newest = group.newest, None
                         return bundle
+                    if not block:
+                        return None
                     self._updated.wait(timeout=0.5)
             finally:
                 group.waiting -= 1

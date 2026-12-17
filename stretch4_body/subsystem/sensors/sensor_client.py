@@ -1,12 +1,13 @@
 """`robot.sensors`: Python generators for the robot's cameras, lidars, RGB-D and IMU, synced to joint states."""
 import atexit
+import functools
 import itertools
 import logging
 import threading
 import time
 import uuid
 import weakref
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from typing import TYPE_CHECKING, Generic, TypeVar
 
 from stretch4_body.subsystem.sensors.frames import (
@@ -38,21 +39,29 @@ class SensorStream(Generator, Generic[T]):
     them when it opens the first device.
     """
 
-    def __init__(self, client: "SensorClient", spec: StreamSpec, group: "_SyncGroup", is_rotate: bool, timeout: float):
+    def __init__(self, client: "SensorClient", spec: StreamSpec, group: "_SyncGroup", decoder: Callable[[dict, dict], T], timeout: float):
         self.spec = spec
         self._client = client
         self._group = group
-        self._is_rotate = is_rotate
+        self._decoder = decoder
         self._timeout = timeout
         group.start_over(spec)
         self._last_sync_id = group.sync_id  # The set the others already have is not new to this stream either.
         self._id = client._register(spec, group)
 
     def send(self, value) -> SensorFrame[T]:
+        return self._next(block=True)
+
+    def poll(self) -> SensorFrame[T] | None:
+        """Like `next()`, but returns None instead of waiting if there is no new frame yet. Call it at least
+        once a second, or frames stop being fetched in the background. Meant for `sync=False` streams."""
+        return self._next(block=False)
+
+    def _next(self, block: bool) -> SensorFrame[T] | None:
         if not self._client._is_registered(self._id):
             raise StopIteration
         try:
-            return self._group.next_frame(self)
+            return self._group.next_frame(self, block)
         except Exception:
             if not self._client._is_registered(self._id):
                 raise StopIteration from None  # Closed by another thread while waiting.
@@ -97,9 +106,7 @@ class _SyncGroup:
             bundle.cursor = {channel: timestamp for channel, timestamp in bundle.cursor.items()
                              if not (channel in spec.channels and channel.endswith("_imu"))}
 
-    def next_frame(self, stream: SensorStream) -> SensorFrame:
-        from stretch4_body.subsystem.sensors.payloads import decode_payload
-
+    def next_frame(self, stream: SensorStream, block: bool = True) -> SensorFrame | None:
         with self._lock:
             # The first stream to come back for more moves the group on to a new set, and the others then
             # pick up their part of it. That is what keeps `zip()` over several streams in sync.
@@ -109,7 +116,10 @@ class _SyncGroup:
                     or stream._last_sync_id == self.sync_id
                     or time.monotonic() - self._received_at > MAX_SET_AGE_S):
                 after = self._bundle.cursor if self._bundle is not None else {}
-                self._bundle = self._client._next_bundle(self, after, stream._timeout)
+                bundle = self._client._next_bundle(self, after, stream._timeout, block)
+                if bundle is None:
+                    return None
+                self._bundle = bundle
                 self._received_at = time.monotonic()
                 self._decoded = {}
                 self.sync_id += 1
@@ -119,7 +129,7 @@ class _SyncGroup:
         return SensorFrame(
             stream=stream.spec.name,
             timestamp=bundle.timestamps[key],
-            data=decode_payload(bundle.payloads[key], stream._is_rotate, decoded),
+            data=stream._decoder(bundle.payloads[key], decoded),
             joint_states={name: dict(value) if isinstance(value, dict) else value
                           for name, value in bundle.joint_states.items()},
             sync_id=sync_id,
@@ -268,12 +278,17 @@ class SensorClient:
     # -------------------------------------------------------------- internals
 
     def _stream(self, name: str, use_ros: bool, sync: bool, timeout: float, is_rotate: bool = True,
-                use_left_lidar: bool = False, use_right_lidar: bool = False) -> SensorStream:
+                use_left_lidar: bool = False, use_right_lidar: bool = False,
+                decoder: Callable[[dict, dict], T] | None = None) -> SensorStream:
+        """`decoder` turns a payload into `SensorFrame.data`, for code that needs something else than the usual frames."""
         lidars = tuple(side for side, used in (("left", use_left_lidar), ("right", use_right_lidar)) if used)
         spec = StreamSpec(name, use_ros=use_ros, lidars=lidars)
         # A stream that is not synced to the others is simply in a group by itself.
         group = self._sync_group if sync else _SyncGroup(self)
-        return SensorStream(self, spec, group, is_rotate, timeout)
+        if decoder is None:
+            from stretch4_body.subsystem.sensors.payloads import decode_payload
+            decoder = functools.partial(decode_payload, is_rotate)
+        return SensorStream(self, spec, group, decoder, timeout)
 
     def _register(self, spec: StreamSpec, group: _SyncGroup) -> int:
         with self._lock:
@@ -299,7 +314,7 @@ class SensorClient:
         if self._connection is not None:
             self._connection.set_streams(self._specs())
 
-    def _next_bundle(self, group: _SyncGroup, after: dict[str, float], timeout: float) -> "ReceivedBundle":
+    def _next_bundle(self, group: _SyncGroup, after: dict[str, float], timeout: float, block: bool) -> "ReceivedBundle | None":
         with self._lock:
             if self._connection is None:
                 from stretch4_body.subsystem.sensors.server_connection import ServerConnection
@@ -308,4 +323,4 @@ class SensorClient:
                 atexit.register(self._connection.stop)
                 self._update_lease()
             connection = self._connection
-        return connection.next_bundle(group.id, self._specs(group), after, timeout)
+        return connection.next_bundle(group.id, self._specs(group), after, timeout, block)
