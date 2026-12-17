@@ -8,6 +8,7 @@ import traceback
 from serial import SerialException
 import time
 from stretch4_body.robot.robot_core import RobotCore
+from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
 import stretch4_body.core.hello_utils as hello_utils
 
 class Robot(RobotCore):
@@ -295,10 +296,10 @@ class Robot(RobotCore):
 
     def set_guarded_contact_sensitivity(self, mode_name=None):
         """
-        Set the guarded contact sensitivity.
+        Set the guarded contact sensitivity: 'off', 'low_strength', 'medium_strength' or 'high_strength'.
+        None resets to medium_strength. The old names are deprecated but still accepted, see guarded_contact_names.py.
         """
-        if mode_name is None:
-            mode_name = 'default'
+        mode_name = resolve_guarded_contact_name(mode_name, self.logger)
         if mode_name not in self.params['guarded_contact']:
             self.logger.error(f"set_guarded_contact_sensitivity: Invalid mode name: {mode_name}")
             return

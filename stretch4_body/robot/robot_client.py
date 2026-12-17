@@ -10,6 +10,12 @@ import numpy as np
 
 from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, require_connection
 from stretch4_body.core.feetech.feetech_SM_hello import FeetechSMHelloStatus
+from stretch4_body.core.guarded_contact_names import (
+    DEPRECATED_JOINT_SENSITIVITY_NAMES,
+    DEPRECATED_ROBOT_SENSITIVITY_NAMES,
+    resolve_guarded_contact_name,
+    with_deprecated_names,
+)
 from stretch4_body.core.hello_utils import rad_to_deg
 from stretch4_body.core.prismatic_joint import PrismaticJointStatus
 from stretch4_body.core.subsystem_client import SubsystemClient
@@ -274,11 +280,11 @@ class RobotClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode (e.g. 'off', 'default','high_sensitivity_nav', 'high_sensitivity_manipulation')
-            None will reset to default
+            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            None will reset to medium_strength.
+            The old names are deprecated but still accepted, see guarded_contact_names.py.
         """
-        if mode_name is None:
-            mode_name = 'default'
+        mode_name = resolve_guarded_contact_name(mode_name, self.logger)
         if mode_name not in self.get_guarded_contact_modes():
             self.logger.error(f"set_guarded_contact_sensitivity: Invalid mode name: {mode_name}")
             return
@@ -288,9 +294,9 @@ class RobotClient(SubsystemClient):
 
     def get_guarded_contact_modes(self):
         """
-        Get the guarded contact modes.
+        Get the guarded contact modes, including the deprecated names that are still accepted.
         """
-        return list(self.robot_params['robot']['guarded_contact'].keys())  # Todo: move to server RPC for this, hack for now
+        return with_deprecated_names(self.robot_params['robot']['guarded_contact'], DEPRECATED_ROBOT_SENSITIVITY_NAMES)  # Todo: move to server RPC for this, hack for now
 
     def pause_sentry(self, sentry_name):
         """
@@ -758,16 +764,16 @@ class OmniBaseClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode (e.g. 'default', 'high', 'low', 'off')
-            None will reset to default
+            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            None will reset to medium_strength.
         """
         self._queue_command("omnibase", "set_guarded_contact_sensitivity",mode_name)
 
     def get_guarded_contact_modes(self):
         """
-        Get the guarded contact modes.
+        Get the guarded contact modes, including the deprecated names that are still accepted.
         """
-        return list(self.robot_params['hello-motor-omni-0']['guarded_contact'].keys()) #Todo: move to server RPC for this, hack for now
+        return with_deprecated_names(self.robot_params['hello-motor-omni-0']['guarded_contact'], DEPRECATED_JOINT_SENSITIVITY_NAMES) #Todo: move to server RPC for this, hack for now
 
     def stop(self):
         """
@@ -961,8 +967,8 @@ class PrismaticJointClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode (e.g. 'default', 'high', 'low', 'off')
-            None will reset to default
+            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            None will reset to medium_strength.
         """
         self._queue_command(self.name, "set_guarded_contact_sensitivity",mode_name)
 
@@ -1252,8 +1258,8 @@ class WristJointClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            A sensitivity in the joint's guarded_contact params (e.g. 'sensitivity_high').
-            None resets to sensitivity_default.
+            A sensitivity in the joint's guarded_contact params (e.g. 'low_strength').
+            None resets to medium_strength.
         """
         self._queue_command(f'{self.joint_name}.end_of_arm', "set_guarded_contact_sensitivity", mode_name,
                             self.joint_name)
@@ -1604,7 +1610,7 @@ class EndOfArmClient(SubsystemClient):
         ----------
         mode_name : str, optional
             Name of the sensitivity in the wrist joints' guarded_contact params
-            (e.g. 'sensitivity_default', 'sensitivity_high', 'sensitivity_low').
+            (e.g. 'medium_strength', 'low_strength', 'high_strength').
             None will reset to default
         """
         self._queue_command('end_of_arm', "set_guarded_contact_sensitivity", mode_name)
