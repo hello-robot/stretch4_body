@@ -29,6 +29,9 @@ class FirmwareUpdater():
         self.state['verbose'] = args.verbose
         self.state['no_prompts'] = args.no_prompts
         self.state['install_version'] = args.install_version
+        self.state['force_overwrite_encoder_values'] = getattr(
+            args, 'force_overwrite_encoder_values', False
+        )
 
         # A stale hello-esp32 udev rule (wrong serial) keeps /dev/hello-esp32 from appearing,
         # which would mark the ESP32 invalid below. Re-pin it to the board on the bus first.
@@ -88,14 +91,17 @@ class FirmwareUpdater():
 
         self.print_upload_warning()
 
-        #First check that all calibration present
+        # First verify live USB serial and calibration YAML integrity for every targeted stepper
         for device_name in self.target:
             sketch_name = fwu.get_sketch_name(device_name)
-            if sketch_name == 'hello_stepper2' and not fwu.does_stepper_have_encoder_calibration_YAML(device_name):
-                print('Encoder data has not been stored for %s and should be stored first.' % device_name)
-                print('First run REx_stepper_calibration_flash_to_YAML '+device_name)
-                print('Aborting firmware flash.')
-                return False
+            if sketch_name == 'hello_stepper2':
+                ok, msg = fwu.verify_stepper_calibration_identity(device_name)
+                if not ok:
+                    click.secho(f'ERROR: {msg}', fg='red', bold=True)
+                    click.secho('Aborting firmware flash before erasing any board.', fg='red', bold=True)
+                    return False
+                if not self.verify_stepper_flash_matches_yaml(device_name):
+                    return False
 
         #self.pretty_print_state()
         #Advance the state machine
@@ -365,6 +371,114 @@ class FirmwareUpdater():
         click.secho('PASS: Established comms with device %s ' % device_name.upper(),fg="green")
         return True
 # ########################################################################################################3
+    def verify_stepper_flash_matches_yaml(self, device_name: str) -> bool:
+        """
+        Compare a stepper's live flash encoder calibration table against its fleet YAML.
+
+        Aborts by default if the live flash table differs from the YAML on disk. When
+        `--force-overwrite-encoder-values` is set, requires an explicit interactive
+        confirmation (default: No) regardless of `--no_prompts`.
+
+        Args:
+            device_name: Stepper device name (for example, 'hello-motor-arm').
+
+        Returns:
+            True if the live table matches the YAML, the board has no calibration in flash,
+            dummy mode is enabled, or the user explicitly confirmed the overwrite; False otherwise.
+        """
+        if getattr(self.args, 'dummy', False) or self.state.get('dummy', False):
+            return True
+
+        motor = stretch4_body.core.stepper.Stepper('/dev/' + device_name, backend=0)
+        try:
+            motor.startup()
+            if not motor.hw_valid:
+                click.secho(
+                    f'ERROR: Failed to startup stepper {device_name} for pre-flash calibration verification.',
+                    fg='red',
+                    bold=True,
+                )
+                return False
+
+            motor.pull_status()
+            if not motor.status.get('calibration_rcvd', False):
+                click.secho(
+                    f'NOTE: {device_name} currently has no encoder calibration in flash; '
+                    f'will restore from serial-verified YAML after flashing.',
+                    fg='yellow',
+                )
+                return True
+
+            live_data = motor.read_encoder_calibration_from_flash()
+            yaml_data = motor.read_encoder_calibration_from_YAML()
+        except ValueError as err:
+            click.secho(f'ERROR: {err}', fg='red', bold=True)
+            click.secho('Aborting firmware flash.', fg='red', bold=True)
+            return False
+        finally:
+            try:
+                motor.stop()
+            except Exception:
+                pass
+
+        if not fwu.is_valid_encoder_calibration_table(live_data):
+            click.secho(
+                f'ERROR: Failed to read a valid 16,384-entry calibration table from {device_name} flash. '
+                f'Aborting firmware flash.',
+                fg='red',
+                bold=True,
+            )
+            return False
+
+        matches, max_diff, num_mismatched = fwu.compare_encoder_calibration_tables(live_data, yaml_data)
+        if matches:
+            return True
+
+        click.secho(
+            f'WARNING: Live flash encoder calibration on {device_name} DOES NOT MATCH the fleet YAML on disk '
+            f'({num_mismatched} differing entries, max diff {max_diff:.3f} deg).',
+            fg='red',
+            bold=True,
+        )
+        click.secho(
+            'Overwriting a stepper with a mismatched encoder calibration table can cause '
+            'inverted torque or uncontrolled motor runaway.',
+            fg='red',
+            bold=True,
+        )
+        click.secho(
+            f'Back up the live board first with: REx_stepper_calibration_flash_to_YAML {device_name}',
+            fg='yellow',
+            bold=True,
+        )
+
+        if not self.state.get('force_overwrite_encoder_values', False):
+            click.secho(
+                'Aborting firmware flash. Re-run with --force-overwrite-encoder-values only if '
+                'you are certain the YAML on disk should replace the live flash table.',
+                fg='red',
+                bold=True,
+            )
+            return False
+
+        try:
+            confirmed = click.confirm(
+                f'FORCE OVERWRITE: Replace {device_name} live flash encoder calibration with the '
+                f'differing YAML on disk?',
+                default=False,
+            )
+        except (click.Abort, EOFError):
+            confirmed = False
+
+        if not confirmed:
+            click.secho(
+                f'Overwrite declined for {device_name}. Aborting firmware flash.',
+                fg='red',
+                bold=True,
+            )
+            return False
+        return True
+
     def flash_stepper_calibration(self, device_name):
         if getattr(self.args, 'dummy', False) or getattr(self.state, 'dummy', False):
             click.secho(f'Dummy mode enabled. Bypassing {device_name} stepper calibration flash.', fg="yellow")

@@ -312,9 +312,36 @@ class StepperCalibration(StepperDefn):
         time.sleep(0.5)
         return cid.decode('utf-8')
 
-    def read_encoder_calibration_from_YAML(self):
+    def read_encoder_calibration_from_YAML(self, verify_serial: bool = True) -> list[float]:
+        """
+        Load this stepper's encoder calibration lookup table from the fleet YAML file.
+
+        When verify_serial is True, confirms that the live USB serial number on
+        /dev/<device_name> matches stretch_configuration_params.yaml before returning
+        data, preventing another board's calibration table from being flashed.
+
+        Args:
+            verify_serial: Whether to require the live USB serial to match the
+                configured serial_no before reading the YAML.
+
+        Returns:
+            The encoder calibration lookup table loaded from YAML.
+
+        Raises:
+            ValueError: If verify_serial is True and the live USB serial does not
+                match the configured serial_no.
+        """
         device_name = self.usb[5:]
         sn = self.robot_params[device_name]['serial_no']
+        if verify_serial:
+            from stretch4_body.core.factory import firmware_utils as fwu
+            live_sn = fwu.get_live_device_serial(device_name)
+            if live_sn is not None and live_sn != sn:
+                raise ValueError(
+                    f'Serial number mismatch for {device_name}: live USB board is {live_sn}, '
+                    f'but stretch_configuration_params.yaml has {sn}. '
+                    f'Refusing to load calibration YAML for a different board.'
+                )
         fn = 'calibration_steppers/' + device_name + '_' + sn + '.yaml'
         enc_data = read_fleet_yaml(fn)
         return enc_data
