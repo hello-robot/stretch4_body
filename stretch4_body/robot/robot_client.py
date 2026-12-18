@@ -1371,16 +1371,16 @@ class ToolJointClient(WristJointClient):
     @property
     def task_control(self) -> FlyingGripper:
         """
-        Moves the tool through space, using the base, lift, arm and wrist together.
+        Moves the grasp center of the gripper through space, using the base, lift, arm and wrist together.
 
-        For example, `robot.end_of_arm.gripper.task_control.move_to_pose(xyz=[0.8, 0, 0.9])` moves the tool to a pose
-        in a straight line, and `set_velocity()` steers it in a control loop. Set
-        `task_control.use_tool_attachment_site = False` to move the grasp center of the tool instead of where it is
-        mounted on the wrist.
+        The grasp center is that of the attached tool, such as the point between the fingertips of the SG4 or PG4. For
+        example, `robot.end_of_arm.gripper.task_control.move_to_pose(xyz=[0.8, 0, 0.9])` moves it to a pose in a
+        straight line, and `set_velocity()` steers it in a control loop. To move where the tool is mounted on the wrist
+        instead, use `robot.end_of_arm.task_control`.
 
-        See stretch4_body.core.flying_gripper. The kinematic model of the robot with its tool is loaded on first use,
-        which takes less than a second. Only available through a RobotClient, as robot.end_of_arm.gripper.task_control,
-        since it moves the whole robot.
+        See stretch4_body.core.flying_gripper. It shares the kinematic model of robot.end_of_arm.task_control, which is
+        loaded on first use and takes less than a second. Only available through a RobotClient, since it moves the
+        whole robot. A tool whose model has no grasp center raises ValueError.
         """
         if self._task_control is None:
             robot = self.parent.parent if self.parent is not None else None
@@ -1388,9 +1388,13 @@ class ToolJointClient(WristJointClient):
                 raise RuntimeError(
                     f"{self.joint_name} was created on its own, so it cannot move the rest of the robot. "
                     "Use RobotClient().end_of_arm.gripper instead.")
-            from stretch4_body.core.flying_gripper import FlyingGripper
+            from stretch4_body.core.flying_gripper import GRASP_CENTER_FRAME, FlyingGripper
 
-            self._task_control = FlyingGripper(robot)
+            try:
+                self._task_control = FlyingGripper(
+                    robot, kinematics=self.parent.task_control.kinematics, tool_frame=GRASP_CENTER_FRAME)
+            except ValueError as e:
+                raise ValueError(f"{e} Use robot.end_of_arm.task_control to move the tool attachment site instead.") from e
         return self._task_control
 
 # #####################################################################
@@ -1402,6 +1406,7 @@ class EndOfArmClient(SubsystemClient):
     def __init__(self,name='end_of_arm',parent=None):
         SubsystemClient.__init__(self,name=name,parent=parent)
         self.joints = list(self.robot_params[self.name].get('devices', {}).keys())
+        self._task_control: FlyingGripper | None = None
 
         # These are populated for python typing.
         self.wrist_pitch: WristPitchClient
@@ -1427,6 +1432,29 @@ class EndOfArmClient(SubsystemClient):
             else:
                 client = WristJointClient(joint_name=joint, parent=self)
             setattr(self, joint, client)
+
+    @property
+    def task_control(self) -> FlyingGripper:
+        """
+        Moves the tool attachment site through space, using the base, lift, arm and wrist together.
+
+        The tool attachment site is where the tool is mounted on the wrist, so this works with every tool, including no
+        tool. For example, `robot.end_of_arm.task_control.move_to_pose(xyz=[0.8, 0, 0.9])` moves it to a pose in a
+        straight line, and `set_velocity()` steers it in a control loop. To move the grasp center of a gripper instead,
+        use `robot.end_of_arm.gripper.task_control`.
+
+        See stretch4_body.core.flying_gripper. The kinematic model of the robot with its tool is loaded on first use,
+        which takes less than a second. Only available through a RobotClient, since it moves the whole robot.
+        """
+        if getattr(self, "_task_control", None) is None:  # A user tool's subclass may not call __init__ first
+            if self.parent is None:
+                raise RuntimeError(
+                    f"{self.name} was created on its own, so it cannot move the rest of the robot. "
+                    "Use RobotClient().end_of_arm instead.")
+            from stretch4_body.core.flying_gripper import FlyingGripper
+
+            self._task_control = FlyingGripper(self.parent)
+        return self._task_control
 
     def do_ping(self, joint):
         """

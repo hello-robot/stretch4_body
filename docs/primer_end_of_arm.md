@@ -130,7 +130,7 @@ g = robot.end_of_arm.gripper                # a ToolJointClient, or the tool's o
 g.move_to(0.05)                             # in this tool's command units
 g.pose('open')
 g.tool_metadata.command_to_aperture(0.05)   # convert when you need a shared unit
-g.task_control.move_to_pose(xyz=[0.8, 0, 0.9])  # moves the whole robot, see the Robot Client primer
+g.task_control.move_to_pose(xyz=[0.8, 0, 0.9])  # moves the grasp center with the whole robot, see the Robot Client primer
 ```
 
 Prefer `gripper` over the joint's real name, and go through `tool_metadata` rather than assuming what a number means — `move_to(0.05)` is 5cm of fingertip aperture on PG4 and a near-closed Pct value on SG4. Converting from a shared unit first asks for the same physical result on either:
