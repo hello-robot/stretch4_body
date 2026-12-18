@@ -2,6 +2,7 @@
 import atexit
 import functools
 import itertools
+import json
 import logging
 import threading
 import time
@@ -16,16 +17,23 @@ from stretch4_body.subsystem.sensors.frames import (
     LidarFrame,
     RGBDFrame,
     SensorFrame,
+    SyncedImageFrame,
     SyncedLidarFrame,
 )
-from stretch4_body.subsystem.sensors.streams import StreamSpec
+from stretch4_body.subsystem.sensors.streams import LIDARS, SensorStreams, StreamSpec
 
 if TYPE_CHECKING:
+    from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
+    from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
+    from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
     from stretch4_body.subsystem.sensors.server_connection import ReceivedBundle
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+COMPRESSED_SUFFIX = "_compressed"
+"""The `SensorClient` methods that keep images compressed end with this, as `RGBCameras` members do."""
 
 MAX_SET_AGE_S = 5.0
 """A stream that has not read the current synced set yet gets a new one instead if it is older than this."""
@@ -39,8 +47,10 @@ class SensorStream(Generator, Generic[T]):
     them when it opens the first device.
     """
 
-    def __init__(self, client: "SensorClient", spec: StreamSpec, group: "_SyncGroup", decoder: Callable[[dict, dict], T], timeout: float):
+    def __init__(self, client: "SensorClient", spec: StreamSpec, group: "_SyncGroup", decoder: Callable[[dict, dict], T], timeout: float, name: str | None = None):
         self.spec = spec
+        self.name = name or spec.name
+        """What `SensorFrame.stream` says, which is the name of the `SensorClient` method."""
         self._client = client
         self._group = group
         self._decoder = decoder
@@ -127,7 +137,7 @@ class _SyncGroup:
             bundle, decoded, sync_id = self._bundle, self._decoded, self.sync_id
 
         return SensorFrame(
-            stream=stream.spec.name,
+            stream=stream.name,
             timestamp=bundle.timestamps[key],
             data=stream._decoder(bundle.payloads[key], decoded),
             joint_states={name: dict(value) if isinstance(value, dict) else value
@@ -165,8 +175,21 @@ class SensorClient:
     - `timeout`: Seconds to wait for a frame before raising `SensorTimeoutError`, not counting the time it
       takes to open the sensor.
 
+    The camera streams also take the options of the `stream_*_camera()` functions in `subsystem.cameras`:
+    - `config` (or `configs`, by camera, for the streams of several cameras): Open the camera with an
+      `RGBCameraConfig` of your own, e.g. `RGBCameras.head_left.config_with(fps=15)`. A camera can only be
+      open with one configuration, so this raises `SensorError` while another stream, also in another
+      program, uses the camera with a different one. Not with `use_ros`.
+    - `is_rotate`, `is_rectify`, `is_crop`, `ai_models_to_use`, `detect_aruco_marker_size`: Processing done
+      in your program. Rectifying and ArUco poses use the camera calibration of the computer it runs on.
+    - `is_run_pipeline`: False skips all of the processing above, so the images are as the camera captured
+      them. The `*_compressed()` streams then keep the JPEG bitstream (`ImageFrame.is_compressed()`), which
+      is cheap to pass on, and `ImageFrame.uncompress()` decodes it.
+
     Devices open when the first frame is read, and close a few seconds after their last stream does. The
-    Stretch Body Server owns them, so any number of programs can use the same sensor at once.
+    Stretch Body Server owns them, so any number of programs can use the same sensor at once. It captures
+    every camera as JPEG, so images from the streams without `_compressed` have been through JPEG
+    compression as well, at the configuration's `jpeg_quality`.
 
     `ip_address` is the robot to connect to, or None for this computer. A `SensorClient` also works without
     a `RobotClient`, and on computers that are not set up as a robot.
@@ -206,89 +229,150 @@ class SensorClient:
 
     # --------------------------------------------------------------- cameras
 
-    def camera_left(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, timeout: float = 10.0) -> SensorStream[ImageFrame]:
+    def camera_left(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
         """The left head camera."""
-        return self._stream("camera_left", use_ros, sync, timeout, is_rotate)
+        return self._start_camera(SensorStreams.camera_left, is_compressed=False, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def camera_right(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, timeout: float = 10.0) -> SensorStream[ImageFrame]:
+    def camera_right(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
         """The right head camera."""
-        return self._stream("camera_right", use_ros, sync, timeout, is_rotate)
+        return self._start_camera(SensorStreams.camera_right, is_compressed=False, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def camera_center(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, timeout: float = 10.0) -> SensorStream[ImageFrame]:
+    def camera_center(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
         """The 12 MP center head camera. Adding it while the other head cameras are streaming interrupts
         them for a few seconds, because the device has to be reopened."""
-        return self._stream("camera_center", use_ros, sync, timeout, is_rotate)
+        return self._start_camera(SensorStreams.camera_center, is_compressed=False, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def camera_gripper_left(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, timeout: float = 10.0) -> SensorStream[ImageFrame]:
+    def camera_left_right(self, *, configs: "dict[RGBCameras, RGBCameraConfig]|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[SyncedImageFrame]:
+        """The left and right head cameras, as pairs of images captured together."""
+        return self._start_camera(SensorStreams.camera_left_right, is_compressed=False, configs=configs, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
+
+    def camera_left_right_center(self, *, configs: "dict[RGBCameras, RGBCameraConfig]|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[SyncedImageFrame]:
+        """The left, right and center head cameras, as sets of images captured together. It runs at the rate
+        of the center camera, which is slower. To keep left and right at their own rate, zip `camera_left_right()`
+        with `camera_center(sync=False)` and use the center's `poll()`. `is_crop` leaves the center image whole."""
+        return self._start_camera(SensorStreams.camera_left_right_center, is_compressed=False, configs=configs, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
+
+    def camera_gripper_left(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
         """The left camera of the gripper's stereo pair."""
-        return self._stream("camera_gripper_left", use_ros, sync, timeout, is_rotate)
+        return self._start_camera(SensorStreams.camera_gripper_left, is_compressed=False, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def camera_gripper_right(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, timeout: float = 10.0) -> SensorStream[ImageFrame]:
+    def camera_gripper_right(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
         """The right camera of the gripper's stereo pair."""
-        return self._stream("camera_gripper_right", use_ros, sync, timeout, is_rotate)
+        return self._start_camera(SensorStreams.camera_gripper_right, is_compressed=False, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def camera_gripper_depth(self, *, use_ros: bool = False, sync: bool = True, timeout: float = 10.0) -> SensorStream[ImageFrame]:
+    def camera_gripper_depth(self, *, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
         """The gripper's stereo depth map, in millimeters, aligned to `camera_gripper_right`."""
-        return self._stream("camera_gripper_depth", use_ros, sync, timeout)
+        return self._stream(SensorStreams.camera_gripper_depth, use_ros, sync, timeout)
+
+    # The compressed twins of the streams above, as `stream_*_camera_compressed()` are of `stream_*_camera()`.
+    # They differ only with `is_run_pipeline=False`, which keeps the JPEG bitstream instead of decoding it.
+
+    def camera_left_compressed(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
+        """The left head camera, as JPEG."""
+        return self._start_camera(SensorStreams.camera_left, is_compressed=True, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
+
+    def camera_right_compressed(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
+        """The right head camera, as JPEG."""
+        return self._start_camera(SensorStreams.camera_right, is_compressed=True, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
+
+    def camera_center_compressed(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
+        """The center head camera, as JPEG. See `camera_center()` about opening it late."""
+        return self._start_camera(SensorStreams.camera_center, is_compressed=True, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
+
+    def camera_left_right_compressed(self, *, configs: "dict[RGBCameras, RGBCameraConfig]|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[SyncedImageFrame]:
+        """The left and right head cameras, as JPEG."""
+        return self._start_camera(SensorStreams.camera_left_right, is_compressed=True, configs=configs, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
+
+    def camera_left_right_center_compressed(self, *, configs: "dict[RGBCameras, RGBCameraConfig]|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[SyncedImageFrame]:
+        """The left, right and center head cameras, as JPEG. See `camera_left_right_center()` about its rate."""
+        return self._start_camera(SensorStreams.camera_left_right_center, is_compressed=True, configs=configs, is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
+
+    def camera_gripper_left_compressed(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
+        """The left camera of the gripper's stereo pair, as JPEG."""
+        return self._start_camera(SensorStreams.camera_gripper_left, is_compressed=True, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
+
+    def camera_gripper_right_compressed(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, is_rectify: bool=False, is_crop: bool=False, ai_models_to_use: "list[AIModelWrapper]|None"=None, detect_aruco_marker_size: float|None=None, is_run_pipeline: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImageFrame]:
+        """The right camera of the gripper's stereo pair, as JPEG."""
+        return self._start_camera(SensorStreams.camera_gripper_right, is_compressed=True, configs=_configs_of(config), is_rotate=is_rotate, is_rectify=is_rectify, is_crop=is_crop, ai_models_to_use=ai_models_to_use, detect_aruco_marker_size=detect_aruco_marker_size, is_run_pipeline=is_run_pipeline, use_ros=use_ros, sync=sync, timeout=timeout)
 
     # ------------------------------------------------------------------- IMU
 
-    def imu_gripper(self, *, use_ros: bool = False, sync: bool = True, timeout: float = 10.0) -> SensorStream[ImuFrame]:
+    def imu_gripper(self, *, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[ImuFrame]:
         """The 100 Hz IMU in the gripper camera. `frame.data.history` has the readings in between your frames.
         With `sync=True` it runs at the rate of your slowest stream, so use `sync=False` to react quickly."""
-        return self._stream("imu_gripper", use_ros, sync, timeout)
+        return self._stream(SensorStreams.imu_gripper, use_ros, sync, timeout)
 
     # ---------------------------------------------------------------- lidars
 
-    def lidar_left(self, *, use_ros: bool = False, sync: bool = True, timeout: float = 10.0) -> SensorStream[LidarFrame]:
+    def lidar_left(self, *, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[LidarFrame]:
         """The left lidar."""
-        return self._stream("lidar_left", use_ros, sync, timeout)
+        return self._stream(SensorStreams.lidar_left, use_ros, sync, timeout)
 
-    def lidar_right(self, *, use_ros: bool = False, sync: bool = True, timeout: float = 10.0) -> SensorStream[LidarFrame]:
+    def lidar_right(self, *, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[LidarFrame]:
         """The right lidar."""
-        return self._stream("lidar_right", use_ros, sync, timeout)
+        return self._stream(SensorStreams.lidar_right, use_ros, sync, timeout)
 
-    def lidar_both(self, *, use_ros: bool = False, sync: bool = True, timeout: float = 10.0) -> SensorStream[SyncedLidarFrame]:
+    def lidar_both(self, *, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[SyncedLidarFrame]:
         """Both lidars, as pairs of sweeps from the same moment."""
-        return self._stream("lidar_both", use_ros, sync, timeout)
+        return self._stream(SensorStreams.lidar_both, use_ros, sync, timeout)
 
     # ----------------------------------------------------------------- RGB-D
 
-    def rgbd_left(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, use_left_lidar: bool = True, use_right_lidar: bool = True, timeout: float = 10.0) -> SensorStream[RGBDFrame]:
+    def rgbd_left(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, use_left_lidar: bool=True, use_right_lidar: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[RGBDFrame]:
         """The left head camera with depth from the lidars."""
-        return self._stream("rgbd_left", use_ros, sync, timeout, is_rotate, use_left_lidar, use_right_lidar)
+        return self._start_rgbd(SensorStreams.rgbd_left, config=config, is_rotate=is_rotate, use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def rgbd_right(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, use_left_lidar: bool = True, use_right_lidar: bool = True, timeout: float = 10.0) -> SensorStream[RGBDFrame]:
+    def rgbd_right(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, use_left_lidar: bool=True, use_right_lidar: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[RGBDFrame]:
         """The right head camera with depth from the lidars."""
-        return self._stream("rgbd_right", use_ros, sync, timeout, is_rotate, use_left_lidar, use_right_lidar)
+        return self._start_rgbd(SensorStreams.rgbd_right, config=config, is_rotate=is_rotate, use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def rgbd_center(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, use_left_lidar: bool = True, use_right_lidar: bool = True, timeout: float = 10.0) -> SensorStream[RGBDFrame]:
+    def rgbd_center(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, use_left_lidar: bool=True, use_right_lidar: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[RGBDFrame]:
         """The center head camera with depth from the lidars. See `camera_center()` about opening it late."""
-        return self._stream("rgbd_center", use_ros, sync, timeout, is_rotate, use_left_lidar, use_right_lidar)
+        return self._start_rgbd(SensorStreams.rgbd_center, config=config, is_rotate=is_rotate, use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def rgbd_gripper_left(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, timeout: float = 10.0) -> SensorStream[RGBDFrame]:
+    def rgbd_gripper_left(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[RGBDFrame]:
         """The gripper's left camera with its stereo depth, which is moved over from the right camera. Expect
         gaps where only one of the two cameras sees a surface."""
-        return self._stream("rgbd_gripper_left", use_ros, sync, timeout, is_rotate)
+        return self._start_rgbd(SensorStreams.rgbd_gripper_left, config=config, is_rotate=is_rotate, use_left_lidar=False, use_right_lidar=False, use_ros=use_ros, sync=sync, timeout=timeout)
 
-    def rgbd_gripper_right(self, *, use_ros: bool = False, sync: bool = True, is_rotate: bool = True, timeout: float = 10.0) -> SensorStream[RGBDFrame]:
+    def rgbd_gripper_right(self, *, config: "RGBCameraConfig|None"=None, is_rotate: bool=True, use_ros: bool=False, sync: bool=True, timeout: float=10.0) -> SensorStream[RGBDFrame]:
         """The gripper's right camera with its stereo depth."""
-        return self._stream("rgbd_gripper_right", use_ros, sync, timeout, is_rotate)
+        return self._start_rgbd(SensorStreams.rgbd_gripper_right, config=config, is_rotate=is_rotate, use_left_lidar=False, use_right_lidar=False, use_ros=use_ros, sync=sync, timeout=timeout)
 
     # -------------------------------------------------------------- internals
 
-    def _stream(self, name: str, use_ros: bool, sync: bool, timeout: float, is_rotate: bool = True,
+    def _start_camera(self, stream: SensorStreams, is_compressed: bool, configs: "dict[RGBCameras, RGBCameraConfig]|None", is_rotate: bool, is_rectify: bool, is_crop: bool, ai_models_to_use: "list[AIModelWrapper]|None", detect_aruco_marker_size: float|None, is_run_pipeline: bool, use_ros: bool, sync: bool, timeout: float) -> SensorStream:
+        from stretch4_body.subsystem.sensors.payloads import ImageDecoder, ImageOptions
+
+        options = ImageOptions(
+            is_compressed=is_compressed,
+            is_rotate=is_rotate,
+            is_rectify=is_rectify,
+            is_crop=is_crop,
+            ai_models_to_use=tuple(ai_models_to_use or ()),
+            detect_aruco_marker_size=detect_aruco_marker_size,
+            is_run_pipeline=is_run_pipeline,
+        )
+        name = f"{stream.name}{COMPRESSED_SUFFIX}" if is_compressed else stream.name
+        return self._stream(stream, use_ros, sync, timeout, configs=configs, decoder=ImageDecoder(options), name=name)
+
+    def _start_rgbd(self, stream: SensorStreams, config: "RGBCameraConfig|None", is_rotate: bool, use_left_lidar: bool, use_right_lidar: bool, use_ros: bool, sync: bool, timeout: float) -> SensorStream[RGBDFrame]:
+        return self._stream(stream, use_ros, sync, timeout, is_rotate=is_rotate, use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, configs=_configs_of(config))
+
+    def _stream(self, stream: SensorStreams, use_ros: bool, sync: bool, timeout: float, is_rotate: bool = True,
                 use_left_lidar: bool = False, use_right_lidar: bool = False,
-                decoder: Callable[[dict, dict], T] | None = None) -> SensorStream:
-        """`decoder` turns a payload into `SensorFrame.data`, for code that needs something else than the usual frames."""
-        lidars = tuple(side for side, used in (("left", use_left_lidar), ("right", use_right_lidar)) if used)
-        spec = StreamSpec(name, use_ros=use_ros, lidars=lidars)
+                configs: "dict[RGBCameras, RGBCameraConfig] | None" = None,
+                decoder: Callable[[dict, dict], T] | None = None, name: str | None = None) -> SensorStream:
+        """`decoder` turns a payload into `SensorFrame.data`, for code that needs something else than the usual
+        frames. `name` is what the frames say they came from, if not `stream`."""
+        lidars = tuple(side for side, used in zip(LIDARS, (use_left_lidar, use_right_lidar)) if used)
+        spec = StreamSpec(stream, use_ros=use_ros, lidars=lidars, configs=_spec_configs(configs))
         # A stream that is not synced to the others is simply in a group by itself.
         group = self._sync_group if sync else _SyncGroup(self)
         if decoder is None:
             from stretch4_body.subsystem.sensors.payloads import decode_payload
             decoder = functools.partial(decode_payload, is_rotate)
-        return SensorStream(self, spec, group, decoder, timeout)
+        return SensorStream(self, spec, group, decoder, timeout, name=name)
 
     def _register(self, spec: StreamSpec, group: _SyncGroup) -> int:
         with self._lock:
@@ -324,3 +408,18 @@ class SensorClient:
                 self._update_lease()
             connection = self._connection
         return connection.next_bundle(group.id, self._specs(group), after, timeout, block)
+
+
+def _configs_of(config: "RGBCameraConfig|None") -> "dict[RGBCameras, RGBCameraConfig]|None":
+    """The `configs` of a stream of one camera, from its `config`."""
+    return None if config is None else {config.camera_type: config}
+
+
+def _spec_configs(configs: "dict[RGBCameras, RGBCameraConfig]|None") -> tuple[tuple[str, str], ...]:
+    """`configs` as `StreamSpec.configs`. The channels are named after the uncompressed cameras."""
+    pairs = []
+    for camera_type, config in (configs or {}).items():
+        if config.camera_type.base != camera_type.base:
+            raise ValueError(f"The configuration given for {camera_type.name} is for {config.camera_type.name}.")
+        pairs.append((camera_type.base.name, json.dumps(config.to_dict(), sort_keys=True)))
+    return tuple(sorted(pairs))

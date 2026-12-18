@@ -11,9 +11,11 @@ from stretch4_body.subsystem.sensors.frames import (
     LidarFrame,
     RGBDFrame,
     SensorFrame,
+    SyncedImageFrame,
     SyncedLidarFrame,
 )
 from stretch4_body.subsystem.sensors.sensor_client import SensorClient, SensorStream
+from stretch4_body.subsystem.sensors.streams import SensorStreams
 
 __all__ = [
     "ImageFrame",
@@ -26,6 +28,8 @@ __all__ = [
     "SensorError",
     "SensorFrame",
     "SensorStream",
+    "SensorStreams",
     "SensorTimeoutError",
+    "SyncedImageFrame",
     "SyncedLidarFrame",
 ]

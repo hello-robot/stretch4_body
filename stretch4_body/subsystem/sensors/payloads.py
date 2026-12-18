@@ -4,9 +4,11 @@ This happens in two steps. `PayloadBuilder` runs on the robot, where the calibra
 compact payload that can cross the network. `decode_payload()` runs wherever the user's code is and
 turns the payload into a frame.
 """
+import json
 import threading
 from concurrent.futures import Future
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 import cv2
 import numpy as np
@@ -19,10 +21,15 @@ from stretch4_body.subsystem.sensors.frames import (
     ImuHistory,
     LidarFrame,
     RGBDFrame,
+    SyncedImageFrame,
     SyncedLidarFrame,
 )
-from stretch4_body.subsystem.sensors.streams import HEAD_RGBD_STREAMS, ROS_PREFIX, StreamSpec
+from stretch4_body.subsystem.sensors.streams import ROS_PREFIX, SensorStreams, StreamSpec
 from stretch4_body.subsystem.sensors.sync import Sample
+
+if TYPE_CHECKING:
+    from stretch4_body.subsystem.cameras.controllers.camera_pipeline_controller import RGBPipelineController
+    from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
 
 
 OPTICAL_TO_GRIPPER = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
@@ -57,22 +64,22 @@ class PayloadBuilder:
         reading since the last set, for channels where the ones in between matter."""
         by_name = _by_name(spec, samples)
 
-        if spec.name in HEAD_RGBD_STREAMS:
+        if spec.stream.is_head_rgbd:
             return self._head_rgbd(spec, by_name, clock_offset, clouds[spec.lidars].result())
-        if spec.name.startswith("rgbd_"):
-            camera = spec.name.removeprefix("rgbd_")
+        if spec.stream.is_rgbd:
+            camera = spec.stream.channels[0]
             return {
                 "kind": "gripper_rgbd",
-                "image": self._image(camera, by_name[camera], clock_offset),
+                "image": self._image(camera, by_name[camera], clock_offset, spec),
                 "depth": self._depth(by_name["gripper_depth"]),
                 **self._gripper_model(camera),
             }
-        if spec.name.startswith("lidar_"):
+        if spec.stream.is_lidar:
             return {"kind": "lidar", "frames": [
                 {"lidar": name.removeprefix("lidar_"), "timestamp": sample.timestamp + clock_offset,
                  "points": sample.data.points, "intensity": sample.data.intensity}
                 for name, sample in by_name.items()]}
-        if spec.name == "imu_gripper":
+        if spec.stream is SensorStreams.imu_gripper:
             readings = histories[spec.channels[0]]
             return {
                 "kind": "imu",
@@ -81,12 +88,14 @@ class PayloadBuilder:
                 "angular_velocity": np.array([reading.data.angular_velocity for reading in readings]),
                 "orientation": np.array([reading.data.orientation for reading in readings]),
             }
-        if spec.name == "camera_gripper_depth":
+        if spec.stream is SensorStreams.camera_gripper_depth:
             sample = by_name["gripper_depth"]
             return {"kind": "depth", "camera": "gripper_depth", "timestamp": sample.timestamp + clock_offset,
                     "frame_number": sample.data.frame_number, "depth": self._depth(sample)}
-        (camera, sample), = by_name.items()
-        return {"kind": "image", "image": self._image(camera, sample, clock_offset)}
+        images = [self._image(camera, sample, clock_offset, spec) for camera, sample in by_name.items()]
+        if len(images) == 1:
+            return {"kind": "image", "image": images[0]}
+        return {"kind": "images", "images": images}
 
     @staticmethod
     def _linear_acceleration(spec: StreamSpec, reading) -> np.ndarray:
@@ -96,13 +105,15 @@ class PayloadBuilder:
         return reading.linear_acceleration - _gravity(reading.orientation)
 
     @staticmethod
-    def _image(camera: str, sample: Sample, clock_offset: float) -> dict:
+    def _image(camera: str, sample: Sample, clock_offset: float, spec: StreamSpec) -> dict:
         from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 
+        config = spec.config_of(camera)
+        rotate_k = (json.loads(config)["rotate_number_of_times"] if config is not None
+                    else RGBCameras[camera].config.rotate_number_of_times)
         return {"camera": camera, "timestamp": sample.timestamp + clock_offset,
                 "frame_number": sample.data.frame_number, "pixels": sample.data.image,
-                "is_compressed": sample.data.is_compressed(),
-                "rotate_k": RGBCameras[camera].config.rotate_number_of_times}
+                "is_compressed": sample.data.is_compressed(), "rotate_k": rotate_k}
 
     @staticmethod
     def _depth(sample: Sample) -> np.ndarray:
@@ -158,7 +169,7 @@ class PayloadBuilder:
     def _head_rgbd(self, spec, by_name, clock_offset, points_base) -> dict:
         from stretch4_body.subsystem.cameras.emulated_rgbd import project_points_to_depth
 
-        camera = spec.name.replace("rgbd_", "head_")
+        camera = spec.stream.channels[0]
         model = self._head_model(camera)
         calibration, T_base_to_cam = model["calibration"], model["T_base_to_cam"]
         projection = project_points_to_depth(
@@ -166,7 +177,7 @@ class PayloadBuilder:
         # The depth image and camera-frame points are rebuilt from these, which is far less to send.
         return {
             "kind": "head_rgbd",
-            "image": self._image(camera, by_name[camera], clock_offset),
+            "image": self._image(camera, by_name[camera], clock_offset, spec),
             "shape": [calibration.height, calibration.width],
             "rows": projection.rows.astype(np.uint16),
             "columns": projection.columns.astype(np.uint16),
@@ -200,8 +211,8 @@ def decode_payload(is_rotate: bool, payload: dict, decoded: dict[int, np.ndarray
     """The frame a payload describes. `decoded` caches images between the streams of one set, so a camera
     used by both its image and RGB-D streams is only decompressed once."""
     kind = payload["kind"]
-    if kind == "image":
-        return _decode_image(payload["image"], is_rotate, decoded)
+    if kind in ("image", "images"):
+        return ImageDecoder(ImageOptions(is_rotate=is_rotate))(payload, decoded)
     if kind == "depth":
         depth = _depth_map(payload)
         raw = depth.view()
@@ -244,7 +255,8 @@ def _decode_imu(payload: dict) -> ImuFrame:
     )
 
 
-def _decode_image(payload: dict, is_rotate: bool, decoded: dict[int, np.ndarray]) -> ImageFrame:
+def _decoded_pixels(payload: dict, decoded: dict[int, np.ndarray]) -> np.ndarray:
+    """The image as the sensor captured it, read-only, and decoded only once for every stream of a set."""
     pixels = payload["pixels"]
     if id(pixels) not in decoded:
         raw = cv2.imdecode(np.asarray(pixels), cv2.IMREAD_COLOR) if payload["is_compressed"] else pixels.copy()
@@ -252,9 +264,101 @@ def _decode_image(payload: dict, is_rotate: bool, decoded: dict[int, np.ndarray]
             raise RuntimeError(f"Could not decode an image from {payload['camera']}.")
         raw.flags.writeable = False
         decoded[id(pixels)] = raw
-    raw = decoded[id(pixels)]
+    return decoded[id(pixels)]
+
+
+def _decode_image(payload: dict, is_rotate: bool, decoded: dict[int, np.ndarray]) -> ImageFrame:
+    raw = _decoded_pixels(payload, decoded)
     image = np.rot90(raw, k=payload["rotate_k"]) if is_rotate else raw
     return ImageFrame(payload["camera"], payload["timestamp"], payload["frame_number"], image.copy(), raw)
+
+
+def _still_compressed_image(payload: dict) -> ImageFrame:
+    bitstream = np.array(payload["pixels"])
+    raw = bitstream.view()
+    raw.flags.writeable = False
+    return ImageFrame(payload["camera"], payload["timestamp"], payload["frame_number"], bitstream, raw,
+                      compression_format="jpeg")
+
+
+@dataclass(frozen=True)
+class ImageOptions:
+    """What a camera stream does to each image. These are the options of the `stream_*_camera()` functions."""
+
+    is_compressed: bool = False
+    """Whether it is a `*_compressed()` stream. Those keep the JPEG bitstream when `is_run_pipeline` is False."""
+    is_rotate: bool = True
+    is_rectify: bool = False
+    is_crop: bool = False
+    ai_models_to_use: tuple["AIModelWrapper", ...] = ()
+    detect_aruco_marker_size: float | None = None
+    is_run_pipeline: bool = True
+    """False delivers the image as captured, without any of the options above."""
+
+    @property
+    def needs_camera_pipeline(self) -> bool:
+        """Whether an option needs `RGBPipelineController`, rather than just decoding and rotating."""
+        return (self.is_rectify or self.is_crop or bool(self.ai_models_to_use)
+                or self.detect_aruco_marker_size is not None)
+
+
+class ImageDecoder:
+    """Turns "image" and "images" payloads into the frames of a camera stream.
+
+    Rectifying, cropping and detection run `RGBPipelineController.run_pipeline()`, the same code as in the
+    `stream_*_camera()` functions. It imports `subsystem.cameras`, and rectifying and ArUco poses use the camera
+    calibration in the fleet directory of the computer this runs on.
+    """
+
+    def __init__(self, options: ImageOptions):
+        self.options = options
+        self._pipelines: dict[str, "RGBPipelineController"] = {}
+
+    def __call__(self, payload: dict, decoded: dict[int, np.ndarray]) -> ImageFrame | SyncedImageFrame:
+        if payload["kind"] == "image":
+            return self._frame(payload["image"], decoded, is_synced=False)
+        frames = [self._frame(image, decoded, is_synced=True) for image in payload["images"]]
+        left, right, *center = frames
+        return SyncedImageFrame(timestamp=left.timestamp, left=left, right=right, center=center[0] if center else None)
+
+    def _frame(self, payload: dict, decoded: dict[int, np.ndarray], is_synced: bool) -> ImageFrame:
+        options = self.options
+        if not options.is_run_pipeline:
+            if options.is_compressed and payload["is_compressed"]:
+                return _still_compressed_image(payload)
+            return _decode_image(payload, is_rotate=False, decoded=decoded)
+        if not options.needs_camera_pipeline:
+            return _decode_image(payload, options.is_rotate, decoded)
+
+        from stretch4_body.subsystem.cameras.models.image_frame import ImageFrame as CameraImageFrame
+
+        raw = _decoded_pixels(payload, decoded)
+        frame = CameraImageFrame(timestamp=payload["timestamp"], frame_number=payload["frame_number"], image=raw.copy())
+        self._pipeline(payload["camera"], is_synced).run_pipeline(frame)
+        return ImageFrame(payload["camera"], payload["timestamp"], payload["frame_number"],
+                          np.ascontiguousarray(frame.image), raw, ai_model_results=frame.ai_model_results)
+
+    def _pipeline(self, camera: str, is_synced: bool) -> "RGBPipelineController":
+        """One per camera, since it keeps the camera's rectification maps."""
+        if camera not in self._pipelines:
+            from stretch4_body.subsystem.cameras.controllers.camera_pipeline_controller import RGBPipelineController
+            from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
+
+            camera_type = RGBCameras[camera]
+            options = self.options
+            self._pipelines[camera] = RGBPipelineController(
+                camera_type=camera_type,
+                recording_directory=None,
+                show_image_in=None,
+                is_rotate=options.is_rotate,
+                is_rectify=options.is_rectify,
+                # As in stream_left_right_center_camera(), which does not crop the center camera.
+                is_crop=options.is_crop and not (is_synced and camera_type.is_center()),
+                ai_models_to_use=list(options.ai_models_to_use),
+                detect_aruco_marker_size=options.detect_aruco_marker_size,
+                is_open_camera=False,
+            )
+        return self._pipelines[camera]
 
 
 def _depth_map(payload: dict) -> np.ndarray:

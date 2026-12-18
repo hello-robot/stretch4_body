@@ -1,10 +1,12 @@
 """SensorClient and the sensor server, with fake devices: no robot or ROS needed."""
 import itertools
+import json
 import socket
 import threading
 import time
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 import zmq
@@ -19,13 +21,16 @@ from stretch4_body.subsystem.sensors import (
 from stretch4_body.subsystem.sensors import hub as hub_module
 from stretch4_body.subsystem.sensors import sensor_server as sensor_server_module
 from stretch4_body.subsystem.sensors import server_connection
+from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
+from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
 from stretch4_body.subsystem.sensors.hub import SensorHub
 from stretch4_body.subsystem.sensors.joint_states import extract_joint_states
-from stretch4_body.subsystem.sensors.payloads import PayloadBuilder, decode_payload
+from stretch4_body.subsystem.sensors.frames import SyncedImageFrame
+from stretch4_body.subsystem.sensors.payloads import ImageDecoder, ImageOptions, PayloadBuilder, decode_payload
 from stretch4_body.subsystem.sensors.sensor_server import SensorServer, SensorServerProcess
 from stretch4_body.subsystem.sensors.sources import LidarPoints, SensorSource
-from stretch4_body.subsystem.sensors.streams import StreamSpec
+from stretch4_body.subsystem.sensors.streams import SensorStreams, StreamSpec
 from stretch4_body.subsystem.sensors.sync import LidarClock, Sample, select_synced, system_clock_offset, to_monotonic
 from stretch4_body.subsystem.sensors.wire import pack, unpack
 
@@ -42,11 +47,13 @@ class FakeSource(SensorSource):
         self.description = name
         self.always, self.optional, self.rate_hz = frozenset(always), frozenset(optional), rate_hz
         self.opened_with = []
+        self.configs_opened_with = []
         self.fail_with = None
         self.frozen = False
 
-    def _open_device(self, channels):
+    def _open_device(self, channels, configs):
         self.opened_with.append(self.always | (channels & self.optional))
+        self.configs_opened_with.append(configs)
         return self.opened_with[-1]
 
     def _read(self):
@@ -346,9 +353,107 @@ def test_new_imu_stream_has_no_history(client):
 def test_imu_over_ros_has_gravity_removed_again():
     reading = SimpleNamespace(linear_acceleration=np.array([1.0, -9.80665, 0.0]), angular_velocity=np.zeros(3),
                               orientation=LEVEL_OPTICAL_ORIENTATION)
-    spec = StreamSpec("imu_gripper", use_ros=True)
+    spec = StreamSpec(SensorStreams.imu_gripper, use_ros=True)
     payload = PayloadBuilder().build(spec, {"ros:gripper_imu": None}, 0.0, {}, {"ros:gripper_imu": [Sample(1.0, reading)]})
     assert decode_payload(True, payload, {}).linear_acceleration == pytest.approx([0.0, -1.0, 0.0], abs=1e-6)
+
+
+# ---------------------------------------------------------------- cameras
+
+
+def test_left_right_and_center_together(client, sources):
+    pairs = client.camera_left_right()
+    triples = client.camera_left_right_center()
+    pair, triple = next(pairs), next(triples)
+    assert isinstance(pair.data, SyncedImageFrame) and pair.stream == "camera_left_right"
+    assert pair.data.left.image.shape == (6, 4, 3) and pair.data.right.camera == "head_right"
+    assert pair.data.center is None
+    assert triple.data.center.camera == "head_center" and triple.sync_id == pair.sync_id
+    assert sources["head"].opened_with == [{"head_left", "head_right", "head_center"}]
+
+
+def test_compressed_streams_are_named_after_their_method(client):
+    frame = next(client.camera_left_compressed())
+    assert frame.stream == "camera_left_compressed" and frame.data.image.shape == (6, 4, 3)
+
+
+def test_camera_is_opened_with_its_configuration(client, sources):
+    next(client.camera_left(config=RGBCameras.head_left.config_with(fps=15)))
+    assert json.loads(sources["head"].configs_opened_with[-1]["head_left"])["fps"] == 15
+
+
+def test_default_configuration_given_or_not_is_the_same(client, sources, start_server):
+    with SensorClient() as other:
+        next(client.camera_left(config=RGBCameras.head_left_compressed.config))
+        next(other.camera_left())
+    assert len(sources["head"].opened_with) == 1
+
+
+def test_another_configuration_waits_until_the_camera_is_free(client, sources):
+    with SensorClient() as other:
+        stream = other.camera_left(config=RGBCameras.head_left.config_with(fps=15))
+        next(stream)
+        with pytest.raises(SensorError, match="fps 30 instead of 15"):
+            next(client.camera_left())
+        stream.close()
+        time.sleep(0.5)  # The other client lets go of the camera in the background.
+        assert next(client.camera_left()).data.image.shape == (6, 4, 3)
+    assert len(sources["head"].opened_with) == 2
+    assert json.loads(sources["head"].configs_opened_with[-1]["head_left"])["fps"] == 30
+
+
+def test_streams_of_one_client_cannot_disagree_on_a_configuration(client):
+    left = client.camera_left(config=RGBCameras.head_left.config_with(fps=15))
+    pair = client.camera_left_right()
+    with pytest.raises(SensorError, match="different configurations"):
+        next(zip(left, pair))
+
+
+def test_configuration_must_fit_the_stream(client):
+    with pytest.raises(ValueError, match="cannot be used with camera_left"):
+        client.camera_left(config=RGBCameras.head_right.config)
+    with pytest.raises(ValueError, match="is for head_right"):
+        client.camera_left_right(configs={RGBCameras.head_left: RGBCameras.head_right.config})
+    with pytest.raises(ValueError, match="use_ros"):
+        client.camera_left(config=RGBCameras.head_left.config, use_ros=True)
+
+
+def _image_payload(camera="head_left", shape=(100, 200), is_compressed=True):
+    image = np.random.default_rng(0).integers(0, 255, (*shape, 3), dtype=np.uint8)
+    pixels = cv2.imencode(".jpg", image)[1].ravel() if is_compressed else image
+    return {"kind": "image", "image": {"camera": camera, "timestamp": 1.0, "frame_number": 7, "pixels": pixels,
+                                       "is_compressed": is_compressed, "rotate_k": 1}}
+
+
+def test_compressed_without_pipeline_keeps_the_jpeg():
+    payload = _image_payload()
+    frame = ImageDecoder(ImageOptions(is_compressed=True, is_run_pipeline=False))(payload, {})
+    assert frame.is_compressed() and frame.image.ndim == 1
+    assert frame.uncompress().shape == (100, 200, 3) and not frame.is_compressed()
+    unrotated = ImageDecoder(ImageOptions(is_run_pipeline=False))(payload, {})
+    assert not unrotated.is_compressed() and unrotated.image.shape == (100, 200, 3)
+
+
+class CountPixels(AIModelWrapper):
+    def name(self):
+        return "count"
+
+    def run_model(self, color_image):
+        return color_image.shape[0] * color_image.shape[1]
+
+
+def test_processing_is_the_same_as_in_stream_functions():
+    frame = ImageDecoder(ImageOptions(is_crop=True, ai_models_to_use=(CountPixels(),)))(_image_payload(), {})
+    # Rotated to 200x100, then 20% off the left, 10% off the right, 20% off the top and 10% off the bottom.
+    assert frame.image.shape == (140, 70, 3) and frame.image_raw.shape == (100, 200, 3)
+    assert frame.ai_model_results == [140 * 70]
+
+
+def test_center_is_not_cropped_with_the_others():
+    payload = {"kind": "images", "images": [_image_payload(camera)["image"]
+                                            for camera in ("head_left", "head_right", "head_center")]}
+    frames = ImageDecoder(ImageOptions(is_crop=True))(payload, {})
+    assert frames.left.image.shape == (140, 70, 3) and frames.center.image.shape == (200, 100, 3)
 
 
 def test_rgbd_needs_a_lidar(client):

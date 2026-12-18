@@ -27,6 +27,37 @@ class ImageFrame:
     a uint16 depth map in millimeters where 0 is no reading."""
     image_raw: np.ndarray
     """The image as the sensor captured it, not rotated. Read-only, since streams can share it."""
+    compression_format: str = ""
+    """"jpeg" when `image` and `image_raw` are still the JPEG bitstream, which is what `*_compressed()` streams
+    opened with `is_run_pipeline=False` deliver. Empty once decoded."""
+    ai_model_results: list | None = None
+    """What each of the stream's `ai_models_to_use` found, in the same order."""
+
+    def is_compressed(self) -> bool:
+        return self.compression_format != ""
+
+    def uncompress(self) -> np.ndarray:
+        """Decodes a compressed frame in place, and returns the image. It stays as the sensor captured it, not rotated."""
+        if self.is_compressed():
+            import cv2
+
+            raw = cv2.imdecode(np.asarray(self.image_raw), cv2.IMREAD_COLOR)
+            if raw is None:
+                raise RuntimeError(f"Could not decode an image from {self.camera}.")
+            raw.flags.writeable = False
+            self.image, self.image_raw, self.compression_format = raw.copy(), raw, ""
+        return self.image
+
+
+@dataclass
+class SyncedImageFrame:
+    """Head camera images captured together, from `camera_left_right()` or `camera_left_right_center()`."""
+
+    timestamp: float
+    """When the left image was captured."""
+    left: ImageFrame
+    right: ImageFrame
+    center: ImageFrame | None = None
 
 
 @dataclass
@@ -111,7 +142,7 @@ class SensorFrame(Generic[T]):
     """The generator this came from, e.g. "camera_left"."""
     timestamp: float
     data: T
-    """An `ImageFrame`, `LidarFrame`, `SyncedLidarFrame`, `RGBDFrame` or `ImuFrame`."""
+    """An `ImageFrame`, `SyncedImageFrame`, `LidarFrame`, `SyncedLidarFrame`, `RGBDFrame` or `ImuFrame`."""
     joint_states: dict = field(repr=False)
     """Your own copy of the joint states nearest to when this set of frames was captured. Uses the names
     of `robot.status`, e.g. `joint_states["lift"]["pos"]`, plus a "timestamp"."""

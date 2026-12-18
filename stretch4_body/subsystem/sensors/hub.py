@@ -2,6 +2,8 @@
 
 There is one, inside the Stretch Body Server's sensor process, and every `SensorClient` shares it.
 """
+import functools
+import json
 import logging
 import os
 import threading
@@ -60,6 +62,37 @@ class Bundle:
     """The frame used from each channel. Pass it back as `after` to only get newer ones."""
 
 
+@dataclass(frozen=True)
+class _Lease:
+    channels: frozenset[str]
+    configs: frozenset[tuple[str, str]]
+    """(channel, configuration) for every camera the owner streams, resolved by `resolve_config()`."""
+    expiry: float
+
+
+@functools.lru_cache(maxsize=64)
+def resolve_config(channel: str, config: str | None) -> str:
+    """The configuration a camera is opened with, as canonical JSON, so that two streams asking for the same one
+    compare equal. `config` is a `StreamSpec` configuration, or None for the one in `CAMERA_CONFIGS`."""
+    from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
+    from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
+
+    camera = RGBCameras[channel]
+    try:
+        resolved = camera.config if config is None else RGBCameraConfig.from_dict(json.loads(config))
+        # Every camera is captured as JPEG here. See HeadCameraSource.
+        resolved = camera.compressed.config_or(resolved)
+    except (KeyError, TypeError, ValueError) as error:
+        raise SensorError(f"Invalid camera configuration for {channel}: {error!r}") from error
+    return json.dumps(resolved.to_dict(), sort_keys=True)
+
+
+def _differences(config: str, other: str) -> str:
+    config, other = json.loads(config), json.loads(other)
+    return ", ".join(f"{name} {config[name]!r} instead of {other[name]!r}"
+                     for name in sorted(config) if config[name] != other.get(name))
+
+
 def _default_sources() -> dict[str, SensorSource]:
     return {
         "head": HeadCameraSource(),
@@ -85,7 +118,7 @@ class SensorHub:
         self._last_needed: dict[str, float] = {}
         self._stopped = False
 
-        self._leases: dict[str, tuple[frozenset[str], float]] = {}
+        self._leases: dict[str, _Lease] = {}
         """Deliberately not behind a lock. A stream gives up its lease when it is garbage collected, which
         can happen in any thread at any point, so waiting for a lock there could deadlock."""
 
@@ -99,9 +132,14 @@ class SensorHub:
         This is how the head cameras are opened once with everything that is going to be read from them,
         and how devices get closed. An empty `specs` or an expired lease releases the owner's devices.
         """
+        specs = list(specs)
         channels = frozenset(channel for spec in specs for channel in spec.channels)
         if channels:
-            self._leases[owner] = (channels, time.monotonic() + ttl_s)
+            try:
+                configs = self._configs_of(specs)
+            except SensorError:
+                configs = {}  # next_bundle() reports it.
+            self._leases[owner] = _Lease(channels, frozenset(configs.items()), time.monotonic() + ttl_s)
         else:
             self._leases.pop(owner, None)
 
@@ -116,7 +154,7 @@ class SensorHub:
         after = {channel: timestamp for channel, timestamp in after.items() if timestamp <= time.monotonic()}
 
         while True:
-            self._open_sources(channels)
+            self._open_sources(specs)
             selection = self._wait_for_selection(channels, after, timeout_s)
             if selection is not None:
                 break
@@ -164,34 +202,85 @@ class SensorHub:
 
     # ---------------------------------------------------------------- devices
 
-    def _open_sources(self, channels: frozenset[str]):
+    def _open_sources(self, specs: list[StreamSpec]):
         by_source = defaultdict(set)
-        for channel in channels:
-            by_source[_source_name(channel)].add(channel)
+        for spec in specs:
+            for channel in spec.channels:
+                by_source[_source_name(channel)].add(channel)
+        requested = self._configs_of(specs)
 
         with self._open_lock:
             if self._stopped:
                 raise SensorError("The sensors were stopped.")
             self._joint_states.start()
+            wanted_configs = self._wanted_configs()
             for name, needed in by_source.items():
                 source = self._sources[name]
-                if source.running and needed <= source.channels:
+                configs = {channel: config for channel, config in requested.items() if _source_name(channel) == name}
+                reconfigured = self._check_configs(source, configs, wanted_configs)
+                if source.running and needed <= source.channels and not reconfigured:
                     continue
                 self._check_not_open_both_ways(needed)
                 # Open with everything that is wanted, not just what is being read at this moment.
                 wanted = frozenset(needed | {c for c in self._wanted_channels() if _source_name(c) == name})
                 if source.running and source.extend(wanted):
                     continue
-                if source.running:
+                if reconfigured:
+                    logger.info(f"Reopening the {source.description} with a new configuration for {', '.join(sorted(reconfigured))}.")
+                elif source.running:
                     logger.info(f"Reopening the {source.description} to add {', '.join(sorted(needed - source.channels))}.")
+                opened_with = source.channels
                 source.close()
                 with self._updated:
                     self._last_needed[name] = time.monotonic()
-                source.open(wanted, self._on_batch, lambda name=name: self._is_idle(name))
+                    if reconfigured:
+                        for channel in opened_with:
+                            self._history.pop(channel, None)  # Frames in the old configuration.
+                # Cameras that others still use keep their configuration, and the rest get the one they are wanted with.
+                kept = {channel: config for channel, config in source.configs.items() if (channel, config) in wanted_configs}
+                from_leases = {channel: config for channel, config in sorted(wanted_configs) if channel in wanted}
+                source.open(wanted, {**from_leases, **kept, **configs}, self._on_batch,
+                            lambda name=name: self._is_idle(name))
+
+    @staticmethod
+    def _configs_of(specs: list[StreamSpec]) -> dict[str, str]:
+        """The configuration of every camera in `specs`, resolved. Raises if they ask for different ones."""
+        configs: dict[str, str] = {}
+        for spec in specs:
+            for channel in spec.camera_channels:
+                config = resolve_config(channel, spec.config_of(channel))
+                if configs.setdefault(channel, config) != config:
+                    raise SensorError(f"Two streams ask for {channel} with different configurations: "
+                                      f"{_differences(config, configs[channel])}. Every stream of a camera must "
+                                      "use the same one.")
+        return configs
+
+    def _check_configs(self, source: SensorSource, configs: dict[str, str], wanted_configs: set[tuple[str, str]]) -> set[str]:
+        """The cameras that have to be reopened to get `configs`. Raises if another stream still uses one of them."""
+        reconfigured = set()
+        for channel, config in configs.items():
+            if not source.running or channel not in source.channels:
+                continue
+            current = source.configs.get(channel) or resolve_config(channel, None)
+            if current == config:
+                continue
+            if (channel, current) in wanted_configs:
+                raise SensorError(
+                    f"{channel} is already being streamed with another configuration, so it cannot be opened with "
+                    f"{_differences(config, current)}. Every stream of a camera must use the same configuration, "
+                    "also across programs.")
+            reconfigured.add(channel)
+        return reconfigured
+
+    def _live_leases(self) -> list[_Lease]:
+        now = time.monotonic()
+        return [lease for lease in list(self._leases.values()) if lease.expiry > now]
 
     def _wanted_channels(self) -> set[str]:
-        now = time.monotonic()
-        return {channel for channels, expiry in list(self._leases.values()) if expiry > now for channel in channels}
+        return {channel for lease in self._live_leases() for channel in lease.channels}
+
+    def _wanted_configs(self) -> set[tuple[str, str]]:
+        return {pair for lease in self._live_leases() for pair in lease.configs}
 
     def _check_not_open_both_ways(self, needed: set[str]):
         """A device cannot be read directly while a ROS 2 node has it, or the other way around."""
@@ -294,4 +383,4 @@ class SensorHub:
 
 def _primary_channels(spec: StreamSpec) -> tuple[str, ...]:
     """The channels that decide when a stream's data was captured. For RGB-D that is the image."""
-    return spec.channels[:1] if spec.name.startswith("rgbd_") else spec.channels
+    return spec.channels[:1] if spec.stream.is_rgbd else spec.channels

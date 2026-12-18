@@ -173,7 +173,7 @@ class RGBPipelineController:
                 SensorClientSyncedCamera,
             )
             if self.camera_type.is_synced_camera_type():
-                self._camera = SensorClientSyncedCamera(self.camera_type, on_imu=self.on_imu)
+                self._camera = SensorClientSyncedCamera(self.camera_type, on_imu=self.on_imu, configs=self.camera_configs)
             else:
                 self._camera = SensorClientCameraAdapter(self.camera_config, stop_event=self.stop_event)
         elif self.camera_type.is_synced_camera_type():

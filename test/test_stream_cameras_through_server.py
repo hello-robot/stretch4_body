@@ -1,5 +1,6 @@
 """The stream_*() camera functions getting their frames from the Stretch Body Server, with fake devices."""
 import itertools
+import json
 import threading
 import time
 
@@ -86,7 +87,12 @@ def test_direct_and_unsupported_requests_open_the_camera(client, monkeypatch):
     warnings = []
     monkeypatch.setattr(stream_cameras.logger, "warning", warnings.append)
     with pytest.raises(OpenedDirectly):
-        stream_left_camera(config=RGBCameras.head_left.config_with(fps=10))
-    with pytest.raises(OpenedDirectly):
         stream_gripper_camera(enable_pointcloud=True)
-    assert "configuration" in warnings[0] and "enable_pointcloud" in warnings[1]
+    assert "enable_pointcloud" in warnings[0]
+
+
+def test_custom_configuration_goes_through_the_server(client, sources):
+    next(stream_left_camera(config=RGBCameras.head_left.config_with(fps=10)))
+    assert json.loads(sources["head"].configs_opened_with[-1]["head_left"])["fps"] == 10
+    next(stream_left_right_center_camera(configs={RGBCameras.head_center: RGBCameras.head_center.config_with(fps=5)}))
+    assert json.loads(sources["head"].configs_opened_with[-1]["head_center"])["fps"] == 5
