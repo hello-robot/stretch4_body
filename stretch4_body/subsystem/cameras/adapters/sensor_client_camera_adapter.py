@@ -19,17 +19,19 @@ from stretch4_body.subsystem.cameras.adapters.synced_camera import SyncedCamera
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 from stretch4_body.subsystem.cameras.models.image_frame import ImageFrame, SyncedImageFrame
 from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
+from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
 from stretch4_body.subsystem.sensors.sensor_client import SensorClient, SensorStream
+from stretch4_body.subsystem.sensors.streams import SensorStreams
 from stretch4_body.subsystem.sensors.sync import system_clock_offset
 
 logger = logging.getLogger(__name__)
 
-STREAM_NAMES = {
-    RGBCameras.head_left: "camera_left",
-    RGBCameras.head_right: "camera_right",
-    RGBCameras.head_center: "camera_center",
-    RGBCameras.gripper_left: "camera_gripper_left",
-    RGBCameras.gripper_right: "camera_gripper_right",
+SENSOR_STREAMS = {
+    RGBCameras.head_left: SensorStreams.camera_left,
+    RGBCameras.head_right: SensorStreams.camera_right,
+    RGBCameras.head_center: SensorStreams.camera_center,
+    RGBCameras.gripper_left: SensorStreams.camera_gripper_left,
+    RGBCameras.gripper_right: SensorStreams.camera_gripper_right,
 }
 
 
@@ -54,8 +56,10 @@ def _to_image_frame(payload: dict, _decoded: dict) -> ImageFrame:
     )
 
 
-def _open_stream(client: SensorClient, camera_type: RGBCameras, sync: bool) -> SensorStream[ImageFrame]:
-    return client._stream(STREAM_NAMES[camera_type.base], use_ros=False, sync=sync, timeout=10.0, decoder=_to_image_frame)
+def _open_stream(client: SensorClient, camera_type: RGBCameras, sync: bool, config: RGBCameraConfig | None) -> SensorStream[ImageFrame]:
+    configs = {camera_type.base: config} if config is not None else None
+    return client._stream(SENSOR_STREAMS[camera_type.base], use_ros=False, sync=sync, timeout=10.0, configs=configs,
+                          decoder=_to_image_frame)
 
 
 def _uncompress_if_needed(frame: ImageFrame, camera_type: RGBCameras) -> ImageFrame:
@@ -71,7 +75,7 @@ class SensorClientCameraAdapter(CameraAdapter):
     def open(self):
         self.client = SensorClient()
         self.camera_type = self.camera_config.camera_type
-        self.stream = _open_stream(self.client, self.camera_type, sync=False)
+        self.stream = _open_stream(self.client, self.camera_type, sync=False, config=self.camera_config)
 
     def is_open(self):
         return self.client is not None
@@ -89,27 +93,32 @@ class SensorClientCameraAdapter(CameraAdapter):
 class SensorClientSyncedCamera(SyncedCamera):
     """The head cameras or the gripper's stereo camera, read through the Stretch Body Server."""
 
-    def __init__(self, camera_type: RGBCameras, on_imu: Callable[[ImuSample], None] | None = None):
+    def __init__(self, camera_type: RGBCameras, on_imu: Callable[[ImuSample], None] | None = None,
+                 configs: dict[RGBCameras, RGBCameraConfig] | None = None):
+        """`configs` opens some of the cameras with a configuration of their own, by camera."""
+        configs = {configured_type.base: config for configured_type, config in (configs or {}).items()}
         self.client: SensorClient | None = SensorClient()
         self.is_gripper = camera_type.base == RGBCameras.gripper_rgbd
         left, right = ((RGBCameras.gripper_left, RGBCameras.gripper_right) if self.is_gripper
                        else (RGBCameras.left(), RGBCameras.right()))
         self.camera_types = [camera_type.matching_variant_of(camera) for camera in (left, right)]
-        self.streams = [_open_stream(self.client, camera, sync=True) for camera in self.camera_types]
+        self.streams = [_open_stream(self.client, camera, sync=True, config=configs.get(camera.base))
+                        for camera in self.camera_types]
         if self.is_gripper:
             self.streams.append(self.client._stream(
-                "camera_gripper_depth", use_ros=False, sync=True, timeout=10.0,
+                SensorStreams.camera_gripper_depth, use_ros=False, sync=True, timeout=10.0,
                 decoder=lambda payload, _: np.array(payload["depth"])))
 
         # Not synced, so that the center camera does not slow the left and right ones down to its own rate.
         self.center_type = self.center_stream = None
         if camera_type.base == RGBCameras.synced_left_right_center():
             self.center_type = camera_type.matching_variant_of(RGBCameras.center())
-            self.center_stream = _open_stream(self.client, self.center_type, sync=False)
+            self.center_stream = _open_stream(self.client, self.center_type, sync=False,
+                                              config=configs.get(self.center_type.base))
 
         if on_imu is not None:
             imu_stream = self.client._stream(
-                "imu_gripper", use_ros=False, sync=False, timeout=10.0, decoder=lambda payload, _: payload)
+                SensorStreams.imu_gripper, use_ros=False, sync=False, timeout=10.0, decoder=lambda payload, _: payload)
             threading.Thread(target=_forward_imu, args=(imu_stream, on_imu), name="SensorClientImu", daemon=True).start()
 
         self.decoders = ThreadPoolExecutor(max_workers=3, thread_name_prefix="DecodeImage")

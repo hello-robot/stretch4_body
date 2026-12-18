@@ -3,6 +3,7 @@
 A source yields batches of `(channel, monotonic timestamp, data)`. Camera data is an unprocessed
 `subsystem.cameras` `ImageFrame`, still JPEG compressed, so frames nobody asks for are never decoded.
 """
+import json
 import logging
 import threading
 import time
@@ -41,6 +42,8 @@ class SensorSource(ABC):
     def __init__(self):
         self.channels: frozenset[str] = frozenset()
         """The channels the device is open with. Empty when it is closed."""
+        self.configs: dict[str, str] = {}
+        """The camera configurations it was last opened with, by channel. See `hub.resolve_config()`."""
         self.error: Exception | None = None
         """Why the source stopped, if it stopped on its own."""
         self.opened_at = 0.0
@@ -50,8 +53,9 @@ class SensorSource(ABC):
         self._thread: threading.Thread | None = None
 
     @abstractmethod
-    def _open_device(self, channels: frozenset[str]) -> frozenset[str]:
-        """Opens the device so it delivers at least `channels`, and returns the channels it will deliver."""
+    def _open_device(self, channels: frozenset[str], configs: dict[str, str]) -> frozenset[str]:
+        """Opens the device so it delivers at least `channels`, and returns the channels it will deliver.
+        `configs` has the configuration of the cameras that need one, by channel."""
 
     @abstractmethod
     def _read(self) -> Iterator[Batch | None]:
@@ -69,15 +73,17 @@ class SensorSource(ABC):
         """Adds channels while open, if the device can. Returns False if it has to be reopened instead."""
         return False
 
-    def open(self, channels: frozenset[str], on_batch: Callable[[Batch], None], is_idle: Callable[[], bool]):
+    def open(self, channels: frozenset[str], configs: dict[str, str], on_batch: Callable[[Batch], None],
+             is_idle: Callable[[], bool]):
         """Blocks until the device is open. `is_idle` is polled to let the device close itself once unused."""
         self._stop.clear()
         self.error = None
         self._on_batch = on_batch
+        self.configs = dict(configs)
         retry_until = self._closed_at + self.reopen_wait_s
         while True:
             try:
-                self.channels = self._open_device(channels)
+                self.channels = self._open_device(channels, self.configs)
                 break
             except Exception as error:
                 self._close_device()
@@ -132,12 +138,17 @@ class _LuxonisSource(SensorSource):
         super().__init__()
         self._controller = None
 
-    def _open_controller(self, camera_type, **kwargs):
+    def _open_controller(self, camera_type, configs: dict[str, str], **kwargs):
         from stretch4_body.subsystem.cameras.controllers.camera_pipeline_controller import RGBPipelineController
+        from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
+        from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
 
         self._controller = RGBPipelineController(
             camera_type=camera_type, recording_directory=None, show_image_in=None, is_rotate=False,
-            is_rectify=False, is_crop=False, ai_models_to_use=[], detect_aruco_marker_size=None, **kwargs)
+            is_rectify=False, is_crop=False, ai_models_to_use=[], detect_aruco_marker_size=None,
+            camera_configs={RGBCameras[channel]: RGBCameraConfig.from_dict(json.loads(config))
+                            for channel, config in configs.items()},
+            **kwargs)
 
     def _close_device(self):
         controller, self._controller = self._controller, None
@@ -156,13 +167,13 @@ class HeadCameraSource(_LuxonisSource):
 
     description = "head cameras"
 
-    def _open_device(self, channels):
+    def _open_device(self, channels, configs):
         from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 
         if "head_center" in channels:
-            self._open_controller(RGBCameras.synced_left_right_center().compressed)
+            self._open_controller(RGBCameras.synced_left_right_center().compressed, configs)
             return frozenset({"head_left", "head_right", "head_center"})
-        self._open_controller(RGBCameras.synced_left_right().compressed)
+        self._open_controller(RGBCameras.synced_left_right().compressed, configs)
         return frozenset({"head_left", "head_right"})
 
     def _read(self):
@@ -179,11 +190,11 @@ class GripperCameraSource(_LuxonisSource):
 
     description = "gripper camera"
 
-    def _open_device(self, channels):
+    def _open_device(self, channels, configs):
         from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 
         # IMU readings skip _read(), so they do not wait for the next image.
-        self._open_controller(RGBCameras.gripper_rgbd.compressed, on_imu=lambda sample: self._on_batch(
+        self._open_controller(RGBCameras.gripper_rgbd.compressed, configs, on_imu=lambda sample: self._on_batch(
             [("gripper_imu", to_monotonic(sample.timestamp), sample)]))
         images = frozenset({"gripper_left", "gripper_right", "gripper_depth"})
         if self._controller.camera.has_imu:
@@ -215,7 +226,7 @@ class LidarSource(SensorSource):
         self.description = f"{side} lidar"
         self._stream = None
 
-    def _open_device(self, channels):
+    def _open_device(self, channels, configs):
         from stretch4_pyhesai_wrapper import stream_lidar_left, stream_lidar_right
 
         self._stream = stream_lidar_left() if self.side == "left" else stream_lidar_right()
@@ -254,7 +265,7 @@ class RosSource(SensorSource):
         self._manager = None
         self._channel_of: dict[str, str] = {}
 
-    def _open_device(self, channels):
+    def _open_device(self, channels, configs):
         try:
             import stretch_python_bridge as bridge
         except ImportError as error:
@@ -290,7 +301,7 @@ class RosSource(SensorSource):
         return frozenset(channel_of.values())
 
     def extend(self, channels):
-        self.channels = self._open_device(channels)
+        self.channels = self._open_device(channels, {})
         return True
 
     def _read(self):

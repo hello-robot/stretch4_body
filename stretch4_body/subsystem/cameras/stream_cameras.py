@@ -40,9 +40,8 @@ def _start_camera(camera_type:RGBCameras, is_rotate:bool, is_rectify:bool, is_cr
     if use_ros_for_cameras:
         rgb_pipeline_controller = RGBPipelineControllerROS(**kwargs)
     else:
-        unsupported = "a custom camera configuration" if config is not None else None
         rgb_pipeline_controller = RGBPipelineController(
-            **kwargs, is_use_sensor_client=_is_use_sensor_client(camera_type, is_direct, unsupported))
+            **kwargs, is_use_sensor_client=_is_use_sensor_client(camera_type, is_direct, unsupported=None))
 
     return rgb_pipeline_controller.get_frame(is_run_pipeline=is_run_pipeline)
 
@@ -64,7 +63,7 @@ def _start_synced_camera(camera_type:RGBCameras, is_rotate:bool, is_rectify:bool
             raise ValueError("on_imu reads the camera directly. Over ROS 2, use stream_gripper_imu() from stretch_python_bridge.")
         rgb_pipeline_controller = RGBPipelineControllerROS(**kwargs)
     else:
-        unsupported = "a custom camera configuration" if configs else "enable_pointcloud" if enable_pointcloud else None
+        unsupported = "enable_pointcloud" if enable_pointcloud else None
         rgb_pipeline_controller = RGBPipelineController(
             **kwargs, on_imu=on_imu, is_use_sensor_client=_is_use_sensor_client(camera_type, is_direct, unsupported))
 

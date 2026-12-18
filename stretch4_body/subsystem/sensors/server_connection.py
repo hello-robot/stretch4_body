@@ -19,7 +19,7 @@ from stretch4_body.subsystem.sensors.wire import pack, unpack
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 LEASE_TTL_S = 10.0
 """The server closes a client's sensors if it has not heard from it for this long."""
