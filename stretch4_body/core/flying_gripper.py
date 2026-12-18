@@ -1,8 +1,8 @@
 """
 Flying gripper control: moves the gripper through space, using the base, lift, arm and wrist together.
 
-With a RobotClient, use it as `robot.end_of_arm.gripper.flying_gripper` and
-`robot.end_of_arm.gripper.move_gripper_to_pose()`. Gamepad teleop uses it for its flying gripper mapping.
+With a RobotClient, use it as `robot.end_of_arm.gripper.task_control`, such as
+`robot.end_of_arm.gripper.task_control.move_to_pose()`. Gamepad teleop uses it for its flying gripper mapping.
 
 The math is in stretch4_kinematics. This module gives it the robot's status and limits, and sends its velocities.
 """
@@ -31,6 +31,9 @@ if TYPE_CHECKING:
 
 FLYING_GRIPPER_FRAME = "tool_attachment_site_link"
 """The frame that is moved by default: where the tool is mounted on the wrist. X is forward, Y left and Z up."""
+
+GRASP_CENTER_FRAME = "grasp_center_link"
+"""The frame that is moved with use_tool_attachment_site=False: the grasp center of the tool, if it has one."""
 
 WRIST_JOINTS = ("wrist_yaw", "wrist_pitch", "wrist_roll")
 
@@ -115,10 +118,10 @@ class FlyingGripper:
     second after the last command that was pushed, and the wrist within WRIST_LOOKAHEAD_S.
 
     ```
-    flying_gripper = robot.end_of_arm.gripper.flying_gripper
+    task_control = robot.end_of_arm.gripper.task_control
     while True:
         robot.pull_status()
-        flying_gripper.set_velocity(linear=(0.05, 0, 0))  # Forward, in the direction the gripper points
+        task_control.set_velocity(linear=(0.05, 0, 0))  # Forward, in the direction the gripper points
         robot.push_command()
     ```
 
@@ -126,6 +129,9 @@ class FlyingGripper:
         'base': base_footprint, on the floor under the robot's center. Points from `robot.sensors` are in this frame.
         'odom': the base's odometry. It stays where it is when the robot moves.
         'gripper': `tool_frame`, where it is now.
+
+    `tool_frame` defaults to the tool attachment site, or with use_tool_attachment_site=False, to the grasp center of the
+    robot's tool.
     """
 
     def __init__(
@@ -133,18 +139,47 @@ class FlyingGripper:
         robot: Robot | RobotClient,
         commands: FlyingGripperCommands | None = None,
         kinematics: ToolFrameKinematics | None = None,
+        use_tool_attachment_site: bool = True,
     ):
         """
         Args:
             robot: The robot to move. It is not started or stopped.
             commands: How to command the joints. Defaults to the 'default' motion profile.
-            kinematics: The kinematic model, to share one that is already loaded.
+            kinematics: The kinematic model, to share one that is already loaded. Defaults to the model with the
+                robot's tool.
+            use_tool_attachment_site: Whether to move where the tool is mounted on the wrist, which is the same for
+                every tool. If False, the grasp center of the robot's tool is moved, such as the point between the
+                fingertips of a gripper. A tool without a grasp center, such as the tablet or none, raises ValueError.
         """
         self.robot = robot
-        self.commands = commands or FlyingGripperCommands.for_motion_profile("default")
-        self.kinematics = kinematics or ToolFrameKinematics()
-        self.velocity_controller = FlyingGripperVelocityController(self.kinematics)
         self.logger = getattr(robot, "logger", None) or logging.getLogger(__name__)
+        self.commands = commands or FlyingGripperCommands.for_motion_profile("default")
+        self.kinematics = kinematics or self._load_kinematics()
+        self.velocity_controller = FlyingGripperVelocityController(self.kinematics)
+        self.use_tool_attachment_site = use_tool_attachment_site
+
+    @property
+    def use_tool_attachment_site(self) -> bool:
+        """Whether `tool_frame` defaults to the tool attachment site (True) or to the tool's grasp center (False)."""
+        return self._use_tool_attachment_site
+
+    @use_tool_attachment_site.setter
+    def use_tool_attachment_site(self, value: bool) -> None:
+        if not value:
+            robot_tool = getattr(self.robot, "eoa_name", None)
+            model_tool = getattr(self.kinematics, "tool_name", None)
+            if robot_tool and model_tool and robot_tool != model_tool:
+                raise ValueError(f"The kinematic model has the tool {model_tool!r}, not the robot's {robot_tool!r}, so it "
+                                 "does not know where the robot's grasp center is. Use use_tool_attachment_site=True.")
+            if not self.kinematics.model.existFrame(GRASP_CENTER_FRAME):
+                raise ValueError(f"The tool {model_tool or robot_tool!r} has no grasp center ({GRASP_CENTER_FRAME}). "
+                                 "Use use_tool_attachment_site=True.")
+        self._use_tool_attachment_site = bool(value)
+
+    @property
+    def tool_frame(self) -> str:
+        """The link that is moved when no `tool_frame` is given: FLYING_GRIPPER_FRAME or GRASP_CENTER_FRAME."""
+        return FLYING_GRIPPER_FRAME if self.use_tool_attachment_site else GRASP_CENTER_FRAME
 
     def set_motion_profile(self, motion_profile: str) -> None:
         """Uses the speed limits and accelerations of 'slow', 'default', 'fast' or 'max' in the robot's parameters."""
@@ -169,7 +204,7 @@ class FlyingGripper:
     def get_pose(
         self,
         frame: str = "base",
-        tool_frame: str = FLYING_GRIPPER_FRAME,
+        tool_frame: str | None = None,
         joint_positions: StretchJointPositions | None = None,
     ) -> np.ndarray:
         """
@@ -177,12 +212,12 @@ class FlyingGripper:
 
         Args:
             frame: 'base' or 'odom'.
-            tool_frame: The link to get the pose of. "grasp_center_link" is between the fingertips of the SG4 gripper.
+            tool_frame: The link to get the pose of. Defaults to `self.tool_frame`.
             joint_positions: The joints to compute it for, such as those that belong to a camera image. Defaults to
                 the robot's latest status.
         """
         q = joint_positions or self.get_joint_positions()
-        self._check_tool_frame(tool_frame)
+        tool_frame = self._check_tool_frame(tool_frame)
         return np.linalg.inv(self._frame_in_odom(q, frame, tool_frame)) @ self._tool_in_odom(q, tool_frame)
 
     # ############# Motion #################
@@ -192,7 +227,7 @@ class FlyingGripper:
         linear: Sequence[float] = (0.0, 0.0, 0.0),
         angular: Sequence[float] = (0.0, 0.0, 0.0),
         frame: str = "gripper",
-        tool_frame: str = FLYING_GRIPPER_FRAME,
+        tool_frame: str | None = None,
         allow_base_translation: bool = True,
     ) -> StretchJointVelocities:
         """
@@ -208,7 +243,8 @@ class FlyingGripper:
             angular: Rotation around the forward, left and up axes, in rad/s.
             frame: The axes to move along. 'gripper': those of `tool_frame`. 'level': the direction the gripper points
                 in, but level with the floor. 'base': those of the robot's base.
-            tool_frame: The link that moves at this velocity, and that `angular` rotates around.
+            tool_frame: The link that moves at this velocity, and that `angular` rotates around. Defaults to
+                `self.tool_frame`.
             allow_base_translation: Whether the base may drive. If False, it only rotates, and does not take over from
                 the arm or the wrist.
 
@@ -216,7 +252,7 @@ class FlyingGripper:
             The velocities that were queued.
         """
         q = self.get_joint_positions()
-        self._check_tool_frame(tool_frame)
+        tool_frame = self._check_tool_frame(tool_frame)
         tool_rotation = self._tool_in_odom(q, tool_frame)[:3, :3]
         axes = self._velocity_axes(q, frame, tool_rotation)
         to_tool = tool_rotation.T @ axes
@@ -307,7 +343,7 @@ class FlyingGripper:
         rpy: Sequence[float] | None = None,
         quat: Sequence[float] | None = None,
         frame: str = "base",
-        tool_frame: str = FLYING_GRIPPER_FRAME,
+        tool_frame: str | None = None,
         linear_speed: float = 0.15,
         angular_speed: float = 1.0,
         position_tolerance: float = 0.01,
@@ -323,12 +359,13 @@ class FlyingGripper:
 
         Args:
             xyz: The position, in meters. None keeps the current position.
-            rpy: The orientation, as roll, pitch and yaw in radians.
+            rpy: The orientation, as roll, pitch and yaw in radians. In the 'base' frame, all zeros points the tool
+                forward and level.
             quat: The orientation, as a quaternion x, y, z, w. With neither `rpy` nor `quat`, the gripper keeps its
                 current orientation.
             frame: The frame of the pose: 'base', 'odom' or 'gripper'. 'base' and 'gripper' are where they are when the
                 motion starts.
-            tool_frame: The link to move to the pose. "grasp_center_link" is between the fingertips of the SG4 gripper.
+            tool_frame: The link to move to the pose. Defaults to `self.tool_frame`.
             linear_speed: The highest speed of the gripper, in m/s.
             angular_speed: The highest rotation speed of the gripper, in rad/s.
             position_tolerance: How close the position has to be, in meters.
@@ -340,7 +377,7 @@ class FlyingGripper:
         Returns:
             True if the gripper reached the pose. The reason is logged if it did not.
         """
-        self._check_tool_frame(tool_frame)
+        tool_frame = self._check_tool_frame(tool_frame)
         if xyz is None and rpy is None and quat is None:
             raise ValueError("Give at least one of xyz, rpy and quat.")
         if rpy is not None and quat is not None:
@@ -425,9 +462,23 @@ class FlyingGripper:
 
     # ############# Helpers #################
 
-    def _check_tool_frame(self, tool_frame: str) -> None:
+    def _load_kinematics(self) -> ToolFrameKinematics:
+        """The model with the robot's tool, or the default tool's if stretch4_urdf has no model of it."""
+        tool_name = getattr(self.robot, "eoa_name", None)
+        if tool_name:
+            try:
+                return ToolFrameKinematics(tool_name=tool_name)
+            except Exception as e:
+                self.logger.warning(f"There is no kinematic model with the tool {tool_name!r}, so its grasp center is "
+                                    f"unknown. The tool attachment site still works. ({e})")
+        return ToolFrameKinematics()
+
+    def _check_tool_frame(self, tool_frame: str | None) -> str:
+        """The link to use: `tool_frame`, or `self.tool_frame` if it is None. Raises ValueError if there is none."""
+        tool_frame = tool_frame or self.tool_frame
         if not self.kinematics.model.existFrame(tool_frame):
             raise ValueError(f"The robot's model has no link {tool_frame!r}.")
+        return tool_frame
 
     def _tool_in_odom(self, q: StretchJointPositions, tool_frame: str) -> np.ndarray:
         return np.array(self.kinematics.forward(q, tool_frame).homogeneous)  # forward() returns a view into its model
