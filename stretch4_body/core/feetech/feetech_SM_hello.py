@@ -58,6 +58,8 @@ class FeetechSMHello(Device):
     Abstract the Feetech SM-Series to handle calibration, radians, etc
     """
 
+    SAFE_VEL_DELAY_S = 0.14  # The longest measured on the yaw from a new speed to the servo slowing down: 0.08 to 0.14 s, mostly 0.10
+
     def __init__(self, name, chain=None, usb=None, params=None,is_direct=False, cancel_homing_event: threading.Event|None=None):
         Device.__init__(self, name)
         if params is not None:
@@ -823,16 +825,15 @@ class FeetechSMHello(Device):
 
     def _step_vel_watchdog(self):
         """
-        Stop and hold position if in velocity mode without a set_velocity() command for 1s, eg. if the client died.
+        Stop with speed 0 if in velocity mode without a set_velocity() command for 1s, eg. if the client died.
         The servo would otherwise keep turning at the last commanded velocity.
         """
         if not self.in_vel_mode or self._prev_set_vel_ts is None or time.time() - self._prev_set_vel_ts < 1.0:
             return
-        self._is_moving = True  # hold_position() does nothing for a joint it believes is stopped
-        if self.hold_position():  # Tried again on the next step if it fails
-            self._prev_set_vel_ts = None
-            self.status['watchdog_errors'] = self.status['watchdog_errors'] + 1
-            self.logger.warning(f'Watchdog error during Velocity control for {self.name}. Holding position')
+        self.quick_stop()
+        self._prev_set_vel_ts = None
+        self.status['watchdog_errors'] = self.status['watchdog_errors'] + 1
+        self.logger.warning(f'Watchdog error during Velocity control for {self.name}. Stopping')
 
     def pause_sentry(self):
         self.sentry_paused = True
@@ -969,7 +970,10 @@ class FeetechSMHello(Device):
 
     def get_safe_velocity(self, v_des, v_deadband=0.001, pad_rad=deg_to_rad(1.0)):
         """
-        Return v_des, or 0 if the joint has to start braking now to stop before its range limit.
+        Return v_des, capped so the joint can still stop before its range limit, so it slows down smoothly as it
+        gets close and reaches 0 at the limit. The cap is the speed v it can stop from in the distance d left, given
+        the delay before a new speed takes effect: v * SAFE_VEL_DELAY_S + v^2 / (2 * accel) = d
+        Once the cap is down to vel_is_moving_thresh it returns 0.
         v_des: velocity to check (rad/s)
         v_deadband: velocities below this are passed through, to filter noise if v_des is a measured velocity (rad/s)
         pad_rad: distance from the limit to stop at (rad)
@@ -983,14 +987,15 @@ class FeetechSMHello(Device):
                         self.ticks_to_world_rad(self.range_t[1]))
 
         x_curr = self.status['pos']
-        v_eval = max(abs(self.status['vel']), abs(v_des))
-        d_brake = abs(self.get_braking_distance(v=v_eval, acc=self.a_des)) + pad_rad
-
-        if v_des > 0 and x_curr >= lim_upper - d_brake:
+        d = (lim_upper - x_curr if v_des > 0 else x_curr - lim_lower) - pad_rad
+        if d <= 0:
             return 0.0
-        if v_des < 0 and x_curr <= lim_lower + d_brake:
+        a = self.a_des or self.params['motion']['max']['accel']
+        a_t = a * self.SAFE_VEL_DELAY_S
+        v_cap = -a_t + math.sqrt(a_t ** 2 + 2 * a * d)
+        if v_cap <= self.params['motion']['vel_is_moving_thresh']:
             return 0.0
-        return v_des
+        return math.copysign(min(abs(v_des), v_cap), v_des)
 
     def set_velocity(self, v_des: float, a_des: float | None = None) -> None:
         """
@@ -1010,7 +1015,11 @@ class FeetechSMHello(Device):
             return
 
         if abs(v_des) <= self.params['motion']['vel_is_moving_thresh']:
-            self.hold_position()
+            if self.in_vel_mode:
+                self.quick_stop()  # Speed 0: stays in velocity mode
+                self._prev_set_vel_ts = None  # Stopped, so nothing for the watchdog to catch
+            else:
+                self.hold_position()
             return
 
         v = min(self.params['motion']['max']['vel'], abs(v_des))
