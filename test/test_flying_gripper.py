@@ -425,21 +425,58 @@ def test_rejects_bad_arguments(make, kwargs):
     assert robot.pushes == 0
 
 
+def test_use_tool_attachment_site_false_moves_the_grasp_center(make):
+    robot, gripper = make()
+    assert gripper.use_tool_attachment_site and gripper.tool_frame == fg.FLYING_GRIPPER_FRAME
+    gripper.use_tool_attachment_site = False
+    assert gripper.tool_frame == fg.GRASP_CENTER_FRAME
+    assert np.allclose(gripper.get_pose(), gripper.get_pose(tool_frame=fg.GRASP_CENTER_FRAME))
+    assert not np.allclose(gripper.get_pose(), gripper.get_pose(tool_frame=fg.FLYING_GRIPPER_FRAME))
+
+    target = gripper.get_pose("odom")
+    target[:3, 3] += (0.1, 0.05, 0.05)
+    assert gripper.move_to_pose(xyz=target[:3, 3], frame="odom")
+    assert np.linalg.norm(true_pose(robot, gripper)[:3, 3] - target[:3, 3]) < 0.02
+
+
+@pytest.mark.parametrize("tool", ["eoa_wrist_dw4_tool_pg4", "eoa_wrist_dw4_tool_nil", "user_tool_without_a_model"])
+def test_loads_the_model_of_the_robots_tool(tool):
+    robot = SimRobot()
+    robot.eoa_name = tool
+    gripper = fg.FlyingGripper(robot)
+    if tool == "user_tool_without_a_model":
+        assert gripper.kinematics.tool_name == "eoa_wrist_dw4_tool_sg4"  # Falls back to a model with the same wrist
+    else:
+        assert gripper.kinematics.tool_name == tool
+    assert gripper.get_pose().shape == (4, 4)
+    if tool == "eoa_wrist_dw4_tool_pg4":
+        gripper.use_tool_attachment_site = False
+        assert fg.FlyingGripper(robot, kinematics=gripper.kinematics, use_tool_attachment_site=False).tool_frame == fg.GRASP_CENTER_FRAME
+    else:  # A bare wrist has no grasp center, and the fallback model's would be another tool's
+        with pytest.raises(ValueError, match="use_tool_attachment_site=True"):
+            gripper.use_tool_attachment_site = False
+        with pytest.raises(ValueError, match="use_tool_attachment_site=True"):
+            fg.FlyingGripper(robot, kinematics=gripper.kinematics, use_tool_attachment_site=False)
+        assert gripper.use_tool_attachment_site
+
+
 def test_tool_joint_client_offers_it(monkeypatch):
     from stretch4_body.robot.robot_client import RobotClient
     robot = RobotClient()
     gripper = robot.end_of_arm.gripper
-    assert gripper._flying_gripper is None  # Not loaded until it is used
+    assert gripper._task_control is None  # Not loaded until it is used
     calls = []
-    monkeypatch.setattr(fg.FlyingGripper, "move_to_pose", lambda self, **kwargs: calls.append((self.robot, kwargs)) or True)
-    assert gripper.move_gripper_to_pose([1, 0, 1], timeout=5)
-    assert calls == [(robot, {"xyz": [1, 0, 1], "rpy": None, "quat": None, "frame": "base", "timeout": 5})]
-    assert gripper.flying_gripper is gripper.flying_gripper
-    assert not hasattr(robot, "flying_gripper") and not hasattr(robot, "move_gripper_to_pose")
+    monkeypatch.setattr(fg.FlyingGripper, "move_to_pose", lambda self, *args, **kwargs: calls.append((self.robot, kwargs)) or True)
+    assert gripper.task_control.move_to_pose(xyz=[1, 0, 1], timeout=5)
+    assert calls == [(robot, {"xyz": [1, 0, 1], "timeout": 5})]
+    assert gripper.task_control is gripper.task_control
+    assert gripper.task_control.kinematics.tool_name == robot.eoa_name
+    assert not hasattr(gripper, "flying_gripper") and not hasattr(gripper, "move_gripper_to_pose")
+    assert not hasattr(robot, "task_control")
 
 
 def test_tool_joint_client_without_a_robot_explains_why_it_cannot():
     from stretch4_body.robot.robot_client import RobotClient
     metadata = RobotClient().end_of_arm.gripper.tool_metadata
     with pytest.raises(RuntimeError, match="RobotClient"):
-        metadata.client_class().move_gripper_to_pose([1, 0, 1])
+        metadata.client_class().task_control

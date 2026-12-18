@@ -1366,17 +1366,23 @@ class ToolJointClient(WristJointClient):
         self.tool_metadata = metadata
         self.poses = metadata.poses
         self.status['gripper_conversion'] = metadata.status
-        self._flying_gripper: FlyingGripper | None = None
+        self._task_control: FlyingGripper | None = None
 
     @property
-    def flying_gripper(self) -> FlyingGripper:
+    def task_control(self) -> FlyingGripper:
         """
         Moves the tool through space, using the base, lift, arm and wrist together.
 
-        See stretch4_body.core.flying_gripper. The kinematic model is loaded on first use, which takes less than a second.
-        Only available through a RobotClient, as robot.end_of_arm.gripper.flying_gripper, since it moves the whole robot.
+        For example, `robot.end_of_arm.gripper.task_control.move_to_pose(xyz=[0.8, 0, 0.9])` moves the tool to a pose
+        in a straight line, and `set_velocity()` steers it in a control loop. Set
+        `task_control.use_tool_attachment_site = False` to move the grasp center of the tool instead of where it is
+        mounted on the wrist.
+
+        See stretch4_body.core.flying_gripper. The kinematic model of the robot with its tool is loaded on first use,
+        which takes less than a second. Only available through a RobotClient, as robot.end_of_arm.gripper.task_control,
+        since it moves the whole robot.
         """
-        if self._flying_gripper is None:
+        if self._task_control is None:
             robot = self.parent.parent if self.parent is not None else None
             if robot is None:
                 raise RuntimeError(
@@ -1384,36 +1390,8 @@ class ToolJointClient(WristJointClient):
                     "Use RobotClient().end_of_arm.gripper instead.")
             from stretch4_body.core.flying_gripper import FlyingGripper
 
-            self._flying_gripper = FlyingGripper(robot)
-        return self._flying_gripper
-
-    def move_gripper_to_pose(self, xyz=None, rpy=None, quat=None, frame='base', **kwargs) -> bool:
-        """
-        Move the tool to a pose in a straight line, using the base, lift, arm and wrist together.
-
-        The call blocks until the tool is there or cannot get there, and then the robot is stopped. There is no
-        planning around obstacles.
-
-        Parameters
-        ----------
-        xyz : sequence of float, optional
-            Position in meters. None keeps the current position.
-        rpy : sequence of float, optional
-            Orientation as roll, pitch and yaw in radians. All zeros points the tool forward and level.
-        quat : sequence of float, optional
-            Orientation as a quaternion x, y, z, w. With neither rpy nor quat, the tool keeps its orientation.
-        frame : str, optional
-            'base' is on the floor under the robot's center, with x forward, y left and z up. 'odom' is the base's
-            odometry. 'gripper' is relative to the tool's current pose.
-        **kwargs
-            Such as tool_frame, linear_speed, timeout and allow_base_translation. See FlyingGripper.move_to_pose().
-
-        Returns
-        -------
-        bool
-            True if the tool reached the pose. The reason is logged if it did not.
-        """
-        return self.flying_gripper.move_to_pose(xyz=xyz, rpy=rpy, quat=quat, frame=frame, **kwargs)
+            self._task_control = FlyingGripper(robot)
+        return self._task_control
 
 # #####################################################################
 class EndOfArmClient(SubsystemClient):
