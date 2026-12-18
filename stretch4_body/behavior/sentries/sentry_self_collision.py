@@ -53,6 +53,11 @@ class SentrySelfCollision(Sentry):
             elif (joint_name in ['wrist_yaw', 'wrist_pitch', 'wrist_roll']) and self.robot.get_subsystem('end_of_arm') is not None:
                 self.robot.end_of_arm.step_collision_avoidance(joint_name, self.status[joint_name]['in_collision_stop'])
 
+    def unpause(self):
+        # The robot may have moved while paused, so don't act on the collisions from before it
+        self.self_collision_loop.clear_collisions()
+        self.in_collision = False
+
     @staticmethod
     def extract_collision_dirs(ccd, ecd=None):
         #Given nested collison direction dictionary, return dictionary of just the joints and their gradients that will resolve the collision

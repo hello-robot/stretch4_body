@@ -167,11 +167,12 @@ class RobotClient(SubsystemClient):
         self._log_routine_result('Homing', success, rid)
         return success
 
-    def stow(self, do_push=True,wait_on_completion=True,timeout=30, do_pull=True):
+    def stow(self, do_push=True,wait_on_completion=True,timeout=90, do_pull=True):
         """
         Stow the robot.
         
-        This routine moves the robot to a compact, stowed configuration.
+        This routine homes the wrist, then moves the robot to a compact, stowed configuration
+        with self-collision avoidance active. It does nothing if the robot is already stowed.
         
         The call blocks until completion.
 
@@ -414,9 +415,9 @@ class RoutinesClient(SubsystemClient):
             return False, rid
         return False, rid
 
-    def routine_robot_stow(self,do_push=True,wait_on_completion=True, timeout=20, do_pull=True):
+    def routine_robot_stow(self,do_push=True,wait_on_completion=True, timeout=90, do_pull=True):
         """
-        Run the robot stow routine.
+        Run the robot stow routine, which homes the wrist before stowing.
         
         Parameters
         ----------
@@ -425,7 +426,7 @@ class RoutinesClient(SubsystemClient):
         wait_on_completion : bool, optional
             If True, block until completion, by default True.
         timeout : float, optional
-            Timeout in seconds, by default 20.
+            Timeout in seconds, by default 90.
         do_pull : bool, optional
             If wait_on_completion, whether to call pull_status() within this method.
         """

@@ -1,11 +1,13 @@
 import math
 
 
-def get_stow_errors(robot, lift_tol=0.01, arm_tol=0.025, eoa_tol=0.1):
-    """Returns {joint: None if it is at its stow position, else a description} for the joints present in a RobotCore or RobotClient."""
+def get_stow_errors(robot, lift_tol=0.01, arm_tol=0.025, eoa_tol=0.1, joints=None):
+    """Returns {joint: None if it is at its stow position, else a description} for the joints present in a RobotCore or RobotClient, or only those in joints."""
     cfg = robot.robot_params[robot.params['tool']]['stow']
     errors = {}
     for joint, stow_pos in cfg.items():
+        if joints is not None and joint not in joints:
+            continue
         if joint in ('lift', 'arm'):
             if joint not in robot.subsystems:
                 continue

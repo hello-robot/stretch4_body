@@ -63,8 +63,8 @@ class EOA_Wrist_DW4_Tool_Tablet(EOA_Wrist_DW4_Tool_NIL):
     def __init__(self, name='eoa_wrist_dw4_tool_tablet'):
         EOA_Wrist_DW4_Tool_NIL.__init__(self, name)
 
-    def _home_all_joints(self):
-        success = super()._home_all_joints()
+    def _home_all_joints(self, skip_homed_tool=False):
+        success = super()._home_all_joints(skip_homed_tool=skip_homed_tool)
         if success:
             self.move_to('wrist_roll', 0.0)
         return success

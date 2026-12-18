@@ -153,6 +153,8 @@ class Robot(RobotCore):
     def stow(self):
         """
         Cause the robot to move to its stow position
+        The wrist is homed first, as stowing from an arbitrary wrist orientation can hit the robot.
+        Self-collision avoidance is not available here, it only runs in the RobotServer.
         Blocking.
         Returns True if the robot ends up stowed.
         """
@@ -167,18 +169,35 @@ class Robot(RobotCore):
             self.logger.info('Robot is already stowed, nothing to do')
             return True
         pos_lift = cfg['lift']
-        arm_pos = cfg['arm']
+
+        for joint in ('lift', 'arm'):
+            if self.get_subsystem(joint) is not None and not self.get_subsystem(joint).is_homed():
+                self.logger.warning(f'Not able to stow. The {joint} is not homed')
+                return False
 
         lift_stowed = False
         if self.get_subsystem('lift') is not None:
             self.logger.info('--------- Pre-Stowing Lift ----')
-            self.lift.move_to(0.35)
+            # Enough to clear the tool from hitting the base. If already higher, hold the lift there while the wrist moves
+            pos_prestow = max(cfg.get('lift_prestow', 0.35), self.lift.status['pos'])
+            self.lift.move_to(pos_prestow)
             self.push_command()
             time.sleep(0.25)
             ts = time.time()
-            while not self.lift.motor.status['near_pos_setpoint'] and time.time() - ts < 4.0:
+            while not self.lift.motor.status['near_pos_setpoint'] and time.time() - ts < 10.0:
                 time.sleep(0.1)
+            self.pull_status()
+            if self.lift.status['pos'] < pos_prestow - 0.02:
+                self.logger.warning(f'Lift failed to reach {pos_prestow:.3f} when stowing, at {self.lift.status["pos"]:.3f}. Aborting.')
+                return False
 
+        if self.is_wrist_stowed():
+            self.logger.info('Wrist is already stowed, not homing it')
+        elif self.get_subsystem('end_of_arm') is not None:
+            self.logger.info('--------- Homing Wrist ----')
+            if not self.end_of_arm.home(skip_homed_tool=True):
+                self.logger.warning('Wrist failed to home when stowing, aborting.')
+                return False
 
         if self.get_subsystem('arm') is not None:
             # Bring in arm before bring down

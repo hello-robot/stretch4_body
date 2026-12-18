@@ -126,14 +126,23 @@ class RobotCore(Device):
     def stow(self):
         raise NotImplementedError('RobotCore::stow method not implemented')
 
-    def is_stowed(self, lift_tol=0.01, arm_tol=0.025, eoa_tol=0.1):
+    def is_stowed(self, lift_tol=0.01, arm_tol=0.025, eoa_tol=0.1, joints=None):
         """
         Returns True if every joint in the tool's stow config (lift, arm, wrist and tool joints)
         is at its stow position. Does not move anything.
         Joints whose subsystem isn't present are ignored. Tolerances are m for lift/arm, rad for end_of_arm.
+        joints: only check these joints, eg. ['wrist_yaw']. Defaults to all of them.
         """
-        errors = get_stow_errors(self, lift_tol, arm_tol, eoa_tol)
+        errors = get_stow_errors(self, lift_tol, arm_tol, eoa_tol, joints)
         return bool(errors) and not any(errors.values())
+
+    def is_wrist_stowed(self):
+        """
+        Returns True if the wrist as a whole (yaw, pitch and roll) is homed and at its stow position.
+        The tool joint isn't checked, as a gripper holding something doesn't reach its stow position.
+        """
+        eoa = self.get_subsystem('end_of_arm')
+        return eoa is not None and eoa.is_homed() and self.is_stowed(joints=['wrist_yaw', 'wrist_pitch', 'wrist_roll'])
 
     def home(self):
         raise NotImplementedError('RobotCore::home method not implemented')

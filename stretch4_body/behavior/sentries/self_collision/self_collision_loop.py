@@ -122,6 +122,11 @@ class SelfCollisionLoop(Device):
             self.status.update(s)
 
 
+    def clear_collisions(self):
+        """Forget the latest collisions, until the solver posts new ones"""
+        self.q_status.get_latest()
+        self.status.update({'collisions': {}, 'collision_directions': {}})
+
     def _manage_ctrlC(self, *args):
         self.do_exit.set()
 
