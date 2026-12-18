@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import threading
 import argparse
+import sys
 import stretch4_body.core.hello_utils as hu
 hu.print_stretch_re_use()
 
@@ -15,6 +16,8 @@ else:
 
 w=WristPitch()
 if not w.startup():
-    exit()
-w.home()
+    sys.exit(1)
+success = w.home()
 w.stop()
+if not success:
+    sys.exit(1)
