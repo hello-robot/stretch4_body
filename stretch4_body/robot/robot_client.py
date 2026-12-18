@@ -17,6 +17,7 @@ from stretch4_body.subsystem.end_of_arm.end_of_arm import GripperHandedness, get
 from stretch4_body.subsystem.line_sensor import calibration
 from stretch4_body.subsystem.omnibase import OmnibaseStatus
 from stretch4_body.subsystem.power_periph import PowerPeriphStatus
+from stretch4_body.utils.stow_utils import describe_unstowed_joints
 
 if TYPE_CHECKING:
     from stretch4_body.utils.tool_metadata import ToolMetadata
@@ -153,36 +154,49 @@ class RobotClient(SubsystemClient):
         internal kinematic model with the physical robot state.
         
         The call blocks until completion.
+
+        Returns True only if wait_on_completion and every joint homed successfully.
         """
         if self._refuse_if_runstopped('home'):
             return False
         self.logger.info('Starting robot homing routine')
-        finished, rid = self.routines.routine_robot_home(do_push, wait_on_completion, timeout, do_pull)
-        if wait_on_completion:  
-            if not finished:
-                self.logger.error("Homing routine timed out before completion.")
-            else:
-                self.logger.info("Homing routine ended.")
-        else:
-            self.logger.info('Homing routine started with ID: %d'%rid)
+        success, rid = self.routines.routine_robot_home(do_push, wait_on_completion, timeout, do_pull)
+        if not wait_on_completion:
+            self.logger.info('Homing routine started with ID: %s'%rid)
+            return False
+        self._log_routine_result('Homing', success, rid)
+        return success
 
-    def stow(self, do_push=True,wait_on_completion=True,timeout=30, do_pull=True):
+    def stow(self, do_push=True,wait_on_completion=True,timeout=90, do_pull=True):
         """
         Stow the robot.
         
-        This routine moves the robot to a compact, stowed configuration.
+        This routine homes the wrist, then moves the robot to a compact, stowed configuration
+        with self-collision avoidance active. It does nothing if the robot is already stowed.
         
         The call blocks until completion.
+
+        Returns True only if wait_on_completion and the robot ended up stowed.
         """
         self.logger.info('Starting robot stowing routine')
-        finished, rid = self.routines.routine_robot_stow(do_push, wait_on_completion, timeout, do_pull)
-        if wait_on_completion:  
-            if not finished:
-                self.logger.error("Stowing routine timed out before completion.")
-            else:
-                self.logger.info("Stowing routine ended.")
+        success, rid = self.routines.routine_robot_stow(do_push, wait_on_completion, timeout, do_pull)
+        if not wait_on_completion:
+            self.logger.info('Stowing routine started with ID: %s'%rid)
+            return False
+        self._log_routine_result('Stowing', success, rid)
+        if not success:
+            unstowed = describe_unstowed_joints(self)
+            if unstowed:
+                self.logger.error(f'Joints not at their stow position: {unstowed}')
+        return success
+
+    def _log_routine_result(self, action, success, rid):
+        if success:
+            self.logger.info(f'{action} succeeded.')
+        elif self.status['routines'].get('last_routine_id') == rid:
+            self.logger.error(f'{action} failed. See the stretch_body_server log for details.')
         else:
-            self.logger.info('Stowing routine started with ID: %d'%rid)
+            self.logger.error(f'{action} timed out before completion.')
 
     def trigger_runstop(self):
         return self.power_periph.trigger_runstop()
@@ -396,14 +410,14 @@ class RoutinesClient(SubsystemClient):
         if wait_on_completion:
             finished = self._wait_on_routine(rid,timeout=timeout,do_pull=do_pull)
             if finished:
-                success = self.status['routines'].get('last_routine_successful', True)
+                success = self.status['routines'].get('last_routine_successful', False)
                 return success, rid
             return False, rid
         return False, rid
 
-    def routine_robot_stow(self,do_push=True,wait_on_completion=True, timeout=20, do_pull=True):
+    def routine_robot_stow(self,do_push=True,wait_on_completion=True, timeout=90, do_pull=True):
         """
-        Run the robot stow routine.
+        Run the robot stow routine, which homes the wrist before stowing.
         
         Parameters
         ----------
@@ -412,7 +426,7 @@ class RoutinesClient(SubsystemClient):
         wait_on_completion : bool, optional
             If True, block until completion, by default True.
         timeout : float, optional
-            Timeout in seconds, by default 20.
+            Timeout in seconds, by default 90.
         do_pull : bool, optional
             If wait_on_completion, whether to call pull_status() within this method.
         """
@@ -476,7 +490,7 @@ class RoutinesClient(SubsystemClient):
         if wait_on_completion:
             finished = self._wait_on_routine(rid, timeout=timeout, do_pull=do_pull)
             if finished:
-                success = self.status['routines'].get('last_routine_successful', True)
+                success = self.status['routines'].get('last_routine_successful', False)
                 return success, rid
             return False, rid
         return False, rid
@@ -580,7 +594,14 @@ class PowerPeriphClient(SubsystemClient):
         self._queue_command(subsystem="power_periph", command="clear_runstop")
 
     def trigger_runstop(self):
-        self._queue_command(subsystem="power_periph", command="trigger_runstop")
+        """
+        Trigger the robot runstop, stopping motion. Returns True if the server accepted it for its next cycle, else queues it as a command.
+        """
+        delivered = self.client.trigger_runstop()
+        if not delivered:
+            self.logger.error('The Stretch Body Server did not confirm the run-stop request.')
+            self._queue_command(subsystem="power_periph", command="trigger_runstop")
+        return delivered
 
     def is_runstopped(self):
         return self.status['runstop_event']
@@ -932,6 +953,8 @@ class PrismaticJointClient(SubsystemClient):
         
         This moves the joint to the hard stop to calibrate its position.
         Blocking call.
+
+        Returns True only if the joint homed successfully.
         """
         if self._refuse_if_runstopped('home %s' % self.name):
             return False
@@ -939,11 +962,14 @@ class PrismaticJointClient(SubsystemClient):
         rid=self._queue_command(subsystem="routines", command="routine_%s_home"%self.name)
         self.push_command()
         finished=self._wait_on_routine(rid, timeout=20.0)
-        success = finished and self.status['routines'].get('last_routine_successful', True)
-        if success and self.is_homed():
+        success = finished and self.status['routines'].get('last_routine_successful', False) and self.is_homed()
+        if success:
             self.logger.info('Successfully homed %s.'%self.name)
+        elif not finished:
+            self.logger.error('Timed out homing joint %s.'%self.name)
         else:
-            self.logger.error('Failed to home joint %s.'%self.name)
+            self.logger.error('Failed to home joint %s. See the stretch_body_server log for details.'%self.name)
+        return success
 
     def stop(self):
         """
@@ -1265,8 +1291,10 @@ class WristJointClient(SubsystemClient):
         self.push_command(priority=3)
         if wait_on_completion:
             finished = self._wait_on_routine(rid, timeout=timeout)
-            success = finished and self.status['routines'].get('last_routine_successful', True)
-            if not success:
+            success = finished and self.status['routines'].get('last_routine_successful', False)
+            if success:
+                self.logger.info(f'Successfully homed {self.joint_name}.')
+            else:
                 self.logger.error(f'Failed to home wrist joint {self.joint_name}.')
             return success
         return False
@@ -1598,7 +1626,7 @@ class EndOfArmClient(SubsystemClient):
         self.push_command()
         if wait_on_completion:
             finished = self._wait_on_routine(rid,timeout=timeout)
-            success = finished and self.status['routines'].get('last_routine_successful', True)
+            success = finished and self.status['routines'].get('last_routine_successful', False)
             if not success:
                 self.logger.error(f'Failed to home end of arm tool {self.name}.')
             return success
@@ -1619,7 +1647,12 @@ class EndOfArmClient(SubsystemClient):
         self.logger.info('Stowing %s ...' % self.name)
         self.push_command()
         if wait_on_completion:
-            self._wait_on_routine(rid,timeout=timeout)
+            finished = self._wait_on_routine(rid,timeout=timeout)
+            success = finished and self.status['routines'].get('last_routine_successful', False)
+            if not success:
+                self.logger.error(f'Failed to stow end of arm tool {self.name}.')
+            return success
+        return False
 
     def wait_on_motion_start(self,joint_names,timeout=0.5):
         def start_moving():

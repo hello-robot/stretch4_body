@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import sys
 import time
 
 import stretch4_body.core.hello_utils as hu
@@ -17,16 +18,18 @@ if g is None:
     print("No gripper is configured on this robot.")
     exit(1)
 if not g.startup():
-    exit()
+    sys.exit(1)
 if args.direct:
     # The server reads the tool's 'homing' end_pos itself; the bare driver does not
     _, robot_params = RobotParams.get_params()
     end_pos = robot_params[robot_params['robot']['tool']].get('homing', {}).get(gripper_type)
     if end_pos is not None:
-        g.home(end_pos=end_pos)
+        success = g.home(end_pos=end_pos)
     else:
-        g.home()
+        success = g.home()
 else:
-    g.home()
+    success = g.home()
 time.sleep(3.0)
 g.stop()
+if not success:
+    sys.exit(1)

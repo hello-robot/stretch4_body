@@ -192,6 +192,9 @@ class EndOfArm(FeetechSMChain):
         FeetechSMChain.__init__(self, usb=usb, name=name)
         self.status['is_homing']=False
         self.status['is_homed']=False
+        # Outcome of the last home() / home_joint(). Replaced as a whole so a reader never sees
+        # a new count with an old success. The server waits for count to change, then reads success
+        self.status['homing_result']={'count': 0, 'success': False}
         self.status['tool_right_handed']=None #True | False | None if no calibrated wrist_pitch. See is_tool_right_handed()
         self.status['camera_upright']=None #True | False | None if no calibrated wrist_pitch/roll. See is_camera_upright()
         self.status['tool_facing']=None #'left' | 'right' | 'center' | None if no calibrated wrist_yaw/pitch. See get_tool_facing()
@@ -420,9 +423,25 @@ class EndOfArm(FeetechSMChain):
         self.cancel_homing_event.set()
         self.logger.warning(f"Feetech homing cancelled for: {self.name}")
 
-    def _home_all_joints(self):
+    def _record_homing_result(self, home_fn, *args) -> bool:
+        """
+        Run home_fn(*args) and publish whether it succeeded in status['homing_result'],
+        even if it raises, so the server can report the outcome rather than only that it ended.
+        """
+        success = False
+        self.status['is_homing'] = True
+        try:
+            success = bool(home_fn(*args))
+        finally:
+            self.status['is_homing'] = False
+            self.status['homing_result'] = {'count': self.status['homing_result']['count'] + 1,
+                                            'success': success}
+        return success
+
+    def _home_all_joints(self, skip_homed_tool:bool=False):
         self.logger.info(f'Homing {self.name}')
         self.status['is_homing'] = True
+        success = True
 
         if 'wrist_pitch' in self.motors:
             success = self.motors['wrist_pitch'].pre_home(pwm_val=175,negative_vel=-0.66,positive_vel=0.7)
@@ -439,7 +458,9 @@ class EndOfArm(FeetechSMChain):
         joints = ['wrist_yaw', 'wrist_roll', 'wrist_pitch']
 
         joints = [name for name in joints if name in self.motors] # Remove yaw/roll/pitch if they aren't in self.motors.
-        joints += [name for name in self.motors if name not in joints]
+        joints += [name for name in self.motors if name not in joints
+                   and self.motors[name].params.get('req_calibration', 1)
+                   and not (skip_homed_tool and self.motors[name].is_homed())]
 
         self.logger.info(f"Homing joints: {joints}")
         for joint_name in joints:
@@ -449,19 +470,24 @@ class EndOfArm(FeetechSMChain):
                 break
             if self.cancel_homing_event.is_set():
                 self.logger.error(f"Homing canceled during {joint_name} homing.")
-            
+                success = False
+                break # Homing the next joint would clear the cancel
+
         self.status['is_homing'] = False
 
         return success
 
-    def home(self, wait_on_completion:bool=True) -> bool|None:
+    def home(self, wait_on_completion:bool=True, skip_homed_tool:bool=False) -> bool|None:
         """
         Homes the wrist joints. Warning: self-collision detection is usually disabled during homing! If you are implementing a new tool, be sure to update the homing parameters for the joints, so that your tool does not collide with the robot.
+
+        skip_homed_tool: don't home tool joints (eg. the gripper) that are already homed. A gripper that is holding
+            something would take the object for its hardstop and lose its calibration.
         """
         if wait_on_completion:
-            return self._home_all_joints()
-        
-        thread = threading.Thread(target=self._home_all_joints)
+            return self._record_homing_result(self._home_all_joints, skip_homed_tool)
+
+        thread = threading.Thread(target=self._record_homing_result, args=(self._home_all_joints, skip_homed_tool))
 
         thread.start()
 
@@ -483,14 +509,8 @@ class EndOfArm(FeetechSMChain):
             end_pos = self.params.get('homing', {}).get(joint_name, 0)
 
         if set_homing_status:
-            self.status['is_homing'] = True
-
-        success = self.motors[joint_name].home(end_pos=end_pos)
-
-        if set_homing_status:
-            self.status['is_homing'] = False
-
-        return success
+            return self._record_homing_result(self.motors[joint_name].home, end_pos)
+        return self.motors[joint_name].home(end_pos=end_pos)
 
 
     def is_tool_present(self,class_name):

@@ -25,6 +25,7 @@ ADMIN_FIRMWARE_INFO = b"firmware_info"
 # Servers that predate it echo the request back unchanged.
 ADMIN_VERSION_INFO = b"version_info"
 LEASE_TIMEOUT = 1.1 # Writers at >=1hz (0.909hz actually) keep control
+RUNSTOP_TRIGGERED_ACK = b"runstop_triggered" # Admin answer to b"trigger_runstop" when the server triggered the run-stop
 
 
 class NotConnectedError(Exception):
@@ -306,6 +307,19 @@ class StretchBodyClient:
             self.logger.warning('Server sent an unreadable version_info reply.')
             return None
     
+    def trigger_runstop(self, timeout=0.9):
+        """Returns True if the server answered within `timeout` seconds that it accepted the run-stop."""
+        if self.context is None or self.context.closed:
+            return False
+        if not self.connected:
+            # A failed ping or free_up_control leaves the REQ socket waiting for a reply it will never get
+            self._connect_admin_socket()
+        ack = self._do_send_recv_admin_str(b"trigger_runstop", timeout=timeout)
+        if ack is None:
+            # A REQ socket with an unanswered request can't send again, so start fresh for the next request
+            self._connect_admin_socket()
+        return ack == RUNSTOP_TRIGGERED_ACK
+
     def client_id(self): 
         pid = os.getpid()
         pname = psutil.Process(pid).name()
