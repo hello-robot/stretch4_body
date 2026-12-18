@@ -1,0 +1,561 @@
+"""SensorClient and the sensor server, with fake devices: no robot or ROS needed."""
+import itertools
+import json
+import socket
+import threading
+import time
+from types import SimpleNamespace
+
+import cv2
+import numpy as np
+import pytest
+import zmq
+
+from stretch4_body.robot.robot_client import RobotClient
+from stretch4_body.subsystem.sensors import (
+    SensorClient,
+    SensorConnectionError,
+    SensorError,
+    SensorTimeoutError,
+)
+from stretch4_body.subsystem.sensors import hub as hub_module
+from stretch4_body.subsystem.sensors import sensor_server as sensor_server_module
+from stretch4_body.subsystem.sensors import server_connection
+from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
+from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
+from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
+from stretch4_body.subsystem.sensors.hub import SensorHub
+from stretch4_body.subsystem.sensors.joint_states import extract_joint_states
+from stretch4_body.subsystem.sensors.frames import SyncedImageFrame
+from stretch4_body.subsystem.sensors.payloads import ImageDecoder, ImageOptions, PayloadBuilder, decode_payload
+from stretch4_body.subsystem.sensors.sensor_server import SensorServer, SensorServerProcess
+from stretch4_body.subsystem.sensors.sources import LidarPoints, SensorSource
+from stretch4_body.subsystem.sensors.streams import SensorStreams, StreamSpec
+from stretch4_body.subsystem.sensors.sync import LidarClock, Sample, select_synced, system_clock_offset, to_monotonic
+from stretch4_body.subsystem.sensors.wire import pack, unpack
+
+
+LEVEL_OPTICAL_ORIENTATION = np.array([-np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)])
+"""Turns the optical frame's "up", which is -y, into the world's, which is +z."""
+
+
+class FakeSource(SensorSource):
+    """Delivers a frame on each open channel at `rate_hz`. `optional` channels are only opened when wanted."""
+
+    def __init__(self, name, always, optional=(), rate_hz=100.0):
+        super().__init__()
+        self.description = name
+        self.always, self.optional, self.rate_hz = frozenset(always), frozenset(optional), rate_hz
+        self.opened_with = []
+        self.configs_opened_with = []
+        self.fail_with = None
+        self.frozen = False
+
+    def _open_device(self, channels, configs):
+        self.opened_with.append(self.always | (channels & self.optional))
+        self.configs_opened_with.append(configs)
+        return self.opened_with[-1]
+
+    def _read(self):
+        for number in itertools.count():
+            time.sleep(1.0 / self.rate_hz)
+            if self.fail_with is not None:
+                raise self.fail_with
+            now = time.monotonic()
+            yield None if self.frozen else [(channel, now, self._frame(channel, number)) for channel in self.channels]
+
+    @staticmethod
+    def _frame(channel, number):
+        if channel.startswith("lidar_"):
+            return LidarPoints(np.full((5, 3), number, dtype=np.float32), np.zeros(5, dtype=np.uint8))
+        if channel == "gripper_imu":
+            # Level, accelerating to the right (x in the optical frame), with the reading number as its rate of turn.
+            return ImuSample(0.0, np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, number]), LEVEL_OPTICAL_ORIENTATION)
+        image = np.zeros((4, 6, 3), dtype=np.uint8)
+        return SimpleNamespace(image=image, frame_number=number, is_compressed=lambda: False)
+
+    def _close_device(self):
+        pass
+
+
+@pytest.fixture
+def status_publisher(monkeypatch, tmp_path):
+    """Stands in for the Stretch Body Server, on a socket of its own."""
+    monkeypatch.setattr("stretch4_body.core.client_server.PORT_STATUS", str(tmp_path / "status"))
+    context = zmq.Context()
+    publisher = context.socket(zmq.PUB)
+    publisher.bind(f"ipc://{tmp_path / 'status'}")
+    stop = threading.Event()
+
+    def publish():
+        while not stop.wait(0.01):
+            now = time.time()
+            publisher.send_pyobj({"lift": {"pos": now, "timestamp_pc": now}, "end_of_arm": {}})
+
+    thread = threading.Thread(target=publish)
+    thread.start()
+    yield
+    stop.set()
+    thread.join()
+    context.destroy(linger=0)
+
+
+@pytest.fixture
+def sources(status_publisher):
+    return {
+        "head": FakeSource("head", ["head_left", "head_right"], ["head_center"]),
+        "gripper": FakeSource("gripper", ["gripper_left", "gripper_right", "gripper_depth", "gripper_imu"]),
+        "lidar_left": FakeSource("left lidar", ["lidar_left"], rate_hz=25.0),
+        "lidar_right": FakeSource("right lidar", ["lidar_right"], rate_hz=25.0),
+        "ros": FakeSource("ros", []),
+    }
+
+
+@pytest.fixture
+def start_server(monkeypatch, tmp_path, sources):
+    """Starts a sensor server on sockets of its own. Pass `host` to also listen on TCP."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    monkeypatch.setattr("stretch4_body.core.client_server.PORT_SENSORS", str(tmp_path / "sensors"))
+    monkeypatch.setattr("stretch4_body.core.client_server.TCP_PORT_SENSORS", port)
+    started = []
+
+    def start(host=None):
+        server = SensorServer(host=host, hub=SensorHub(sources))
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        started.append((server, thread))
+
+    yield start
+    for server, thread in started:
+        server.stop()
+        thread.join()
+
+
+@pytest.fixture
+def client(start_server):
+    start_server()
+    with SensorClient() as client:
+        yield client
+
+
+# ------------------------------------------------------------------- matching
+
+
+def samples(*timestamps):
+    return [Sample(timestamp, None) for timestamp in timestamps]
+
+
+def chosen_timestamps(selection):
+    return {channel: sample.timestamp for channel, sample in selection[1].items()}
+
+
+def test_select_synced_matches_the_nearest_frames():
+    camera, lidar = samples(0.97, 1.00, 1.03, 1.06), samples(0.91, 1.01)
+    selection = select_synced({"camera": camera, "lidar": lidar}, after={})
+    assert selection[0] == 1.01
+    assert chosen_timestamps(selection) == {"camera": 1.00, "lidar": 1.01}
+
+
+def test_select_synced_waits_for_every_channel_and_never_repeats():
+    history = {"camera": samples(1.00, 1.03, 1.06), "lidar": samples(1.01)}
+    assert select_synced({**history, "lidar": []}, after={}) is None
+    assert select_synced(history, after={"camera": 1.00, "lidar": 1.01}) is None
+    history["lidar"] += samples(1.05)
+    assert chosen_timestamps(select_synced(history, after={"camera": 1.00, "lidar": 1.01})) == {"camera": 1.06, "lidar": 1.05}
+
+
+def test_select_synced_rejects_frames_that_are_too_far_apart():
+    assert select_synced({"camera": samples(1.0), "lidar": samples(2.0)}, after={}) is None
+
+
+def test_to_monotonic_accepts_either_clock():
+    now = time.monotonic()
+    assert to_monotonic(now) == now
+    assert to_monotonic(time.time()) == pytest.approx(time.monotonic(), abs=0.01)
+
+
+@pytest.mark.parametrize("clock_error", [0.0, -1234.5])
+def test_lidar_clock_with_and_without_ptp(clock_error):
+    clock = LidarClock()
+    for start in time.time() + np.arange(10) * 0.1:
+        latency = 0.003 if start % 0.2 < 0.1 else 0.030
+        midpoint = clock.sweep_midpoint(start + clock_error, start + 0.1 + clock_error, start + 0.1 + latency)
+    assert midpoint + system_clock_offset() == pytest.approx(start + 0.05, abs=0.04)
+
+
+# ----------------------------------------------------------------- generators
+
+
+def test_creating_streams_opens_nothing(client, sources):
+    client.camera_left()
+    time.sleep(0.05)
+    assert not any(source.opened_with for source in sources.values())
+
+
+def test_zipped_streams_are_in_lockstep_with_joint_states(client, sources):
+    streams = client.camera_left(), client.camera_gripper_right(), client.lidar_both()
+    last = [0.0] * 3
+    for left, gripper, lidar in itertools.islice(zip(*streams), 10):
+        frames = left, gripper, lidar
+        assert len({frame.sync_id for frame in frames}) == 1
+        assert max(frame.timestamp for frame in frames) - min(frame.timestamp for frame in frames) < 0.05
+        assert all(frame.timestamp > previous for frame, previous in zip(frames, last))
+        last = [frame.timestamp for frame in frames]
+        # The fake server publishes the time as the lift position.
+        assert left.joint_states["lift"]["pos"] == pytest.approx(left.timestamp - left.sync_offset_s, abs=0.03)
+        assert left.data.image.shape == (6, 4, 3)  # Rotated upright.
+        assert left.data.image_raw.shape == (4, 6, 3)
+
+
+def test_joint_states_are_a_copy(client):
+    left, right = next(zip(client.camera_left(), client.camera_right()))
+    left.joint_states["lift"]["pos"] = None
+    assert right.joint_states["lift"]["pos"] is not None
+
+
+def test_unsynced_streams_run_at_their_own_rate(client):
+    camera, lidar = client.camera_left(sync=False), client.lidar_left()
+    next(lidar)
+    next(camera)
+    started = time.monotonic()
+    for _ in range(20):
+        next(camera)
+    assert time.monotonic() - started < 0.6  # 20 frames would take 0.8 s at the lidar's rate.
+
+
+def test_center_camera_is_only_opened_when_requested(client, sources):
+    left = client.camera_left()
+    next(left)
+    center = client.camera_center()
+    next(center)
+    next(left)
+    assert sources["head"].opened_with == [{"head_left", "head_right"}, {"head_left", "head_right", "head_center"}]
+
+
+def test_streams_created_together_open_the_head_once(client, sources):
+    next(zip(client.camera_left(), client.camera_center(sync=False)))
+    assert sources["head"].opened_with == [{"head_left", "head_right", "head_center"}]
+
+
+def test_a_new_stream_does_not_get_an_old_frame(client):
+    numbers = [next(client.camera_left()).data.frame_number for _ in range(5)]
+    assert len(set(numbers)) == 5
+
+
+def test_device_closes_once_unused(client, sources, monkeypatch):
+    monkeypatch.setattr(hub_module, "IDLE_CLOSE_S", 0.1)
+    stream = client.camera_left()
+    next(stream)
+    time.sleep(0.3)
+    assert sources["head"].running  # Still requested, even though nothing is reading it.
+    stream.close()
+    assert list(stream) == []
+    time.sleep(0.3)
+    assert not sources["head"].running
+
+
+def test_garbage_collected_stream_is_released(client):
+    next(client.camera_left())
+    assert client._specs() == []
+
+
+def test_device_error_is_raised_and_then_recovers(client, sources):
+    stream = client.camera_left()
+    next(stream)
+    sources["head"].fail_with = OSError("unplugged")
+    with pytest.raises(SensorError, match="unplugged"):
+        for _ in stream:
+            pass
+    sources["head"].fail_with = None
+    next(stream)
+
+
+def test_timeout_names_the_silent_sensor(client, sources):
+    streams = client.camera_left(timeout=0.2), client.lidar_left(timeout=0.2)
+    next(zip(*streams))
+    sources["lidar_left"].frozen = True
+    with pytest.raises(SensorTimeoutError, match="lidar_left"):
+        for _ in zip(*streams):
+            pass
+
+
+def test_missing_joint_states_are_reported(start_server, monkeypatch, tmp_path):
+    monkeypatch.setattr("stretch4_body.core.client_server.PORT_STATUS", str(tmp_path / "nobody"))
+    start_server()
+    with SensorClient() as client, pytest.raises(SensorTimeoutError, match="Stretch Body Server"):
+        next(client.camera_left(timeout=0.2))
+
+
+def test_one_device_cannot_be_read_both_ways(client):
+    next(client.camera_left(), None)
+    keep = client.camera_right()
+    next(keep)
+    with pytest.raises(SensorError, match="use_ros"):
+        next(client.camera_left(use_ros=True, sync=False))
+
+
+def test_stop_ends_streams_and_allows_new_ones(client):
+    stream = client.camera_left()
+    next(stream)
+    client.stop()
+    assert list(stream) == []
+    next(client.camera_left())
+
+
+def test_stream_waiting_in_another_thread_ends_on_stop(client, sources):
+    stream = client.camera_left()
+    next(stream)
+    sources["head"].frozen = True
+    collected = []
+    thread = threading.Thread(target=lambda: collected.extend(stream))
+    thread.start()
+    time.sleep(0.1)
+    client.stop()
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
+
+
+def test_clients_share_a_sensor(client, sources):
+    with SensorClient() as other:
+        for ours, theirs in itertools.islice(zip(client.camera_left(), other.camera_left()), 5):
+            assert abs(ours.timestamp - theirs.timestamp) < 0.1
+    assert len(sources["head"].opened_with) == 1
+    next(client.camera_left())  # The other client leaving does not take the sensor with it.
+
+
+def test_imu_is_in_gripper_axes(client):
+    imu = next(client.imu_gripper()).data
+    assert imu.linear_acceleration == pytest.approx([0.0, -1.0, 0.0])  # Right is -y.
+    assert imu.gravity == pytest.approx([0.0, 0.0, 9.80665], abs=1e-6)
+    assert imu.orientation[:2] == pytest.approx([0.0, 0.0], abs=1e-6)  # Level, so only heading is left.
+    assert len(imu.history.timestamps) == 1
+
+
+def test_imu_history_has_no_gaps_even_when_frames_are_skipped(client):
+    stream = client.imu_gripper()
+    numbers = []
+    for frame in itertools.islice(stream, 6):
+        assert frame.data.timestamp == frame.data.history.timestamps[-1] == frame.timestamp
+        numbers += frame.data.history.angular_velocity[:, 0].tolist()  # Forward is the optical z axis.
+        time.sleep(0.1)
+    assert numbers == list(range(int(numbers[0]), int(numbers[-1]) + 1))
+    assert len(numbers) > 20
+
+
+def test_new_imu_stream_has_no_history(client):
+    next(client.imu_gripper())
+    time.sleep(1.2)  # Longer than sets are fetched ahead for.
+    assert len(next(client.imu_gripper()).data.history.timestamps) == 1
+
+
+def test_imu_over_ros_has_gravity_removed_again():
+    reading = SimpleNamespace(linear_acceleration=np.array([1.0, -9.80665, 0.0]), angular_velocity=np.zeros(3),
+                              orientation=LEVEL_OPTICAL_ORIENTATION)
+    spec = StreamSpec(SensorStreams.imu_gripper, use_ros=True)
+    payload = PayloadBuilder().build(spec, {"ros:gripper_imu": None}, 0.0, {}, {"ros:gripper_imu": [Sample(1.0, reading)]})
+    assert decode_payload(True, payload, {}).linear_acceleration == pytest.approx([0.0, -1.0, 0.0], abs=1e-6)
+
+
+# ---------------------------------------------------------------- cameras
+
+
+def test_left_right_and_center_together(client, sources):
+    pairs = client.camera_left_right()
+    triples = client.camera_left_right_center()
+    pair, triple = next(pairs), next(triples)
+    assert isinstance(pair.data, SyncedImageFrame) and pair.stream == "camera_left_right"
+    assert pair.data.left.image.shape == (6, 4, 3) and pair.data.right.camera == "head_right"
+    assert pair.data.center is None
+    assert triple.data.center.camera == "head_center" and triple.sync_id == pair.sync_id
+    assert sources["head"].opened_with == [{"head_left", "head_right", "head_center"}]
+
+
+def test_compressed_streams_are_named_after_their_method(client):
+    frame = next(client.camera_left_compressed())
+    assert frame.stream == "camera_left_compressed" and frame.data.image.shape == (6, 4, 3)
+
+
+def test_camera_is_opened_with_its_configuration(client, sources):
+    next(client.camera_left(config=RGBCameras.head_left.config_with(fps=15)))
+    assert json.loads(sources["head"].configs_opened_with[-1]["head_left"])["fps"] == 15
+
+
+def test_default_configuration_given_or_not_is_the_same(client, sources, start_server):
+    with SensorClient() as other:
+        next(client.camera_left(config=RGBCameras.head_left_compressed.config))
+        next(other.camera_left())
+    assert len(sources["head"].opened_with) == 1
+
+
+def test_another_configuration_waits_until_the_camera_is_free(client, sources):
+    with SensorClient() as other:
+        stream = other.camera_left(config=RGBCameras.head_left.config_with(fps=15))
+        next(stream)
+        with pytest.raises(SensorError, match="fps 30 instead of 15"):
+            next(client.camera_left())
+        stream.close()
+        time.sleep(0.5)  # The other client lets go of the camera in the background.
+        assert next(client.camera_left()).data.image.shape == (6, 4, 3)
+    assert len(sources["head"].opened_with) == 2
+    assert json.loads(sources["head"].configs_opened_with[-1]["head_left"])["fps"] == 30
+
+
+def test_streams_of_one_client_cannot_disagree_on_a_configuration(client):
+    left = client.camera_left(config=RGBCameras.head_left.config_with(fps=15))
+    pair = client.camera_left_right()
+    with pytest.raises(SensorError, match="different configurations"):
+        next(zip(left, pair))
+
+
+def test_configuration_must_fit_the_stream(client):
+    with pytest.raises(ValueError, match="cannot be used with camera_left"):
+        client.camera_left(config=RGBCameras.head_right.config)
+    with pytest.raises(ValueError, match="is for head_right"):
+        client.camera_left_right(configs={RGBCameras.head_left: RGBCameras.head_right.config})
+    with pytest.raises(ValueError, match="use_ros"):
+        client.camera_left(config=RGBCameras.head_left.config, use_ros=True)
+
+
+def _image_payload(camera="head_left", shape=(100, 200), is_compressed=True):
+    image = np.random.default_rng(0).integers(0, 255, (*shape, 3), dtype=np.uint8)
+    pixels = cv2.imencode(".jpg", image)[1].ravel() if is_compressed else image
+    return {"kind": "image", "image": {"camera": camera, "timestamp": 1.0, "frame_number": 7, "pixels": pixels,
+                                       "is_compressed": is_compressed, "rotate_k": 1}}
+
+
+def test_compressed_without_pipeline_keeps_the_jpeg():
+    payload = _image_payload()
+    frame = ImageDecoder(ImageOptions(is_compressed=True, is_run_pipeline=False))(payload, {})
+    assert frame.is_compressed() and frame.image.ndim == 1
+    assert frame.uncompress().shape == (100, 200, 3) and not frame.is_compressed()
+    unrotated = ImageDecoder(ImageOptions(is_run_pipeline=False))(payload, {})
+    assert not unrotated.is_compressed() and unrotated.image.shape == (100, 200, 3)
+
+
+class CountPixels(AIModelWrapper):
+    def name(self):
+        return "count"
+
+    def run_model(self, color_image):
+        return color_image.shape[0] * color_image.shape[1]
+
+
+def test_processing_is_the_same_as_in_stream_functions():
+    frame = ImageDecoder(ImageOptions(is_crop=True, ai_models_to_use=(CountPixels(),)))(_image_payload(), {})
+    # Rotated to 200x100, then 20% off the left, 10% off the right, 20% off the top and 10% off the bottom.
+    assert frame.image.shape == (140, 70, 3) and frame.image_raw.shape == (100, 200, 3)
+    assert frame.ai_model_results == [140 * 70]
+
+
+def test_center_is_not_cropped_with_the_others():
+    payload = {"kind": "images", "images": [_image_payload(camera)["image"]
+                                            for camera in ("head_left", "head_right", "head_center")]}
+    frames = ImageDecoder(ImageOptions(is_crop=True))(payload, {})
+    assert frames.left.image.shape == (140, 70, 3) and frames.center.image.shape == (200, 100, 3)
+
+
+def test_rgbd_needs_a_lidar(client):
+    with pytest.raises(ValueError):
+        client.rgbd_left(use_left_lidar=False, use_right_lidar=False)
+
+
+def test_robot_client_has_sensors_for_its_address():
+    robot = RobotClient(ip_address="192.0.2.1")
+    assert robot.sensors.ip_address == "192.0.2.1"
+    robot.stop()
+    assert RobotClient().sensors.ip_address is None
+
+
+def test_extract_joint_states_flattens_the_tool():
+    joints = extract_joint_states({
+        "lift": {"pos": 0.5, "vel": 0.0, "motor": {}},
+        "end_of_arm": {"wrist_yaw": {"pos": 1.0, "effort": 2.0, "temp": 30}, "parallel_gripper": {"pos": 0.1, "pos_mm": 40.0},
+                       "is_homed": True},
+        "omnibase": {"x": 1.0, "wheel_0": {}},
+    })
+    assert joints == {"lift": {"pos": 0.5, "vel": 0.0}, "wrist_yaw": {"pos": 1.0, "effort": 2.0},
+                      "parallel_gripper": {"pos": 0.1, "pos_mm": 40.0}, "omnibase": {"x": 1.0}}
+
+
+# -------------------------------------------------------------------- network
+
+
+def test_wire_round_trip_sends_shared_arrays_once():
+    image = np.arange(12, dtype=np.uint8).reshape(3, 4)
+    message = {"a": image, "b": [image, {"c": np.zeros((0, 3), np.float32)}], "d": np.float64(1.5), "e": None}
+    frames = pack(message)
+    assert len(frames) == 3  # The header, the image, and the empty array.
+    decoded = unpack([bytes(frame) for frame in frames])
+    assert np.array_equal(decoded["a"], image) and decoded["b"][0] is decoded["a"]
+    assert decoded["b"][1]["c"].shape == (0, 3)
+    assert decoded["d"] == 1.5 and decoded["e"] is None
+
+
+def test_streams_over_the_network(start_server):
+    start_server(host="127.0.0.1")
+    with SensorClient("127.0.0.1") as client:
+        streams = client.camera_left(), client.camera_gripper_depth(), client.lidar_both(), client.imu_gripper()
+        last = 0.0
+        for left, depth, lidar, imu in itertools.islice(zip(*streams), 10):
+            assert left.sync_id == depth.sync_id == lidar.sync_id == imu.sync_id
+            assert left.timestamp > last
+            last = left.timestamp
+            assert left.data.image.shape == (6, 4, 3)
+            assert lidar.data.left.points.shape == (5, 3)
+            assert "lift" in left.joint_states
+
+
+def test_network_access_is_off_by_default(start_server, monkeypatch):
+    monkeypatch.setattr(server_connection, "SERVER_SILENCE_S", 0.3)
+    start_server()
+    with SensorClient("127.0.0.1") as client, pytest.raises(SensorConnectionError, match="enable_network_access"):
+        next(client.camera_left())
+
+
+def test_sensors_close_when_the_client_leaves(client, sources, monkeypatch):
+    monkeypatch.setattr(hub_module, "IDLE_CLOSE_S", 0.1)
+    with SensorClient() as other:
+        next(other.camera_left())
+        assert sources["head"].running
+    time.sleep(0.5)
+    assert not sources["head"].running
+
+
+def test_no_server(monkeypatch, tmp_path):
+    monkeypatch.setattr("stretch4_body.core.client_server.PORT_SENSORS", str(tmp_path / "nobody"))
+    monkeypatch.setattr(server_connection, "SERVER_SILENCE_S", 0.2)
+    with SensorClient() as client, pytest.raises(SensorConnectionError, match="stretch_body_server --status"):
+        next(client.camera_left())
+
+
+def test_server_survives_garbage(client, tmp_path):
+    context = zmq.Context()
+    dealer = context.socket(zmq.DEALER)
+    dealer.connect(f"ipc://{tmp_path / 'sensors'}")
+    dealer.send_multipart([b"not json"])
+    assert dealer.poll(2000)
+    assert unpack(dealer.recv_multipart())["kind"] == "error"
+    context.destroy(linger=0)
+    next(client.camera_left())
+
+
+def test_sensor_process_is_restarted_if_it_crashes(monkeypatch):
+    monkeypatch.setattr(sensor_server_module, "RESTART_DELAY_S", 0.05)
+    commands = []
+
+    def launch(self):
+        commands.append("exit 1" if not commands else "exec sleep 60")
+        self._process = sensor_server_module.subprocess.Popen(["sh", "-c", commands[-1]])
+
+    monkeypatch.setattr(SensorServerProcess, "_launch", launch)
+    process = SensorServerProcess(host=None)
+    process.start()
+    time.sleep(0.5)
+    assert len(commands) == 2
+    running = process._process
+    process.stop()
+    assert running.poll() is not None
+    time.sleep(0.2)
+    assert len(commands) == 2  # Stopping it on purpose does not bring it back.

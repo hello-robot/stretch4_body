@@ -1,4 +1,5 @@
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from enum import Enum, auto
 
@@ -12,6 +13,7 @@ from stretch4_body.subsystem.cameras.models.rgb_camera_config import CAMERA_CONF
 if TYPE_CHECKING:
     from stretch4_body.subsystem.cameras.adapters.camera_adapter import CameraAdapter
     from stretch4_body.subsystem.cameras.adapters.synced_camera import SyncedCamera
+    from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
 
 COMPRESSED_SUFFIX = "_compressed"
 """Names of the compressed camera variants end with this, e.g. RGBCameras.head_left_compressed."""
@@ -202,8 +204,14 @@ class RGBCameras(Enum):
 
         raise NotImplementedError(f"{self}'s start() method is not implemented.")
 
-    def start_synced(self, stop_event: threading.Event | None = None, enable_pointcloud: bool = False, configs: "dict[RGBCameras, RGBCameraConfig] | None" = None) -> "SyncedCamera":
-        """Use `start_synced()` to start sync'd frame grabbing."""
+    def start_synced(self, stop_event: threading.Event | None = None, enable_pointcloud: bool = False, configs: "dict[RGBCameras, RGBCameraConfig] | None" = None, on_imu: "Callable[[ImuSample], None] | None" = None) -> "SyncedCamera":
+        """Use `start_synced()` to start sync'd frame grabbing.
+
+        `on_imu` is called with every reading of the gripper camera's IMU. See `GripperCameraLuxonis`.
+        """
+        if on_imu is not None and self.base != RGBCameras.gripper_rgbd:
+            raise ValueError(f"Only the gripper camera's IMU can be read, not one on {self.name}.")
+
         from stretch4_body.subsystem.cameras.adapters.luxonis_gripper_camera_adapter import (
             GripperCameraLuxonis # import here to avoid circular import
         )
@@ -240,6 +248,7 @@ class RGBCameras(Enum):
                 config_for(RGBCameras.gripper_left),
                 config_for(RGBCameras.gripper_right),
                 enable_pointcloud=enable_pointcloud,
+                on_imu=on_imu,
             )
 
         raise NotImplementedError(f"{self}'s start_synced() method is not implemented.")

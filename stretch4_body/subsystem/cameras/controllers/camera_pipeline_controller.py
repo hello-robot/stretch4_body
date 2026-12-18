@@ -8,7 +8,7 @@ from enum import Enum
 import queue
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 import numpy as np
 from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper, do_object_detection
 from stretch4_body.subsystem.cameras.detectors.detector_aruco import do_aruco_detection
@@ -28,6 +28,7 @@ from stretch4_body.subsystem.cameras.enums.recording_file_format import Recordin
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 from stretch4_body.subsystem.cameras.models.image_write_to_disk import DEFAULT_RECORDING_CHUNK_SECONDS, RgbImageToWriteToDisk, add_image_to_save_queue, create_directory_if_it_does_not_exist, saver_thread
 from stretch4_body.subsystem.cameras.models.image_frame import ImageFrame, SyncedImageFrame
+from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
 from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
 from stretch4_body.subsystem.cameras.rerun_utils import RerunAsyncLogger
 
@@ -59,6 +60,8 @@ class RGBPipelineController:
         recording_file_format: RecordingFileFormat = RecordingFileFormat.png,
         recording_chunk_seconds: float | None = DEFAULT_RECORDING_CHUNK_SECONDS,
         camera_configs: "dict[RGBCameras, RGBCameraConfig] | None" = None,
+        on_imu: "Callable[[ImuSample], None] | None" = None,
+        is_use_sensor_client: bool = False,
     ):
         """
         `detect_aruco_marker_size`: Runs ArUco detection if a float >= 0.0 is provided. If length is 0.0, the ArUco markers will be detected, but distance will not be printed. If length > 0.0 and calibration is available, ArUco pose and L2 distance to the marker will be displayed.
@@ -70,6 +73,12 @@ class RGBPipelineController:
 
         `camera_configs`: Opens some of the cameras with a configuration of your own instead of the
         one in `CAMERA_CONFIGS`, keyed by the camera it applies to.
+
+        `on_imu`: Called from a driver thread with every reading of the gripper camera's IMU (100 Hz).
+        Only for `RGBCameras.gripper_rgbd`.
+
+        `is_use_sensor_client`: Gets frames from the Stretch Body Server, which must be running, instead of
+        opening the camera. The camera's settings, such as its exposure, cannot be changed then.
         """
         self.recording_directory = recording_directory
         self.recording_file_format = recording_file_format
@@ -86,6 +95,8 @@ class RGBPipelineController:
         self.detect_aruco_dictionaries_to_detect = ArucoDictionary.all_1000()
         self.is_rotate = is_rotate
         self.enable_pointcloud = enable_pointcloud
+        self.on_imu = on_imu
+        self.is_use_sensor_client = is_use_sensor_client
 
         self.ai_models: list[AIModelWrapper] = []
         self.rectify_maps: "RectifyMaps | None" = None
@@ -156,8 +167,17 @@ class RGBPipelineController:
         return self.camera_type.config_or(self.camera_configs.get(self.camera_type.base))
 
     def open_camera(self):
-        if self.camera_type.is_synced_camera_type():
-            self._camera = self.camera_type.start_synced(stop_event=self.stop_event,enable_pointcloud=self.enable_pointcloud, configs=self.camera_configs)
+        if self.is_use_sensor_client:
+            from stretch4_body.subsystem.cameras.adapters.sensor_client_camera_adapter import (
+                SensorClientCameraAdapter,
+                SensorClientSyncedCamera,
+            )
+            if self.camera_type.is_synced_camera_type():
+                self._camera = SensorClientSyncedCamera(self.camera_type, on_imu=self.on_imu, configs=self.camera_configs)
+            else:
+                self._camera = SensorClientCameraAdapter(self.camera_config, stop_event=self.stop_event)
+        elif self.camera_type.is_synced_camera_type():
+            self._camera = self.camera_type.start_synced(stop_event=self.stop_event,enable_pointcloud=self.enable_pointcloud, configs=self.camera_configs, on_imu=self.on_imu)
         else:
             self._camera = self.camera_type.start(stop_event=self.stop_event, config=self.camera_configs.get(self.camera_type.base))
 
