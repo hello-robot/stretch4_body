@@ -885,8 +885,11 @@ nominal_params={
             'slow':{
                 'accel_m': 0.1,
                 'vel_m': 0.1},
-                'vel_brakezone_factor': 0.03},
-                'set_safe_velocity': 1},
+                'vel_brakezone_factor': 0.03,
+                'vel_is_moving_thresh': 0.005},  # m/s. Velocity moves stop once their safe velocity is this low
+                'set_safe_velocity': 1,
+                'safe_vel_pad_m': 0.003,  # Velocity moves stop this far from the soft motion limits
+                'safe_vel_delay_s': 0.05}, 
     'fee_comm_errors': {
         'warn_every_s': 1.0,
         'warn_above_rate': 0.1,
@@ -1254,12 +1257,15 @@ nominal_params={
               'vel_m': 0.4},
             'max':{
               'accel_m': 1.0,
-              'vel_m': 0.5},
+              'vel_m': 0.42},  # At 0.5 it could not keep up going up and hit its 6.7 A limit. 0.45 kept up at 3.4 A (26.3 V), 0.42 leaves margin for a lower battery
             'slow':{
               'accel_m': 0.2,
               'vel_m': 0.15},
-        'vel_brakezone_factor': 0.01},
+        'vel_brakezone_factor': 0.01,
+        'vel_is_moving_thresh': 0.005},  # m/s. Velocity moves stop once their safe velocity is this low
         'set_safe_velocity': 1,
+        'safe_vel_pad_m': 0.01,  # Velocity moves stop this far from the soft motion limits. The top limit is at the hardstop
+        'safe_vel_delay_s': 0.05,
           'pinion_t': 22},
     'imu':{
         'config': {

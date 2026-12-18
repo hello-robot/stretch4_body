@@ -5,6 +5,7 @@ from stretch4_body.core.stepper import Stepper, StepperStatus
 from stretch4_body.core.device import Device
 
 import stretch4_body.core.hello_utils as hu
+from stretch4_body.core.safe_velocity import get_safe_velocity_cap
 import time
 import sys
 
@@ -230,7 +231,6 @@ class PrismaticJoint(Device):
             return
 
         v_m=min(self.params['motion']['max']['vel_m'],v_m) if v_m>=0 else max(-1*self.params['motion']['max']['vel_m'],v_m)
-        v_r = self.translate_m_to_motor_rad(v_m)
 
         if stiffness is not None:
             stiffness = max(0.0, min(1.0, stiffness))
@@ -243,6 +243,8 @@ class PrismaticJoint(Device):
             a_r = self.accel_r
 
         self.accel_r_last = a_r
+        v_m = self.get_safe_velocity(v_m)  # After accel_r_last, so the cap uses the acceleration of this command
+        v_r = self.translate_m_to_motor_rad(v_m)
 
         if contact_sensitivity_pos is None:
             contact_sensitivity_pos = self.contact_sensitivity_pos
@@ -484,27 +486,25 @@ class PrismaticJoint(Device):
 
     # ############# Safe velocity control ###################
 
-    def get_safe_velocity(self, v_des, v_deadband=.005, pad_m=0.003):
+    def get_safe_velocity(self, v_des, v_deadband=.005, pad_m=None):
         """
-        Return v_des, or 0 if the joint has to start braking now to stop before its soft motion limit.
+        Return v_des, capped so the joint can still stop before its soft motion limit (see get_safe_velocity_cap).
+        It slows down smoothly as it gets close, and reaches 0 at the pad.
         v_des: velocity to check (m/s)
         v_deadband: velocities below this are passed through, to filter noise if v_des is a measured velocity (m/s)
-        pad_m: distance from the limit to stop at (m)
+        pad_m: distance from the limit to stop at (m). Default: the safe_vel_pad_m param
         """
         if not self.params['set_safe_velocity'] or abs(v_des) < v_deadband: # m/s, filter noise if v_des is encoder signal, not controller setp
             return v_des
+        if pad_m is None:
+            pad_m = self.params['safe_vel_pad_m']
 
         x_curr = self.status['pos']
         lim_lower, lim_upper = self.get_soft_motion_limits()
-        accel_m = self.motor_rad_to_translate_m(self.accel_r_last)
-        v_eval = max(abs(self.status['vel']), abs(v_des))
-        d_brake = self.get_braking_distance(v=v_eval, acc=accel_m) + pad_m
-
-        if v_des > 0 and x_curr >= lim_upper - d_brake:
-            return 0.0
-        if v_des < 0 and x_curr <= lim_lower + d_brake:
-            return 0.0
-        return v_des
+        d = (lim_upper - x_curr if v_des > 0 else x_curr - lim_lower) - pad_m
+        accel_m = abs(self.motor_rad_to_translate_m(self.accel_r_last))
+        return get_safe_velocity_cap(v_des, d, accel_m, self.params['safe_vel_delay_s'],
+                                     self.params['motion']['vel_is_moving_thresh'])
 
     def step_sentry(self,robot_status):
         self.motor.step_sentry(robot_status)

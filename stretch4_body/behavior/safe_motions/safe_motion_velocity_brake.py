@@ -28,7 +28,7 @@ class SafeMotionVelocityBrake(SafeMotion):
             self.status[name]['in_vel_mode'] = joint.in_vel_mode
             if joint.in_vel_mode:
                 v_curr = joint.status['vel']
-                v_allowed = joint.get_safe_velocity(v_curr, v_deadband=.0005, pad_m=0.003)
+                v_allowed = joint.get_safe_velocity(v_curr, v_deadband=.0005)
                 if v_curr != v_allowed:
                     joint.set_velocity(v_allowed)  # Override
                     self.status[name]['in_vel_brake_zone'] = True
