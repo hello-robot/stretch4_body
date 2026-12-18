@@ -17,6 +17,7 @@ from stretch4_body.subsystem.end_of_arm.end_of_arm import GripperHandedness, get
 from stretch4_body.subsystem.line_sensor import calibration
 from stretch4_body.subsystem.omnibase import OmnibaseStatus
 from stretch4_body.subsystem.power_periph import PowerPeriphStatus
+from stretch4_body.utils.stow_utils import describe_unstowed_joints
 
 if TYPE_CHECKING:
     from stretch4_body.utils.tool_metadata import ToolMetadata
@@ -179,6 +180,9 @@ class RobotClient(SubsystemClient):
         if wait_on_completion:  
             if not finished:
                 self.logger.error("Stowing routine timed out before completion.")
+                unstowed = describe_unstowed_joints(self)
+                if unstowed:
+                    self.logger.error(f'Joints not at their stow position: {unstowed}')
             else:
                 self.logger.info("Stowing routine ended.")
         else:

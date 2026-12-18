@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 import time
-import math
 from stretch4_body.core.device import Device
 import stretch4_body.subsystem.omnibase as omnibase
 import stretch4_body.subsystem.arm as arm
 import stretch4_body.subsystem.lift as lift
 import stretch4_body.subsystem.power_periph as power_periph
 import stretch4_body.core.hello_utils as hello_utils
+from stretch4_body.utils.stow_utils import get_stow_errors
 import json
 import pathlib
 
@@ -132,26 +132,8 @@ class RobotCore(Device):
         is at its stow position. Does not move anything.
         Joints whose subsystem isn't present are ignored. Tolerances are m for lift/arm, rad for end_of_arm.
         """
-        cfg = self.robot_params[self.params['tool']]['stow']
-        checked = False
-        for joint, stow_pos in cfg.items():
-            if joint in ('lift', 'arm'):
-                if joint not in self.subsystems:
-                    continue
-                pos = self.status[joint]['pos']
-                tol = lift_tol if joint == 'lift' else arm_tol
-                err = pos - stow_pos
-            else:
-                eoa_status = self.status.get('end_of_arm', {})
-                if joint not in eoa_status:
-                    continue
-                tol = eoa_tol
-                # Wrap, since wrist angles may be reported as +/-pi
-                err = math.remainder(eoa_status[joint]['pos'] - stow_pos, 2 * math.pi)
-            checked = True
-            if abs(err) > tol:
-                return False
-        return checked
+        errors = get_stow_errors(self, lift_tol, arm_tol, eoa_tol)
+        return bool(errors) and not any(errors.values())
 
     def home(self):
         raise NotImplementedError('RobotCore::home method not implemented')

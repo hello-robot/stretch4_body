@@ -1,4 +1,5 @@
 import stretch4_body.behavior.routines.routine as routine
+from stretch4_body.utils.stow_utils import describe_unstowed_joints
 import time
 
 # ###############################################################3
@@ -25,6 +26,9 @@ class RoutineRobotStow(routine.Routine):
             success = False
         finally:
             self.unpause_behaviors(sm_paused, sentry_paused)
+
+        if not success and not self.is_canceled:
+            self.logger.warning(f'Joints not at their stow position: {describe_unstowed_joints(self.robot)}')
 
         return success
 
