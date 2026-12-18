@@ -1569,14 +1569,9 @@ def check_calibrations():
     cal_root   = os.path.join(fleet_path, fleet_id)
 
     print_group('    Steppers:')
-    stepper_dir = os.path.join(cal_root, 'calibration_steppers')
-    for m in ['hello-motor-arm', 'hello-motor-lift',
-              'hello-motor-omni-0', 'hello-motor-omni-1', 'hello-motor-omni-2']:
-        files = ([f for f in os.listdir(stepper_dir)
-                  if f.startswith(m + '_') and f.endswith('.yaml')]
-                 if os.path.isdir(stepper_dir) else [])
-        ok = len(files) > 0
-        print_result(ok, m, indent=6)
+    from stretch4_body.core.factory import firmware_utils as fwu
+    for m, ok, msg in fwu.check_all_stepper_calibration_identities():
+        print_result(ok, m if ok else f'{m} — {msg}', indent=6)
         if not ok:
             all_pass = False
 

@@ -19,7 +19,12 @@ motor.push_command()
 print('Gains written to flash')
 
 print('Reading calibration data from YAML...')
-data=motor.read_encoder_calibration_from_YAML()
+try:
+    data = motor.read_encoder_calibration_from_YAML()
+except ValueError as err:
+    print(f'ERROR: {err}')
+    print('Aborting write to Flash.')
+    exit(1)
 if len(data)==16384:
     all_zeros=True
     for i in range(16384):
