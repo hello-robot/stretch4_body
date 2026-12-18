@@ -76,7 +76,7 @@ See [Streaming Synced Sensors](https://docs.hello-robot.com/stretch4_docs/workin
 
 ### Moving the Gripper to a Pose
 
-`robot.end_of_arm.gripper.task_control.move_to_pose()` moves the gripper through space in a straight line, using the base, lift, arm, and wrist together:
+`robot.end_of_arm.gripper.task_control.move_to_pose()` moves the gripper's grasp center through space in a straight line, using the base, lift, arm, and wrist together:
 
 ```python
 with RobotClient() as robot:
@@ -99,7 +99,14 @@ It waits until the gripper is there, and returns `False` and logs why if it can'
 | `'odom'` | The base's odometry, which stays in place when the robot moves. |
 | `'gripper'` | The gripper's current pose. |
 
-The pose is that of `tool_attachment_site_link`, where the tool is mounted on the wrist. To use the grasp center of the attached tool instead, such as the point between the SG4's or PG4's fingertips, set `task_control.use_tool_attachment_site = False`. Tools without a grasp center, such as the tablet, raise a `ValueError` then. You can also pass any link of the robot's model as `tool_frame`.
+There are two of them, which move different points:
+
+| | Moves |
+| --- | --- |
+| `robot.end_of_arm.gripper.task_control` | `grasp_center_link`, the grasp center of the attached tool, such as the point between the SG4's or PG4's fingertips. |
+| `robot.end_of_arm.task_control` | `tool_attachment_site_link`, where the tool is mounted on the wrist. It works with every tool, including the tablet and no tool. |
+
+Their methods also take any other link of the robot's model as `tool_frame`.
 
 To steer the gripper continuously, for example toward something a camera sees, use `task_control` in a control loop:
 
@@ -115,7 +122,7 @@ with RobotClient() as robot:
 
 Like other velocity commands, it has to be repeated. The robot stops by itself about 1 second after the last one. `task_control` can also drive the base while the gripper holds still (`move_base()`), and tell you where the gripper is (`get_pose()`). Gamepad teleop's Flying Gripper mode uses it too. See [flying_gripper.py](https://github.com/hello-robot/stretch4_body/blob/main/stretch4_body/core/flying_gripper.py) for all options.
 
-> Note: A tool with no actuator, such as the tablet or a bare wrist, has no `robot.end_of_arm.gripper`, and a user tool that declares its own joint client only has these methods if that client is based on `ToolJointClient`. With those, create the controller yourself: `FlyingGripper(robot)`, from `stretch4_body.core.flying_gripper`.
+> Note: A tool with no actuator, such as the tablet or a bare wrist, has no `robot.end_of_arm.gripper`, and a user tool that declares its own joint client only has `gripper.task_control` if that client is based on `ToolJointClient`. With those, use `robot.end_of_arm.task_control`. A user tool whose URDF has no `grasp_center_link` raises a `ValueError` from `gripper.task_control`.
 
 ## 3. The User Control Loop Design Pattern
 
