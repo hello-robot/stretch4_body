@@ -80,6 +80,7 @@ class RobotServer(RobotCore):
 
         self.status['server']={'control_loop':self.loop_mgmt.status, 
                                 'tool': self.params.get('tool'), # Lets clients notice the server was reinitialized with another tool
+                                'end_of_arm_warning': None, # Set when the end of arm in the params failed to start
                                 'state': self.state, 
                                 'lease_holder': self.server.lease_holder_id, 
                                 'lease_holder_priority': self.server.lease_holder_priority,
@@ -104,7 +105,12 @@ class RobotServer(RobotCore):
             self.routine_manager.startup() and
             self.safe_motion_manager.startup() and
             self.server.startup()):
-            self.logger.info("RobotServer started successfully.")
+            warning = self._end_of_arm_warning()
+            self.status['server']['end_of_arm_warning'] = warning
+            if warning:
+                self.logger.warning(f"RobotServer started successfully, but {warning}")
+            else:
+                self.logger.info("RobotServer started successfully.")
             self.state = LOOP_STATE_RUNNING
             self._turn_off_eyes_if_animations_disabled()
             return True
@@ -117,6 +123,16 @@ class RobotServer(RobotCore):
         if self.get_subsystem('end_of_arm') is not None:
             eoa=self.subsystems['end_of_arm'].is_homed()
         return eoa and RobotCore.is_homed(self)
+
+    def _end_of_arm_warning(self):
+        """What to do when the end of arm tool in the params failed to start, eg. it is not attached. None otherwise."""
+        if not hasattr(self, 'eoa_loop') or not self.eoa_loop.status.get('failed_to_start'):
+            return None
+        tool = self.params.get('tool')
+        name = self.robot_params.get('supported_eoa_metadata', {}).get(tool, {}).get('name', tool)
+        return (f"there is a discrepancy between the tool in the robot params ({tool}) and the tool attached. "
+                f"Do not expect the end of arm to work unless you attach the {name}, "
+                f"or change robot.tool to eoa_wrist_dw4_tool_nil or eoa_wrist_dw4_tool_tablet with `stretch_configure_tool` and restart.")
 
     def _turn_off_eyes_if_animations_disabled(self):
         """

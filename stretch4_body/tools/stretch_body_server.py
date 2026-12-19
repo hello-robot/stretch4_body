@@ -580,6 +580,16 @@ def is_server_active(robot_client:RobotClient, verbose:bool=False, block_timeout
     return is_active
 
 
+def end_of_arm_warning(robot_client:RobotClient) -> str|None:
+    """The server's warning when the end of arm tool in the params failed to start, else None"""
+    try:
+        if not robot_client.startup(verbose=False, allow_different_user_connection=True):
+            return None
+        return robot_client.status.get('server', {}).get('end_of_arm_warning')
+    finally:
+        robot_client.stop()
+
+
 def main() -> int:
     """Returns the process exit status: 0 on success, 1 if the requested action failed."""
     args = _parse_args()
@@ -703,7 +713,12 @@ def main() -> int:
     if daemon_started_at is not None:
         if not wait_for_daemon(robot_client, daemon_started_at):
             return 1
-        print(f"\n{Fore.GREEN + Style.BRIGHT}Stretch Body Server has {'restarted' if args.restart else 'started'} successfully.{Style.RESET_ALL}\nUse --status to see status, or --logs for logs.")
+        started = f"Stretch Body Server has {'restarted' if args.restart else 'started'} successfully"
+        warning = end_of_arm_warning(robot_client)
+        if warning:
+            print(f"\n{Fore.YELLOW + Style.BRIGHT}{started}, but {warning}{Style.RESET_ALL}\nUse --status to see status, or --logs for logs.")
+        else:
+            print(f"\n{Fore.GREEN + Style.BRIGHT}{started}.{Style.RESET_ALL}\nUse --status to see status, or --logs for logs.")
 
     if not is_server_active(robot_client):
         if args.print:
