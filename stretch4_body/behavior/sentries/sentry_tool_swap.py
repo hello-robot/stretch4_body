@@ -1,4 +1,5 @@
 import importlib
+import os
 import threading
 import time
 
@@ -18,12 +19,18 @@ class SentryToolSwap(Sentry):
     (as stretch_configure_tool does). A detected tool is saved as robot.tool in stretch_user_params.yaml
     and the server is reinitialized, which loads the tool's params, robot models and sentries.
     The tool then needs homing.
+    When the EndOfArmLoop failed to start though all servos of the tool answer (eg. the tool was connected while
+    the server started), the server is reinitialized once.
     A tool is never guessed: when its servos match no supported tool, or more than one (eg. a bare wrist
     and the tablet, or a built-in tool and a user tool with the same servo IDs), it is not loaded.
     Until a tool is detected, what to do is logged every warn_period_s and published in status['message'].
     """
+    # Set across a reinit, so that an end of arm that fails to start with its servos on the bus is restarted only once
+    RESTARTED_ENV = 'STRETCH_TOOL_SWAP_RESTARTED'
+
     def __init__(self, robot):
         Sentry.__init__(self, name='sentry_tool_swap', robot=robot)
+        self.restarted = os.environ.pop(self.RESTARTED_ENV, None) is not None
         # state: attached | detached (tool missing) | unresolved (a tool is connected, but which one is not known) | detected
         self.status = {'state': 'attached', 'message': None, 'missing_joints': [], 'matching_tools': [], 'detected_tool': None}
         self.thread = None
@@ -61,7 +68,15 @@ class SentryToolSwap(Sentry):
         servos = {j: self.robot_params.get(j, {}).get('id') for j in self.robot_params[self.robot.eoa_name].get('devices', {})}
         on_bus = self._ping(set(servos.values()))
         missing = {j: i for j, i in servos.items() if i not in on_bus}
-        if not missing:
+        if missing:
+            return missing
+        if not self.restarted:
+            # eg. the tool was connected while the server started
+            self.logger.warning(f'The end of arm failed to start, though the servos of tool {self.robot.eoa_name} answer now. Reinitializing the server.')
+            os.environ[self.RESTARTED_ENV] = '1'
+            self.status.update({'state': 'detected', 'message': None, 'detected_tool': self.robot.eoa_name})
+            self.robot.reinit_requested = True
+        else:
             self._set_state('unresolved', f'The end of arm failed to start, though the servos of tool {self.robot.eoa_name} answer. '
                                           f'See the errors above, or run `stretch_configure_tool` to set the tool.')
         return missing
