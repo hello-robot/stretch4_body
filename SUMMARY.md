@@ -17,6 +17,7 @@
 * [Cameras](docs/primer_cameras.md)
 * [Line Sensors](docs/primer_line_sensor.md)
 * [Power Diagnostics](docs/primer_power_diagnostics.md)
+* [Data Collector](docs/primer_data_collector.md)
 * [Eye LEDs](docs/primer_eyes.md)
 
 ## Teleoperation
