@@ -32,6 +32,7 @@ def sample_of(status, power_state, missing=(), silent=False, throttled_ms=0):
     joints = dict(status.get('end_of_arm') or {}, lift=(status.get('lift') or {}).get('motor'),
                   arm=(status.get('arm') or {}).get('motor'), **{k: v for k, v in base.items() if k.startswith('wheel')})
     s['stalled'] = [n for n, j in joints.items() if isinstance(j, dict) and (j.get('stall_overload') or j.get('in_safety_event'))]
+    s['servo_temps'] = {n: j['temp'] for n, j in (status.get('end_of_arm') or {}).items() if isinstance(j, dict) and 'temp' in j}
     s.update(power_state=power_state, missing=sorted(missing), silent=silent, throttled_ms=throttled_ms)
     return s
 
@@ -207,6 +208,11 @@ def temperature(h, s, p):
         return 'power board at %d C' % s['temp']
 
 
+def servo_temperature(h, s, p):
+    hot = ['%s at %d C' % (n, c) for n, c in s['servo_temps'].items() if c >= p['servo_c']]
+    return 'servo hot: %s' % ', '.join(hot) if hot else None
+
+
 def usb_device(h, s, p):
     return 'USB device gone: %s' % ', '.join(s['missing']) if s['missing'] else None
 
@@ -237,5 +243,5 @@ def cpu_current(h, s, p):
 
 RULES = {f.__name__: f for f in (
     gauge_voltage, soc_jump, hard_stop, no_input, not_charging, time_to_empty, pack_capacity, pack_resistance,
-    charger_restarts, bms_alarm, bms_link, temperature, usb_device, server_silent,
-    stall, throttled, loop_rate, cpu_current)}
+    charger_restarts, bms_alarm, bms_link, temperature, servo_temperature, usb_device,
+    server_silent, stall, throttled, loop_rate, cpu_current)}

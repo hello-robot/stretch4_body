@@ -131,6 +131,19 @@ def test_health_tick_writes_power_and_a_device_gone_saves_the_ring(monkeypatch):
                                                                b'save 100 Hz ring: device gone']
 
 
+def test_a_parallel_gripper_is_recorded_with_its_temperature():
+    clock = Clock()
+    c = dc.Collector(now_us=clock, mono_us=clock)
+    s = sample()
+    s['end_of_arm']['parallel_gripper'] = dict(s['end_of_arm'].pop('stretch_gripper'), temp=61.0)
+    feed(c, clock, s, 1)
+    c.on_health((0.0,) * 7, [])
+    servo, = [r for r in c.take() if r[0] == dc.KIND_SERVO]
+    assert dc.decode(servo[0], servo[2]) == 'wrist_yaw=37C wrist_pitch=35C wrist_roll=37C parallel_gripper=61C'
+    assert 'parallel_gripper' in dc.decode(dc.KIND_JOINTS, dc.pack_joints(s))
+    assert dc.sample_of(s, 'charging')['servo_temps']['parallel_gripper'] == 61.0
+
+
 def test_a_silent_server_is_an_event_and_stops_power_records():
     clock = Clock()
     c = dc.Collector(now_us=clock, mono_us=clock)

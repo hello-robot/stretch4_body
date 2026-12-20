@@ -43,9 +43,10 @@ KIND_POWER = 0x86
 KIND_HOST = 0x87
 KIND_NET = 0x88
 KIND_USB = 0x89
+KIND_SERVO = 0x8A
 KIND_NAMES = {KIND_ROBOT: 'robot', KIND_EVENT: 'event', KIND_JOINTS: 'joints',
               KIND_POWER_EVENT: 'power_event', KIND_POWER: 'power', KIND_HOST: 'host',
-              KIND_NET: 'net', KIND_USB: 'usb'}
+              KIND_NET: 'net', KIND_USB: 'usb', KIND_SERVO: 'servo'}
 
 RING_S = 180
 POST_TRIGGER_S = 30
@@ -58,8 +59,10 @@ PORT_LIVE = '%s/port_live' % SERVER_ZMQ_SOCKET_DIR
 THROTTLE_MS = '/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms'
 
 JOINTS = ('lift', 'arm', 'wheel_0', 'wheel_1', 'wheel_2',
-          'wrist_yaw', 'wrist_pitch', 'wrist_roll', 'stretch_gripper')
+          'wrist_yaw', 'wrist_pitch', 'wrist_roll', 'stretch_gripper', 'parallel_gripper')
 JOINT = struct.Struct('<ffffI')
+SERVOS = JOINTS[5:]
+SERVO = struct.Struct('<5f')   # temperature (C)
 SERVO_BITS = ('shutdown', 'hardware_error', 'input_voltage_error', 'overtemp_error',
               'overcurrent_error', 'motor_encoder_error', 'electrical_shock_error',
               'overload_error', 'stalled', 'stall_overload', 'torque_enabled', 'is_moving')
@@ -159,6 +162,10 @@ def pack_robot(s):
                       num(pp.get('voltage')), pp.get('bump_event_cnt') or 0,
                       num((s.get('lift') or {}).get('force')), num((s.get('arm') or {}).get('force')),
                       num(s['server']['control_loop']['execution_time_s']) * 1000, num(pp.get('cpu_temp')))
+
+
+def pack_servo(eoa):
+    return SERVO.pack(*(num((eoa.get(name) or {}).get('temp')) for name in SERVOS))
 
 
 def pack_power(pp):
@@ -371,6 +378,7 @@ class Collector:
             self.trigger('server silent')
         if self.last is not None and not self.silent:
             self.put(KIND_POWER, t, pack_power(self.last.get('power_periph') or {}))
+            self.put(KIND_SERVO, t, pack_servo(self.last.get('end_of_arm') or {}))
         loop = self.last['server']['control_loop'] if self.last is not None and not self.silent else {}
         self.put(KIND_HOST, t, HOST.pack(
             *host_values, num(loop.get('execution_time_s', math.nan)) * 1000,
@@ -705,8 +713,7 @@ def decode(kind, payload):
     if kind == KIND_JOINTS:
         (sid,) = struct.unpack_from('<I', payload)
         parts = ['status %d' % sid]
-        for i, name in enumerate(JOINTS):
-            p, v, a, e, flags = JOINT.unpack_from(payload, 4 + i * JOINT.size)
+        for name, (p, v, a, e, flags) in zip(JOINTS, JOINT.iter_unpack(payload[4:])):
             if not math.isnan(p):
                 parts.append('%s %.4f %.4f %.2fA %.1f%% 0x%x' % (name, p, v, a, e, flags))
         return '  '.join(parts)
@@ -728,6 +735,8 @@ def decode(kind, payload):
         v = NET.unpack(payload)
         return '%s up=%d carrier=%d level=%d speed=%d carrier_changes=%d %s' % (
             v[0].rstrip(b'\0').decode(), *v[1:6], ' '.join('%s=%d' % kv for kv in zip(NET_STATS, v[6:])))
+    if kind == KIND_SERVO:
+        return ' '.join('%s=%.0fC' % nc for nc in zip(SERVOS, SERVO.unpack(payload)) if not math.isnan(nc[1]))
     if kind == KIND_USB:
         v = USB.unpack(payload)
         return '%s resets=%d disconnects=%d errors=%d' % (v[0].rstrip(b'\0').decode(), *v[1:])

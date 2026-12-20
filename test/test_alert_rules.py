@@ -14,7 +14,7 @@ DEATHS = os.path.join(os.path.dirname(__file__), 'fixtures', 'battery_deaths.csv
 OK = {'voltage': 26.6, 'battery_current': 4.0, 'battery_soc': 70, 'charger_is_charging': True,
       'adapter_voltage_present': True, 'voltage_36v0': 36.5, 'current_cpu': 1.5, 'temp': 40, 'loop_hz': 100.0,
       'base': (0.0, 0.0), 'cell_temp': 30, 'bms_alarms': [], 'bms_link': None, 'stalled': [], 'missing': [],
-      'silent': False, 'throttled_ms': 0, 'power_state': 'charging'}
+      'silent': False, 'throttled_ms': 0, 'servo_temps': {}, 'power_state': 'charging'}
 ON_BATTERY = {'battery_current': -4.3, 'charger_is_charging': False, 'adapter_voltage_present': False,
               'voltage_36v0': 0.8, 'power_state': 'discharging', 'voltage': 26.1}
 
@@ -27,6 +27,7 @@ CASES = {
     'bms_alarm': (dict(bms_alarms=['cell_voltage_difference_high']), 20),
     'bms_link': (dict(bms_link={'id': 'bms_link_errors', 'level': 'warn', 'message': 'lost'}), 70),
     'temperature': (dict(cell_temp=56), 70),
+    'servo_temperature': (dict(servo_temps={'parallel_gripper': 60}), 6),
     'usb_device': (dict(missing=['/dev/hello-motor-lift']), 1),
     'server_silent': (dict(silent=True), 1),
     'stall': (dict(stalled=['wrist_pitch']), 1),

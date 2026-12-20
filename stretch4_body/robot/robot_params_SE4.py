@@ -1476,6 +1476,7 @@ nominal_params={
                           'ignore': ['total_voltage_high', 'cell_voltage_high']},   # normal at the end of a charge
             'bms_link': {'kind': 'power', 'level': 'warn', 'hold_s': 60},
             'temperature': {'kind': 'power', 'level': 'fault', 'hold_s': 60, 'pack_c': 55, 'board_c': 70},
+            'servo_temperature': {'kind': 'motion', 'level': 'warn', 'hold_s': 5, 'servo_c': 60},   # they cut out at 72
             'usb_device': {'kind': 'usb', 'level': 'fault', 'hold_s': 0},
             'server_silent': {'kind': 'loop', 'level': 'fault', 'hold_s': 0},
             'stall': {'kind': 'motion', 'level': 'warn', 'hold_s': 0},
