@@ -1448,6 +1448,76 @@ nominal_params={
         'check_rate': 100,
         'maximum_log_size_mb': 5000 # 5GB folder in ~/stretch_user/logs/status_logs
     },
+    'data_collector': {   # stretch_data_collector, see docs/primer_data_collector.md
+        'alerts': {
+            'trend_s': 10,        # sample spacing for charger starts, load steps and capacity
+            'clear_s': 60,
+            'window_s': 300,      # voltage median and current mean
+            'gap_s': 900,         # a longer gap between samples starts a new run
+            'input_v': 30,        # 36 V rail below this: no input power
+            'pack_ah': 19.4,
+            'empty_soc': 5,
+            # (gauge %, V) of a full pack discharging at curve_a, the mean of two packs run from full to empty
+            'curve': [(0, 24.4), (3, 24.51), (8, 25.0), (13, 25.15), (18, 25.35), (23, 25.55), (28, 25.69), (33, 25.8),
+                      (38, 25.88), (43, 25.92), (48, 25.97), (53, 26.0), (58, 26.03), (63, 26.08), (68, 26.14),
+                      (73, 26.2), (78, 26.25), (88, 26.3), (100, 26.32)],
+            'curve_a': -2.8,
+            'curve_ohm': 0.067,
+            'gauge_voltage': {'kind': 'power', 'level': 'fault', 'hold_s': 300, 'short_v': 0.22, 'min_soc': 30},
+            'soc_jump': {'kind': 'power', 'level': 'warn', 'hold_s': 30, 'points': 30, 'charge_per_h': 36, 'only_s': 3600},
+            'hard_stop': {'kind': 'power', 'level': 'warn', 'hold_s': 0, 'only_s': 3600},
+            'no_input': {'kind': 'power', 'level': 'warn', 'hold_s': 30, 'moved_m': 0.1},
+            'not_charging': {'kind': 'power', 'level': 'fault', 'hold_s': 180},
+            'time_to_empty': {'kind': 'power', 'level': 'fault', 'hold_s': 60, 'minutes': 60},
+            'pack_capacity': {'kind': 'power', 'level': 'warn', 'hold_s': 0, 'ah': 15.5, 'full_v': 28.4, 'empty_v': 24.95},
+            'pack_resistance': {'kind': 'power', 'level': 'warn', 'hold_s': 0, 'ohm': 0.15, 'steps': 20, 'step_a': 2.0, 'step_s': 15},
+            'charger_restarts': {'kind': 'power', 'level': 'warn', 'hold_s': 0, 'per_hour': 6},
+            'bms_alarm': {'kind': 'power', 'level': 'warn', 'hold_s': 10,
+                          'ignore': ['total_voltage_high', 'cell_voltage_high']},   # normal at the end of a charge
+            'bms_link': {'kind': 'power', 'level': 'warn', 'hold_s': 60},
+            'temperature': {'kind': 'power', 'level': 'fault', 'hold_s': 60, 'pack_c': 55, 'board_c': 70},
+            'usb_device': {'kind': 'usb', 'level': 'fault', 'hold_s': 0},
+            'server_silent': {'kind': 'loop', 'level': 'fault', 'hold_s': 0},
+            'stall': {'kind': 'motion', 'level': 'warn', 'hold_s': 0},
+            'throttled': {'kind': 'cpu', 'level': 'warn', 'hold_s': 0, 'ms': 3000},   # in window_s, short slowdowns are normal
+            'loop_rate': {'kind': 'loop', 'level': 'warn', 'hold_s': 5, 'hz': 90},
+            'cpu_current': {'kind': 'cpu', 'level': 'warn', 'hold_s': 600, 'amps': 2.5},
+        },
+        'power_state': {
+            'hold_s': 10,         # a new state shows only after it lasted this long
+            'on_a': 0.3,          # pack current that counts as charging or discharging
+            'off_a': 0.1,         # and the one that ends it
+            'input_v': 30,
+            'full_soc': 95,       # charger off above this is normal, it restarts below
+            'agree_a': 1.0,
+            'stale_s': 5,
+            'trend_s': 120,
+            'trend_v': 0.3,       # voltage against the current's direction, after pack_ohm is taken out
+            'trend_min_a': 1.0,
+            'pack_ohm': 0.067,
+        },
+        'baselines': {
+            'reading_s': 10,
+            'min_values': 5,
+            'readings_off': 3,    # readings in a row off the baseline before the alarm
+            'spreads': 6,
+            # learn: readings that make the baseline (360 is an hour of use, 7200 is 20 h).
+            # min_change: smallest change that counts, negative when lower is worse
+            'metrics': {
+                'tracking error (rad)': {'kind': 'motion', 'learn': 360, 'min_change': 0.1},
+                'current (A)': {'kind': 'motion', 'learn': 360, 'min_change': 0.5},
+                'contacts per min': {'kind': 'motion', 'learn': 360, 'min_change': 6},
+                'loop time (ms)': {'kind': 'loop', 'learn': 7200, 'min_change': 2},
+                'loop jitter (Hz)': {'kind': 'loop', 'learn': 7200, 'min_change': 5},
+                'serial errors per min': {'kind': 'serial', 'learn': 7200, 'min_change': 6},
+                'CPU load (%)': {'kind': 'cpu', 'learn': 7200, 'min_change': 25},
+                'CPU temperature (C)': {'kind': 'cpu', 'learn': 7200, 'min_change': 10},
+                'lidar packets per s': {'kind': 'lidar', 'learn': 360, 'min_change': -100},
+                'Wi-Fi level (dBm)': {'kind': 'link', 'learn': 7200, 'min_change': -12},
+                'round trip (ms)': {'kind': 'link', 'learn': 7200, 'min_change': 40},
+            },
+        },
+    },
     'sentry_cpu_temp': {
         'py_module_name': 'stretch4_body.behavior.sentries.sentry_cpu_temp',
         'py_class_name': 'SentryCPUTemp',

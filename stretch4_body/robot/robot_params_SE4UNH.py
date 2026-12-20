@@ -1,4 +1,5 @@
 #Robot parameters for Stretch 4 UNH
+from stretch4_body.robot.robot_params_SE4 import nominal_params as nominal_params_SE4
 
 # ######################### USER PARAMS ##################################################
 #Template for the generated file: stretch_user_params.yaml
@@ -514,6 +515,7 @@ nominal_params={
         'check_rate': 100,
         'maximum_log_size_mb': 5000 # 5GB folder in ~/stretch_user/logs/status_logs
     },
+    'data_collector': nominal_params_SE4['data_collector'],
     'sentry_cpu_temp': {
         'py_module_name': 'stretch4_body.behavior.sentries.sentry_cpu_temp',
         'py_class_name': 'SentryCPUTemp',
