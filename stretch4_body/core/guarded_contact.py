@@ -6,7 +6,7 @@ Models:
   model_0  The stepper firmware's current thresholds, one set per strength level in the motor params
            (hello-motor-<joint>: guarded_contact). Always runs, with or without stretch_body_server.
   model_1  A calibrated model of the motor current (core/guarded_contact_model.ModelGuardedContact), run in
-           software. Added by listing it in the joint's guarded_contact.software_models. It runs only under
+           software. Added by listing it after model_0 in the joint's guarded_contact.models. It runs only under
            stretch_body_server, which steps it every control cycle (SentryGuardedContactModel).
   The wrist joints have no current-reporting firmware, so they use ServoGuardedContact instead
   (subsystem/end_of_arm/servo_guarded_contact.py), with the same names, levels and status keys.
@@ -24,7 +24,7 @@ BACKSTOP_LEVEL = 'high_strength'
 
 
 def software_model_classes():
-    """Software guarded contact models, by the name used in the guarded_contact.software_models param."""
+    """Software guarded contact models, by the name used in the guarded_contact.models param."""
     from stretch4_body.core.guarded_contact_model import ModelGuardedContact
     return {ModelGuardedContact.name: ModelGuardedContact}
 
@@ -42,7 +42,10 @@ class GuardedContact:
         self.params = params or {}
         self.logger = logger
         self.can_enable = can_enable
-        self.software_models = list(self.params.get('software_models', []) or [])
+        models = list(self.params.get('models', ['model_0']) or [])
+        if 'model_0' not in models:
+            self._log('warning', f"{name}: guarded_contact.models leaves out model_0. The firmware's guarded contact runs anyway.")
+        self.software_models = [m for m in models if m != 'model_0']  # Run only under stretch_body_server
         self.enabled = False
         self.level = DEFAULT_GUARDED_CONTACT_SENSITIVITY
         self.firmware_level = self.level
@@ -103,7 +106,7 @@ class GuardedContact:
         for name in self.software_models:
             cls = classes.get(name)
             if cls is None:
-                self._log('error', f'{self.name}: unknown guarded contact model {name} in software_models')
+                self._log('error', f'{self.name}: unknown guarded contact model {name} in guarded_contact.models')
                 continue
             m = cls(self.name, self.params.get(name, {}), self.logger)
             if not m.set_level(self.level):

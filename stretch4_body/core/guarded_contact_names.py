@@ -12,6 +12,9 @@ DEPRECATED_ROBOT_SENSITIVITY_NAMES = {  # Robot-level profiles
     'default': 'medium_strength',
     'high_sensitivity_manipulation': 'low_strength',
     'strong_manipulation': 'high_strength',
+    # Was the base at high sensitivity with the lift and arm at default. No profile matches; low_strength keeps the base
+    # as it was and makes the lift and arm more sensitive, never less.
+    'high_sensitivity_nav': 'low_strength',
 }
 DEPRECATED_JOINT_SENSITIVITY_NAMES = {  # Per-joint sensitivities. Note high sensitivity is low strength.
     'sensitivity_default': 'medium_strength',
@@ -61,3 +64,35 @@ def resolve_contact_strength(strength_pos, strength_neg, sensitivity_pos=None, s
         strength_pos = sensitivity_pos if strength_pos is None else strength_pos
         strength_neg = sensitivity_neg if strength_neg is None else strength_neg
     return strength_pos, strength_neg
+
+
+def migrate_deprecated_param_names(params, source=''):
+    """
+    BACKWARD COMPATIBILITY: rename deprecated sensitivity keys in a params dict loaded from YAML (eg a level
+    overridden in stretch_user_params.yaml as hello-motor-lift: guarded_contact: sensitivity_default: {...}),
+    so the override still applies under the current name. A current key in the same file wins over a deprecated one.
+    Looks at every guarded_contact dict, at any depth (joints, motors, end of arm devices and robot profiles).
+    Changes params in place. Returns a description of each key renamed.
+    """
+    renamed = []
+
+    def walk(d, path):
+        for k, v in list(d.items()):
+            if not isinstance(v, dict):
+                continue
+            if k == 'guarded_contact':
+                for old, new in _DEPRECATED_NAMES.items():
+                    if old not in v:
+                        continue
+                    old_v = v.pop(old)
+                    if isinstance(old_v, dict) and isinstance(v.get(new), dict):
+                        merged = dict(old_v)
+                        merged.update(v[new])
+                        v[new] = merged
+                    elif new not in v:
+                        v[new] = old_v
+                    renamed.append(f"{source}: {'.'.join(path + [k, old])} -> {new}")
+            walk(v, path + [k])
+
+    walk(params, [])
+    return renamed

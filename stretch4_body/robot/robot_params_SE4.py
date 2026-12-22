@@ -1036,9 +1036,10 @@ nominal_params={
                 'set_safe_velocity': 1,
         # Guarded contact. model_0, the stepper firmware's current thresholds (hello-motor-arm: guarded_contact), always runs.
         'guarded_contact': {
-            # Software models to run as well, under stretch_body_server only. While one runs, model_0 is a backstop at high_strength.
+            # The models this joint runs. model_0 always runs. Models after it run under stretch_body_server only, and while one
+            # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --arm --model_sweep / --fit_model
-            'software_models': [],
+            'models': ['model_0'],
             'model_1': {
                 # Force (N) added to the threshold at each strength level. The threshold starts just above the largest error
                 # normal motion produced in calibration, so low_strength should not trip without a contact.
@@ -1439,9 +1440,10 @@ nominal_params={
         'set_safe_velocity': 1,
         # Guarded contact. model_0, the stepper firmware's current thresholds (hello-motor-lift: guarded_contact), always runs.
         'guarded_contact': {
-            # Software models to run as well, under stretch_body_server only. While one runs, model_0 is a backstop at high_strength.
+            # The models this joint runs. model_0 always runs. Models after it run under stretch_body_server only, and while one
+            # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --lift --model_sweep / --fit_model
-            'software_models': [],
+            'models': ['model_0'],
             'model_1': {
                 # Force (N) added to the threshold at each strength level. The threshold starts just above the largest error
                 # normal motion produced in calibration, so low_strength should not trip without a contact.
@@ -1620,7 +1622,7 @@ nominal_params={
         'enabled': 1,
     },
     'sentry_guarded_contact_model': {
-        # Runs the joints' software guarded contact models (their guarded_contact.software_models) each control cycle
+        # Runs the joints' software guarded contact models (model_1 etc. in their guarded_contact.models) each control cycle
         'py_module_name': 'stretch4_body.behavior.sentries.sentry_guarded_contact_model',
         'py_class_name': 'SentryGuardedContactModel',
         'required_subsystems': [],

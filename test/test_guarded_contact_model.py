@@ -355,7 +355,7 @@ class FakeSoftwareModel:
 def make_guarded_contact(software=False, can_enable=True):
     from stretch4_body.core.guarded_contact import GuardedContact
     motor = fake_motor()
-    g = GuardedContact('lift', [motor], {'software_models': ['model_1'] if software else []}, MagicMock(), can_enable=can_enable)
+    g = GuardedContact('lift', [motor], {'models': ['model_0', 'model_1'] if software else ['model_0']}, MagicMock(), can_enable=can_enable)
     if software:
         g.software['model_1'] = FakeSoftwareModel()
     return g, motor
@@ -500,3 +500,13 @@ def test_wrist_reports_the_common_guarded_contact_status():
     assert s['enabled'] is True and s['sensitivity'] == 'medium_strength' and s['models'] == ['servo_current']
     assert s['in_guarded_event'] is False and s['source'] is None
     assert g.get_modes() == ['off', 'medium_strength']
+
+
+def test_models_param_lists_model_0_and_leaving_it_out_warns():
+    from stretch4_body.core.guarded_contact import GuardedContact
+    logger = MagicMock()
+    g = GuardedContact('lift', [fake_motor()], {'models': ['model_0', 'model_1']}, logger)
+    assert g.software_models == ['model_1'] and not logger.warning.called
+    g = GuardedContact('lift', [fake_motor()], {'models': ['model_1']}, logger)
+    assert g.software_models == ['model_1'] and logger.warning.called
+    assert GuardedContact('lift', [fake_motor()], {}, logger).software_models == []

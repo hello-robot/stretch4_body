@@ -67,6 +67,11 @@ class RobotParams:
     else:
         _user_params = hello_utils.read_fleet_yaml('stretch_user_params.yaml')
         _config_params = hello_utils.read_fleet_yaml('stretch_configuration_params.yaml')
+        # Deprecated guarded contact sensitivity names in the YAML still apply, under the current names
+        from stretch4_body.core.guarded_contact_names import migrate_deprecated_param_names
+        for msg in (migrate_deprecated_param_names(_user_params, 'stretch_user_params.yaml') +
+                    migrate_deprecated_param_names(_config_params, 'stretch_configuration_params.yaml')):
+            print(f"Warning: deprecated guarded contact sensitivity name {msg}. Rename it in the YAML.", file=sys.stderr)
         _robot_params=nominal_system_params
 
         #Check for user / config overrides that impact what data is loaded

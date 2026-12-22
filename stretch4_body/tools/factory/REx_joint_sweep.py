@@ -1445,7 +1445,7 @@ def fit_model(tags, bin_m=0.01):
     false trips at low_strength on the held-out cycle and the last 1/3 of the jog moves. The saved noise uses all the data.
 
     On request, also saves the model as a new guarded contact calibration, which the joint's guarded contact
-    model_1 loads at the next start of the Stretch Body Server (if model_1 is in its guarded_contact.software_models).
+    model_1 loads at the next start of the Stretch Body Server (if model_1 is in its guarded_contact.models).
     """
     import os, json
     import matplotlib
@@ -1752,7 +1752,7 @@ def fit_model(tags, bin_m=0.01):
         if ans.lower() == 'y':
             print(f"Saved calibration to {gcm.save_model(model)}")
             print(f"Guarded contact model_1 uses it from the next start of the Stretch Body Server, if 'model_1' is in "
-                  f"{joint_name}: guarded_contact: software_models.")
+                  f"{joint_name}: guarded_contact: models.")
 
     if not found_any:
         print("No model sweep data found for tags. Collect it with --arm/--lift --model_sweep --tag <tag>")

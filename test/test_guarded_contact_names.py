@@ -102,3 +102,26 @@ def test_gamepad_enum_deprecated_members():
     assert G.HIGH_SENSITIVITY_MANIPULATION is G.low_strength
     assert G.MEDIUM is G.medium_strength
     assert G.STRONG_MANIPULATION is G.high_strength
+
+
+def test_deprecated_level_keys_in_yaml_still_apply():
+    from stretch4_body.core.guarded_contact_names import migrate_deprecated_param_names
+    user = {'hello-motor-lift': {'guarded_contact': {'sensitivity_default': {'coeff_sensitivity_pos': 0.7},
+                                                     'sensitivity_low': {'coeff_sensitivity_neg': 0.9},
+                                                     'high_strength': {'coeff_sensitivity_neg': 0.8}}},
+            'robot': {'guarded_contact': {'strong_manipulation': {'lift': 'sensitivity_low'}}},
+            'eoa_tool': {'devices': {'wrist_yaw': {'guarded_contact': {'sensitivity_high': {'contact_mA_pos': 80.0}}}}}}
+    renamed = migrate_deprecated_param_names(user, 'stretch_user_params.yaml')
+    assert len(renamed) == 4
+    lift = user['hello-motor-lift']['guarded_contact']
+    assert lift == {'medium_strength': {'coeff_sensitivity_pos': 0.7}, 'high_strength': {'coeff_sensitivity_neg': 0.8}}  # Current name wins
+    assert user['robot']['guarded_contact'] == {'high_strength': {'lift': 'sensitivity_low'}}
+    assert user['eoa_tool']['devices']['wrist_yaw']['guarded_contact'] == {'low_strength': {'contact_mA_pos': 80.0}}
+
+
+def test_every_old_robot_profile_name_still_works():
+    from stretch4_body.core.gamepad_enums import GuardedContactSensitivity as G
+    for old in ('default', 'high_sensitivity_manipulation', 'strong_manipulation', 'high_sensitivity_nav'):
+        assert resolve_guarded_contact_name(old) in ('low_strength', 'medium_strength', 'high_strength')
+    for member in ('MEDIUM', 'HIGH_SENSITIVITY_MANIPULATION', 'STRONG_MANIPULATION', 'HIGH_SENSITIVITY_NAV'):
+        assert getattr(G, member).get_name() in ('low_strength', 'medium_strength', 'high_strength')

@@ -211,7 +211,7 @@ class PrismaticJoint(Device):
 
     def start_software_guarded_contact(self):
         """
-        Load the joint's software guarded contact models (guarded_contact.software_models) and start running them.
+        Load the joint's software guarded contact models (those after model_0 in guarded_contact.models) and start running them.
         Called by SentryGuardedContactModel when stretch_body_server starts. Returns True if any loaded.
         """
         if not self.guarded_contact.load_software_models():

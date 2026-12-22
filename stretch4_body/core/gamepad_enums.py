@@ -15,6 +15,7 @@ class GuardedContactSensitivity(Enum):
 
     # DEPRECATED names, kept for backward compatibility. Do not use in new code.
     HIGH_SENSITIVITY_MANIPULATION = low_strength
+    HIGH_SENSITIVITY_NAV = low_strength  # See DEPRECATED_ROBOT_SENSITIVITY_NAMES in guarded_contact_names.py
     MEDIUM = medium_strength
     STRONG_MANIPULATION = high_strength
 

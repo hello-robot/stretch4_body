@@ -9,7 +9,7 @@ class SentryGuardedContactModel(Sentry):
     control cycle, at the rate it was calibrated for, on the latest status. This sentry does that: the
     SentryManager steps it at the control loop rate, right after pull_status().
 
-    At startup each joint that lists models in its guarded_contact.software_models params loads them.
+    At startup each joint that lists software models (after model_0) in its guarded_contact.models params loads them.
     While this sentry is paused (eg during a routine) the models do not run, and the joints' firmware
     guarded contact (model_0) returns from its backstop level to the level that was set.
 
