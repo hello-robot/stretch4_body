@@ -117,6 +117,7 @@ class PrismaticJoint(Device):
     # ###################################################
     def enable_safety(self):
         self.motor.enable_safety()
+        self.in_vel_mode = False  # Otherwise SafeMotionVelocityBrake can replace the safety stop with a velocity
 
     def disable_guarded_mode(self):
         self.motor.disable_guarded_mode()
@@ -458,7 +459,7 @@ class PrismaticJoint(Device):
         for dir in ['pos', 'neg']:
             if in_collision[dir] and not self.status['in_collision_stop'][dir]:
                 # Stop current motion
-                self.motor.enable_safety()
+                self.enable_safety()
                 self.push_command()
                 self.status['in_collision_stop'][dir] = True
                 self.ts_collision_stop[dir] = time.time()

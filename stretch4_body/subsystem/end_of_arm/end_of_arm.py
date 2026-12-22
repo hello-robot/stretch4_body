@@ -231,7 +231,8 @@ class EndOfArm(FeetechSMChain):
                     v_curr = self.motors[m].status['vel']
                     v_allowed = self.motors[m].get_safe_velocity(v_curr)
                     if v_curr != v_allowed:
-                        self.motors[m].set_velocity(v_allowed)  # Override
+                        # Override. Brake with the acceleration of the last command
+                        self.motors[m].set_velocity(v_allowed, self.motors[m].a_des)
                         self.status['safe_motion_velocity_brake'][m]['safe_motion_triggered'] = True
 
 
