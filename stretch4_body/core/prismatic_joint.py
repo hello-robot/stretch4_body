@@ -503,8 +503,8 @@ class PrismaticJoint(Device):
         lim_lower, lim_upper = self.get_soft_motion_limits()
         d = (lim_upper - x_curr if v_des > 0 else x_curr - lim_lower) - pad_m
         accel_m = abs(self.motor_rad_to_translate_m(self.accel_r_last))
-        return get_safe_velocity_cap(v_des, d, accel_m, self.params['safe_vel_delay_s'],
-                                     self.params['motion']['vel_is_moving_thresh'])
+        return get_safe_velocity_cap(v_des, d, accel_m, self.params['safe_vel_speed_pad_s'],
+                                     self.params['motion']['vel_is_moving_thresh'], v_meas=self.status['vel'])
 
     def step_sentry(self,robot_status):
         self.motor.step_sentry(robot_status)

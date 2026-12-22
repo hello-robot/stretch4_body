@@ -80,6 +80,8 @@ SE4_wrist_yaw_DW4={
         'baud': 1000000,
         'range_pad_deg': [1.0, 1.0],
         'range_deg': [-65, 245],
+        # Where the joint first touches each hardstop (deg).
+        'hardstop_deg': None,
         'homing_offset_bias_t': -133,
         'homing_to_neg_limit': 1,
         'homing_pwm': -200,
@@ -389,6 +391,8 @@ SE4_wrist_pitch_DW4={
     'baud': 1000000,
     'range_pad_deg': [1.0, 1.0],
     'range_deg': [-65, 245],
+    # Where the joint first touches each hardstop (deg)
+    'hardstop_deg': None,
     'homing_offset_bias_t': -160,          
     'homing_to_neg_limit': 1,
     'homing_pwm': -200,
@@ -444,6 +448,7 @@ SE4_wrist_roll_DW4={
     'baud': 1000000,
     'range_pad_deg': [1.0, 1.0],
     'range_deg': [-65,245],
+    # Where the joint first touches each hardstop (deg)
     'homing_offset_bias_t': 100,
     'homing_to_neg_limit': 1,
     'homing_pwm': 200,
@@ -889,7 +894,7 @@ nominal_params={
                 'vel_is_moving_thresh': 0.005},  # m/s. Velocity moves stop once their safe velocity is this low
                 'set_safe_velocity': 1,
                 'safe_vel_pad_m': 0.003,  # Velocity moves stop this far from the soft motion limits
-                'safe_vel_delay_s': 0.05}, 
+                'safe_vel_speed_pad_s': 0.05},  # s. Extra stopping room per m/s (see get_safe_velocity_cap). The delay measured on 2026-12-18 was 0.01 to 0.04 s
     'fee_comm_errors': {
         'warn_every_s': 1.0,
         'warn_above_rate': 0.1,
@@ -1264,8 +1269,8 @@ nominal_params={
         'vel_brakezone_factor': 0.01,
         'vel_is_moving_thresh': 0.005},  # m/s. Velocity moves stop once their safe velocity is this low
         'set_safe_velocity': 1,
-        'safe_vel_pad_m': 0.01,  # Velocity moves stop this far from the soft motion limits. The top limit is at the hardstop
-        'safe_vel_delay_s': 0.05,
+        'safe_vel_pad_m': 0.003,  # Velocity moves stop this far from the soft motion limits. The top limit is at the hardstop
+        'safe_vel_speed_pad_s': 0.05,  # s. Extra stopping room per m/s (see get_safe_velocity_cap). The delay measured on 2026-12-18 was 0.00 to 0.05 s
           'pinion_t': 22},
     'imu':{
         'config': {
