@@ -1033,7 +1033,31 @@ nominal_params={
                 'accel_m': 0.1,
                 'vel_m': 0.1},
                 'vel_brakezone_factor': 0.03},
-                'set_safe_velocity': 1},
+                'set_safe_velocity': 1,
+        # Guarded contact. model_0, the stepper firmware's current thresholds (hello-motor-arm: guarded_contact), always runs.
+        'guarded_contact': {
+            # Software models to run as well, under stretch_body_server only. While one runs, model_0 is a backstop at high_strength.
+            # 'model_1': the calibrated current model, from REx_joint_sweep --arm --model_sweep / --fit_model
+            'software_models': [],
+            'model_1': {
+                # Force (N) added to the threshold at each strength level. The threshold starts just above the largest error
+                # normal motion produced in calibration, so low_strength should not trip without a contact.
+                'low_strength': {'extra_N': 0.0},
+                'medium_strength': {'extra_N': 10.0},
+                'high_strength': {'extra_N': 20.0},
+                # Multiplier on the calibrated noise, to allow for variation not seen in calibration
+                'noise_margin': 1.25,
+                # Noise (A) to use with a model that has no noise calibration (models made before it was added)
+                'fallback_noise_A': 0.6,
+                # Control cycles (10ms) the contact force must be over the threshold to trigger a contact. The model's noise is calibrated for this value
+                'persistence_samples': 5,
+                # Loosen the threshold by this much per m/s of speed above the fastest motion the model was fit to
+                'overspeed_thresh_N_per_mps': 50.0,
+                # Drive calibration, to convert current error to contact force. Calibrate with REx_joint_sweep --arm --calibrate_force
+                # force_per_amp_N: motor force at the joint per amp with no losses (N/A)
+                # efficiency: fraction of motor force that reaches the joint when the motor drives the load (0-1]
+                # Nominal: scaled from the lift by drive ratio (0.11 vs 0.061 m per motor rev), assuming the same motor. Efficiency 1.0 is uncalibrated.
+                'drive': {'force_per_amp_N': 45.0, 'efficiency': 1.0}}}},
     'fee_comm_errors': {
         'warn_every_s': 1.0,
         'warn_above_rate': 0.1,
@@ -1413,6 +1437,30 @@ nominal_params={
               'vel_m': 0.15},
         'vel_brakezone_factor': 0.01},
         'set_safe_velocity': 1,
+        # Guarded contact. model_0, the stepper firmware's current thresholds (hello-motor-lift: guarded_contact), always runs.
+        'guarded_contact': {
+            # Software models to run as well, under stretch_body_server only. While one runs, model_0 is a backstop at high_strength.
+            # 'model_1': the calibrated current model, from REx_joint_sweep --lift --model_sweep / --fit_model
+            'software_models': [],
+            'model_1': {
+                # Force (N) added to the threshold at each strength level. The threshold starts just above the largest error
+                # normal motion produced in calibration, so low_strength should not trip without a contact.
+                'low_strength': {'extra_N': 0.0},
+                'medium_strength': {'extra_N': 10.0},
+                'high_strength': {'extra_N': 20.0},
+                # Multiplier on the calibrated noise, to allow for variation not seen in calibration
+                'noise_margin': 1.25,
+                # Noise (A) to use with a model that has no noise calibration (models made before it was added)
+                'fallback_noise_A': 0.6,
+                # Control cycles (10ms) the contact force must be over the threshold to trigger a contact. The model's noise is calibrated for this value
+                'persistence_samples': 5,
+                # Loosen the threshold by this much per m/s of speed above the fastest motion the model was fit to
+                'overspeed_thresh_N_per_mps': 50.0,
+                # Drive calibration, to convert current error to contact force. Calibrate with REx_joint_sweep --lift --calibrate_force
+                # force_per_amp_N: motor force at the joint per amp with no losses (N/A)
+                # efficiency: fraction of motor force that reaches the joint when the motor drives the load (0-1]
+                # Nominal: from its moving mass (URDF ~4.6kg + tool) over its gravity current (~1.9A). Efficiency 1.0 is uncalibrated.
+                'drive': {'force_per_amp_N': 25.0, 'efficiency': 1.0}}},
           'pinion_t': 22},
     'imu':{
         'config': {
@@ -1572,34 +1620,11 @@ nominal_params={
         'enabled': 1,
     },
     'sentry_guarded_contact_model': {
-        # Guarded contact on the prismatic joints from a calibrated model of the expected motor current.
-        # Uses the most recent model for each joint in the calibration_guarded_contact directory (made by REx_joint_sweep)
+        # Runs the joints' software guarded contact models (their guarded_contact.software_models) each control cycle
         'py_module_name': 'stretch4_body.behavior.sentries.sentry_guarded_contact_model',
         'py_class_name': 'SentryGuardedContactModel',
         'required_subsystems': [],
-        'enabled': 0,
-        'joints': ['lift', 'arm'], # A joint with no model is not monitored
-        # Contact sensitivity, 0.0 to 1.0: one number for all joints (eg 0.2), or per joint (eg {lift: 0.2, arm: 0.5}). None means 0.5.
-        # Lower stops more easily upon contact.
-        # 0.0: just above the largest error normal motion produced in calibration (so should never trip without a contact)
-        # 1.0: sensitivity_span_N more contact force than that
-        'sensitivity': None,
-        'sensitivity_span_N': 20.0,
-        # Multiplier on the calibrated noise, to allow for variation not seen in calibration
-        'noise_margin': 1.25,
-        # Noise (A) to use with a model that has no noise calibration (models made before it was added)
-        'fallback_noise_A': 0.6,
-        # Control cycles (10ms) the contact force must be over the threshold to trigger a contact. The model's noise is calibrated for this value
-        'persistence_samples': 5,
-        # Loosen the threshold by this much per m/s of speed above the fastest motion the model was fit to
-        'overspeed_thresh_N_per_mps': 50.0,
-        # Drive calibration, used to convert current error to contact force. Calibrate with REx_joint_sweep --calibrate_force
-        # force_per_amp_N: motor force at the joint per amp with no losses (N/A)
-        # efficiency: fraction of motor force that reaches the joint when the motor drives the load (0-1]
-        # Nominal values: lift from its moving mass (URDF ~4.6kg + tool) over its gravity current (~1.9A).
-        # Arm scaled from the lift by drive ratio (0.11 vs 0.061 m per motor rev), assuming the same motor. Efficiency 1.0 is uncalibrated.
-        'drive': {'lift': {'force_per_amp_N': 25.0, 'efficiency': 1.0},
-                  'arm':  {'force_per_amp_N': 45.0, 'efficiency': 1.0}},
+        'enabled': 1,
     },
     'sentry_joint_runaway': {
         'py_module_name': 'stretch4_body.behavior.sentries.sentry_joint_runaway',

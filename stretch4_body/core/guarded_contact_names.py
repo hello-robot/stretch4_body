@@ -40,3 +40,24 @@ def with_deprecated_names(names, deprecated_names):
     """List names followed by the deprecated names that are still accepted for them."""
     names = list(names)
     return names + [old for old, new in deprecated_names.items() if new in names and old not in names]
+
+
+# BACKWARD COMPATIBILITY: the per-motion contact_sensitivity_pos/neg arguments (eg move_to(..., contact_sensitivity_pos=0.2))
+# are named for sensitivity but act as strength: 0.0 stops at the least force. contact_strength_pos/neg replace them,
+# with the same values. The old names are still accepted, with a warning.
+_warned_sensitivity_args = set()
+
+
+def resolve_contact_strength(strength_pos, strength_neg, sensitivity_pos=None, sensitivity_neg=None, logger=None, caller=''):
+    """
+    Get the (pos, neg) contact strength for one motion command from its contact_strength_* and deprecated
+    contact_sensitivity_* arguments. The new names win if both are given. None means the joint's present level.
+    """
+    if sensitivity_pos is not None or sensitivity_neg is not None:
+        if logger is not None and caller not in _warned_sensitivity_args:
+            _warned_sensitivity_args.add(caller)
+            logger.warning(f"{caller}: contact_sensitivity_pos/neg are deprecated, use contact_strength_pos/neg "
+                           f"(same values: 0.0 stops at the least force)")
+        strength_pos = sensitivity_pos if strength_pos is None else strength_pos
+        strength_neg = sensitivity_neg if strength_neg is None else strength_neg
+    return strength_pos, strength_neg

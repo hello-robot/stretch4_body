@@ -6,7 +6,7 @@ from the prediction means something is pushing on the joint.
 
 Models are fit by REx_joint_sweep (--model_sweep then --fit_model) and saved as calibration files in
 <fleet directory>/calibration_guarded_contact/<joint>_<model type>_<YYYYMMDD-HHMMSS>.json
-SentryGuardedContactModel loads the most recent file for each joint.
+ModelGuardedContact (guarded contact 'model_1', see core/guarded_contact.py) loads the most recent file for each joint.
 """
 import glob
 import json
@@ -292,3 +292,205 @@ def motion_tracks(pos, checked, persistence_samples):
 
 
 MODEL_TYPES = {FrictionStateTableModel.MODEL_TYPE: FrictionStateTableModel}
+
+
+class GuardedContactMonitor:
+    """
+    Watches one prismatic joint. Compares its motor current to a model prediction, converts the error
+    to an estimated contact force, and reports a contact once that force has been over the threshold
+    for persistence_samples cycles.
+
+    The threshold is: noise_margin * (model noise, as force) + extra_N
+      model noise: the largest current error the calibration data sustained for persistence_samples, for the
+                   present travel direction and distance travelled since the motion started (larger at the
+                   start of a motion, where breakaway and controller transients are)
+      extra_N: added force, eg from the sensitivity setting
+    A motion starts each time checking begins (eg a new command, or a restart after a contact).
+
+    drive: {'force_per_amp_N': motor force per amp with no losses (N/A), 'efficiency': drive efficiency (0-1]}
+    fallback_noise_A: noise to use if the model has none (older model files)
+    """
+    def __init__(self, predictor, persistence_samples, drive, noise_margin=1.0, fallback_noise_A=0.0):
+        self.predictor = predictor
+        self.persistence_samples = persistence_samples
+        self.drive = drive
+        self.noise_margin = noise_margin
+        self.fallback_noise_A = fallback_noise_A
+        self.n_over = 0
+        self.x_start = None
+        self.signal_filter = SignalFilter(predictor.signal_filter_hz)
+        self.status = {'in_guarded_event': False, 'guarded_events': 0, 'monitoring': False,
+                       'current_predicted': 0.0, 'current_residual': 0.0, 'contact_force_N': 0.0,
+                       'threshold_N': 0.0, 'threshold_A': 0.0, 'dist_since_start_m': 0.0, 'model_file': ''}
+
+    def reset(self):
+        self.predictor.reset()
+        self.signal_filter.reset()
+        self.n_over = 0
+        self.x_start = None
+        self.status['monitoring'] = False
+
+    def noise_A(self, travel_dir, dist_since_start_m):
+        if self.predictor.has_noise():
+            return self.predictor.noise(travel_dir, dist_since_start_m)
+        return self.fallback_noise_A
+
+    def step(self, pos, vel, current, extra_N, check, ts=None):
+        """
+        Call every control cycle so the predictor tracks the joint.
+        extra_N: force added to the noise threshold (N)
+        check: False when the comparison should be skipped this cycle (not moving, guarded mode off, ...)
+        ts: timestamp of the sample (s), for the signal filter when the model has one
+        Returns True on the cycle a new contact is detected.
+        """
+        if ts is not None:
+            current = self.signal_filter.step(current, ts)
+        predicted = self.predictor.step(pos, vel)
+        residual = current - predicted
+        travel_dir = self.predictor.travel_direction()
+        n_per_A = contact_force_per_amp(self.predictor.total_current(travel_dir), travel_dir,
+                                            self.drive['force_per_amp_N'], self.drive['efficiency'])
+        force = residual * n_per_A
+        check = check and self.predictor.is_ready()
+        if not check:
+            self.x_start = None
+        elif self.x_start is None:
+            self.x_start = pos  # A new motion
+        dist = 0.0 if self.x_start is None else abs(pos - self.x_start)
+        threshold_N = self.noise_margin * self.noise_A(travel_dir, dist) * n_per_A + extra_N
+
+        self.status['current_predicted'] = predicted
+        self.status['current_residual'] = residual
+        self.status['contact_force_N'] = force
+        self.status['threshold_N'] = threshold_N
+        self.status['threshold_A'] = threshold_N / n_per_A
+        self.status['dist_since_start_m'] = dist
+        self.status['monitoring'] = check
+        if not check or abs(force) <= threshold_N:
+            self.n_over = 0
+            return False
+        self.n_over += 1
+        return self.n_over == self.persistence_samples
+
+
+class ModelGuardedContact:
+    """
+    Guarded contact 'model_1': the joint's motor current is compared to a calibrated model of the current
+    its present motion needs (FrictionStateTableModel, fit by REx_joint_sweep). See GuardedContactMonitor.
+
+    It runs in software, so only where something steps it every control cycle at the rate it was calibrated
+    for: under stretch_body_server, SentryGuardedContactModel calls PrismaticJoint.step_software_guarded_contact().
+    It does no I/O. The joint acts on a contact (it goes limp, see PrismaticJoint.enable_float).
+
+    params: the joint's guarded_contact.model_1 params
+        low_strength / medium_strength / high_strength: {'extra_N': force added to the noise threshold (N)}
+        noise_margin, fallback_noise_A, persistence_samples, overspeed_thresh_N_per_mps, drive: see robot_params_SE4.py
+
+    A contact holds (in_event) until the next motion command for the joint arrives.
+    """
+    name = 'model_1'
+
+    def __init__(self, joint_name, params, logger=None):
+        from stretch4_body.core.stepper import Stepper
+        self.motion_modes = (Stepper.MODE_POS_TRAJ, Stepper.MODE_POS_TRAJ_INCR, Stepper.MODE_VEL_TRAJ,
+                             Stepper.MODE_POS_TRAJ_WAYPOINT, Stepper.MODE_POS_PID, Stepper.MODE_VEL_PID)
+        self.mode_safety = Stepper.MODE_SAFETY
+        self.joint_name = joint_name
+        self.params = params or {}
+        self.logger = logger
+        self.levels = {k: v for k, v in self.params.items() if k.endswith('_strength') and isinstance(v, dict)}
+        self.level = None
+        self.extra_N = 0.0
+        self.monitor = None
+        self.in_event = False
+        self.n_events = 0
+
+    def _log(self, level, msg):
+        if self.logger is not None:
+            getattr(self.logger, level)(msg)
+
+    def load(self, calibration_dir=None):
+        """Load the joint's most recent model. Returns False, so the model does not run, if there is none."""
+        p = self.params
+        try:
+            predictor, path = load_latest_model(self.joint_name, calibration_dir)
+        except (ValueError, KeyError, OSError) as e:
+            self._log('warning', f'{self.joint_name} guarded contact model_1: could not load a model: {e}')
+            return False
+        if predictor is None:
+            self._log('warning', f'{self.joint_name} guarded contact model_1: no model in {calibration_dir or get_calibration_dir()}. '
+                                 f'Run REx_joint_sweep --model_sweep and --fit_model to make one.')
+            return False
+        persistence = p.get('persistence_samples', 5)
+        if not predictor.has_noise():
+            self._log('warning', f'{self.joint_name} guarded contact model_1: {path} has no noise calibration. '
+                                 f'Using {p.get("fallback_noise_A", 0.6)} A.')
+        elif predictor.model.get('persistence_samples', persistence) != persistence:
+            self._log('warning', f'{self.joint_name} guarded contact model_1: {path} noise was calibrated for '
+                                 f'persistence_samples={predictor.model["persistence_samples"]}, but it is {persistence}.')
+        drive = p.get('drive', {'force_per_amp_N': 1.0, 'efficiency': 1.0})
+        self.monitor = GuardedContactMonitor(predictor, persistence, drive, p.get('noise_margin', 1.0), p.get('fallback_noise_A', 0.0))
+        self.monitor.status['model_file'] = path
+        self._log('info', f'{self.joint_name} guarded contact model_1: {path} (on {predictor.current_signal})')
+        return True
+
+    @property
+    def available(self):
+        return self.monitor is not None
+
+    def set_level(self, name):
+        """Select a strength level. Returns False, leaving the present one, if this model has no such level."""
+        lv = self.levels.get(name)
+        if lv is None:
+            return False
+        self.level = name
+        self.extra_N = float(lv.get('extra_N', 0.0))
+        return True
+
+    def reset(self):
+        """Forget the motion in progress and any contact, eg after the joint moved without being watched."""
+        self.in_event = False
+        if self.monitor is not None:
+            self.monitor.reset()
+
+    def extra_force(self, vel):
+        extra = self.extra_N
+        # The model is not calibrated above the fastest motion it was fit to. Loosen as speed goes past it.
+        max_vel_fit = self.monitor.predictor.max_vel_fit
+        if max_vel_fit is not None:
+            extra += self.params.get('overspeed_thresh_N_per_mps', 0.0) * max(0.0, abs(vel) - max_vel_fit)
+        return extra
+
+    def step(self, enabled, motor, pos, vel):
+        """
+        Call every control cycle with the joint's latest status, so the predictor tracks the joint.
+        enabled: the joint's guarded contact switch
+        Returns True on the cycle a new contact is detected.
+        """
+        if self.monitor is None:
+            return False
+        ms = motor.status
+        if self.in_event and motor._command['mode'] != self.mode_safety and motor._command['stiffness'] > 0:
+            self.in_event = False  # A new motion command has arrived
+        check = (enabled and motor.hw_valid and ms['pos_calibrated'] and not ms['runstop_on']
+                 and not ms['in_guarded_event'] and not self.in_event
+                 and ms['mode'] in self.motion_modes and ms['is_mg_moving'])
+        current = ms.get(self.monitor.predictor.current_signal, ms['current'])  # Same signal the model was fit on
+        if self.monitor.step(pos, vel, current, self.extra_force(vel), check, ts=ms['timestamp']):
+            self.in_event = True
+            self.n_events += 1
+            self.monitor.status['last_current_A'] = current
+            return True
+        return False
+
+    def describe_contact(self):
+        m = self.monitor.status
+        return (f"{m['dist_since_start_m']*1000:.1f} mm into the motion. Estimated force {m['contact_force_N']:.1f} N "
+                f"(threshold {m['threshold_N']:.1f} N, {self.level}). Current {m['last_current_A']:.2f} A "
+                f"({self.monitor.predictor.current_signal}), expected {m['current_predicted']:.2f} +/- {m['threshold_A']:.2f} A")
+
+    def get_status(self):
+        s = dict(self.monitor.status) if self.monitor is not None else {}
+        s.update({'available': self.available, 'level': self.level, 'extra_N': self.extra_N,
+                  'in_guarded_event': self.in_event, 'guarded_events': self.n_events})
+        return s

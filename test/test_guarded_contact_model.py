@@ -4,7 +4,7 @@ import os
 import pytest
 import stretch4_body.core.guarded_contact_model as gcm
 import numpy as np
-from stretch4_body.behavior.sentries.sentry_guarded_contact_model import GuardedContactMonitor, SentryGuardedContactModel
+from stretch4_body.core.guarded_contact_model import GuardedContactMonitor
 
 MODEL = {'joint_name': 'lift', 'model_type': 'fstate_table', 'friction_length_m': 0.001, 'max_vel_fit_mps': 0.3,
          'bin_centers_m': [0.0, 0.5, 1.0],
@@ -74,13 +74,6 @@ def test_prediction_blends_directions():
         x -= 0.001
         i_down = model.step(x, -0.1)
     assert i_down == pytest.approx(1.0 - 0.05, abs=1e-3)
-
-
-def test_sensitivity_accepts_number_dict_or_none():
-    sentry = SentryGuardedContactModel.__new__(SentryGuardedContactModel)
-    for value, expected in [(0.2, 0.2), ({'lift': 0.1}, 0.1), ({'arm': 0.3}, 0.5), (None, 0.5), (7, 1.0)]:
-        sentry.params = {'sensitivity': value}
-        assert sentry.get_sensitivity('lift') == pytest.approx(expected)
 
 
 UNIT_DRIVE = {'force_per_amp_N': 1.0, 'efficiency': 1.0}  # 'Force' is then the current error in amps
@@ -317,3 +310,193 @@ def test_monitor_filters_the_signal_like_the_fit():
     m.step(0.5, 0.0, 0.0, 100.0, False, ts=0.0)
     m.step(0.5, 0.0, 1.0, 100.0, False, ts=0.01)
     assert m.signal_filter.y == pytest.approx(1 - np.exp(-2 * np.pi * 2.0 * 0.01))
+
+
+# ---- Guarded contact framework (core/guarded_contact.py) ---------------------------------------------
+
+from unittest.mock import MagicMock
+from types import SimpleNamespace as NS
+
+
+def lift_motor_params():
+    from stretch4_body.core.robot_params import RobotParams
+    return RobotParams.get_params()[1]['hello-motor-lift']
+
+
+def fake_motor():
+    return MagicMock(hw_valid=True, params=lift_motor_params(), status={'in_guarded_event': 0})
+
+
+class FakeSoftwareModel:
+    name = 'model_1'
+
+    def __init__(self):
+        self.level, self.in_event, self.resets, self.trip = None, False, 0, False
+        self.available = True
+
+    def set_level(self, name):
+        self.level = name
+        return True
+
+    def reset(self):
+        self.resets += 1
+        self.in_event = False
+
+    def step(self, enabled, motor, pos, vel):
+        if enabled and self.trip:
+            self.in_event, self.trip = True, False
+            return True
+        return False
+
+    def get_status(self):
+        return {'in_guarded_event': self.in_event}
+
+
+def make_guarded_contact(software=False, can_enable=True):
+    from stretch4_body.core.guarded_contact import GuardedContact
+    motor = fake_motor()
+    g = GuardedContact('lift', [motor], {'software_models': ['model_1'] if software else []}, MagicMock(), can_enable=can_enable)
+    if software:
+        g.software['model_1'] = FakeSoftwareModel()
+    return g, motor
+
+
+def last_coeffs(motor):
+    return motor.set_guarded_contact_sensitivity.call_args[0]
+
+
+def test_firmware_uses_set_level_without_software_model_and_backstop_with_one():
+    gc = lift_motor_params()['guarded_contact']
+    g, motor = make_guarded_contact(software=True)
+    g.set_sensitivity('low_strength')
+    assert last_coeffs(motor) == (gc['low_strength']['coeff_sensitivity_pos'], gc['low_strength']['coeff_sensitivity_neg'])
+    g.set_software_running(True)  # Under stretch_body_server
+    assert g.firmware_level == 'high_strength'
+    assert last_coeffs(motor) == (gc['high_strength']['coeff_sensitivity_pos'], gc['high_strength']['coeff_sensitivity_neg'])
+    assert g.software['model_1'].level == 'low_strength'  # The software model gets the level that was set
+    assert g.status['models'] == ['model_0', 'model_1']
+    g.set_software_running(False)  # Paused, eg by a routine
+    assert g.firmware_level == 'low_strength' and g.status['models'] == ['model_0']
+
+
+def test_no_software_model_means_firmware_alone_even_if_asked_to_run():
+    g, motor = make_guarded_contact(software=False)
+    g.set_sensitivity('low_strength')
+    g.set_software_running(True)
+    assert not g.software_running and g.firmware_level == 'low_strength'
+
+
+def test_off_turns_off_every_model_and_unknown_names_change_nothing():
+    g, motor = make_guarded_contact(software=True)
+    g.set_sensitivity('medium_strength')
+    g.set_software_running(True)
+    m = g.software['model_1']
+    m.trip = True
+    assert g.step_software(motor, 0.0, 0.1) == 'model_1'
+    assert g.status['in_guarded_event'] and g.status['source'] == 'model_1'
+    g.set_sensitivity('off')
+    motor.disable_guarded_mode.assert_called()
+    assert not g.enabled and not m.in_event and not g.status['in_guarded_event']
+    m.trip = True
+    assert g.step_software(motor, 0.0, 0.1) is None  # Off means off for software models too
+    assert g.set_sensitivity('bogus') is False and not g.enabled
+    assert g.set_sensitivity('sensitivity_high') and g.level == 'low_strength'  # Deprecated name still accepted
+
+
+def test_firmware_contact_is_reported_with_its_source():
+    g, motor = make_guarded_contact()
+    g.set_sensitivity('medium_strength')
+    motor.status['in_guarded_event'] = 1
+    assert g.update_status()['in_guarded_event'] and g.status['source'] == 'model_0'
+
+
+def test_base_guarded_contact_respects_its_enable_param():
+    # Setting a sensitivity used to turn on the wheels' guarded mode even with enable_guarded_mode: 0
+    g, motor = make_guarded_contact(can_enable=False)
+    assert g.set_sensitivity('low_strength') is False
+    motor.enable_guarded_mode.assert_not_called()
+    assert not g.enabled
+    g.disable()  # Turning off is always allowed
+    motor.disable_guarded_mode.assert_called()
+
+
+def test_joint_goes_limp_on_a_software_contact():
+    from stretch4_body.core.prismatic_joint import PrismaticJoint
+    g, motor = make_guarded_contact(software=True)
+    g.set_sensitivity('medium_strength')
+    g.set_software_running(True)
+    j = NS(guarded_contact=g, motor=motor, status={'pos': 0.4, 'vel': 0.1, 'in_guarded_event': False},
+           enable_float=MagicMock(), logger=MagicMock(), name='lift')
+    g.software['model_1'].describe_contact = lambda: ''
+    PrismaticJoint.step_software_guarded_contact(j)
+    j.enable_float.assert_not_called()
+    g.software['model_1'].trip = True
+    PrismaticJoint.step_software_guarded_contact(j)
+    j.enable_float.assert_called_once()
+    assert j.status['in_guarded_event']
+
+
+def model_1_params(extra_N=None):
+    lv = extra_N or {'low_strength': 0.0, 'medium_strength': 10.0, 'high_strength': 20.0}
+    p = {k: {'extra_N': v} for k, v in lv.items()}
+    p.update({'noise_margin': 1.0, 'fallback_noise_A': 0.5, 'persistence_samples': 3, 'overspeed_thresh_N_per_mps': 0.0,
+              'drive': UNIT_DRIVE})
+    return p
+
+
+def test_model_1_levels_set_the_added_force(tmp_path):
+    write_model(str(tmp_path), 'lift_fstate_table_20260101-000000.json')
+    m = gcm.ModelGuardedContact('lift', model_1_params(), MagicMock())
+    assert m.load(calibration_dir=str(tmp_path)) and m.available
+    assert m.set_level('high_strength') and m.extra_N == 20.0
+    assert not m.set_level('bogus') and m.level == 'high_strength'
+
+
+def test_model_1_without_a_model_file_does_not_load(tmp_path):
+    m = gcm.ModelGuardedContact('lift', model_1_params(), MagicMock())
+    assert not m.load(calibration_dir=str(tmp_path)) and not m.available
+    assert m.step(True, MagicMock(), 0.0, 0.0) is False
+
+
+def test_model_1_trips_and_clears_on_the_next_motion_command(tmp_path):
+    from stretch4_body.core.stepper import Stepper
+    write_model(str(tmp_path), 'lift_fstate_table_20260101-000000.json')
+    m = gcm.ModelGuardedContact('lift', model_1_params(), MagicMock())
+    m.load(calibration_dir=str(tmp_path))
+    m.set_level('low_strength')
+    status = {'pos_calibrated': 1, 'runstop_on': 0, 'in_guarded_event': 0, 'mode': Stepper.MODE_POS_TRAJ,
+              'is_mg_moving': 1, 'current': 0.0, 'timestamp': 0.0}
+    motor = NS(hw_valid=True, status=status, _command={'mode': Stepper.MODE_POS_TRAJ, 'stiffness': 1.0})
+    tripped, x = False, 0.0
+    for k in range(200):
+        x += 0.001
+        status['timestamp'] = k * 0.01
+        status['current'] = 3.1 if k < 100 else 9.0  # About the prediction moving up, then far over it
+        tripped = m.step(True, motor, x, 0.1) or tripped
+        if tripped:
+            break
+    assert tripped and m.in_event and k >= 100
+    motor._command['stiffness'] = 0.0  # The joint goes limp (enable_float)
+    assert m.step(True, motor, x, 0.0) is False and m.in_event  # Holds while the joint is floating...
+    motor._command['stiffness'] = 1.0  # ...and clears on the next motion command
+    m.step(True, motor, x, 0.0)
+    assert not m.in_event
+
+
+def test_deprecated_contact_sensitivity_args_map_to_strength_and_warn_once():
+    from stretch4_body.core.guarded_contact_names import resolve_contact_strength
+    logger = MagicMock()
+    assert resolve_contact_strength(None, None, 0.2, 0.3, logger, 'test.move_to') == (0.2, 0.3)
+    assert resolve_contact_strength(0.7, None, 0.2, 0.3, logger, 'test.move_to') == (0.7, 0.3)  # New name wins
+    assert logger.warning.call_count == 1
+    assert resolve_contact_strength(0.4, 0.5, logger=logger, caller='test.move_by') == (0.4, 0.5)
+    assert logger.warning.call_count == 1
+
+
+def test_wrist_reports_the_common_guarded_contact_status():
+    from stretch4_body.subsystem.end_of_arm.servo_guarded_contact import ServoGuardedContact
+    g = ServoGuardedContact({'enable_guarded_mode': 1, 'medium_strength': {'contact_mA_pos': 100.0, 'contact_mA_neg': 100.0, 'contact_s': 0.1}})
+    s = g.get_status()
+    assert s['enabled'] is True and s['sensitivity'] == 'medium_strength' and s['models'] == ['servo_current']
+    assert s['in_guarded_event'] is False and s['source'] is None
+    assert g.get_modes() == ['off', 'medium_strength']

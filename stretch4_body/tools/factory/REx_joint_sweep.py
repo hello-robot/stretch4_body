@@ -31,7 +31,7 @@ parser.add_argument("--fit_signal", help="Current signal --fit_model fits: 'curr
                     "'current_unfiltered' (total, no filter lag, noisier) or 'current_feedback' (the PID part only: "
                     "what is left after the firmware's feedforward. Use it once the friction feedforward gains are set)",
                     choices=['current', 'current_unfiltered', 'current_feedback'], default='current')
-parser.add_argument("--signal_filter_hz", help="Low pass filter (Hz) on the --fit_signal before fitting; the sentry applies the same. "
+parser.add_argument("--signal_filter_hz", help="Low pass filter (Hz) on the --fit_signal before fitting; guarded contact model_1 applies the same. "
                     "0 for none. Useful on 'current_feedback', which is unfiltered", type=float, default=0.0)
 parser.add_argument("--tag", help="Tag to prefix saved data run", type=str, default="default_sweep")
 parser.add_argument("--tune", help="With --arm/--lift: try each gain set in turn on the same short sweep and jog moves, then print "
@@ -1439,13 +1439,13 @@ def fit_model(tags, bin_m=0.01):
     Saves the fstate+table model, with per-bin residual sigma, and a residual plot.
 
     Noise: the jog moves are not used to fit the model. With the model's error over all the data, the largest
-    error sustained over the sentry's persistence window is found per direction and per distance since the motion
-    started (gcm.noise_envelope). It sets the sentry's threshold at sensitivity 0.0. It is checked first by building
-    it from the training cycles and the first 2/3 of the jog moves, and counting false trips at sensitivity 0.0 on
-    the held-out cycle and the last 1/3 of the jog moves. The saved noise uses all the data.
+    error sustained over model_1's persistence window is found per direction and per distance since the motion
+    started (gcm.noise_envelope). It sets the guarded contact model_1 threshold at low_strength (no added force).
+    It is checked first by building it from the training cycles and the first 2/3 of the jog moves, and counting
+    false trips at low_strength on the held-out cycle and the last 1/3 of the jog moves. The saved noise uses all the data.
 
-    On request, also saves the model as a new guarded contact calibration, which
-    SentryGuardedContactModel of the Stretch Body Server loads at its next start.
+    On request, also saves the model as a new guarded contact calibration, which the joint's guarded contact
+    model_1 loads at the next start of the Stretch Body Server (if model_1 is in its guarded_contact.software_models).
     """
     import os, json
     import matplotlib
@@ -1453,13 +1453,13 @@ def fit_model(tags, bin_m=0.01):
     import matplotlib.pyplot as plt
     from numpy.polynomial import Polynomial
     from stretch4_body.core.robot_params import RobotParams
-    sentry_params = RobotParams.get_params()[1].get('sentry_guarded_contact_model', {})
-    persistence = sentry_params.get('persistence_samples', 5)
-    noise_margin = sentry_params.get('noise_margin', 1.25)
-    span_N = sentry_params.get('sensitivity_span_N', 20.0)
+    robot_params = RobotParams.get_params()[1]
 
     found_any = False
     for joint_name in ['arm', 'lift']:
+        m1_params = robot_params[joint_name].get('guarded_contact', {}).get('model_1', {})
+        persistence = m1_params.get('persistence_samples', 5)
+        noise_margin = m1_params.get('noise_margin', 1.25)
         runs = []
         for t in tags:
             path = model_sweep_path(joint_name, t)
@@ -1474,14 +1474,14 @@ def fit_model(tags, bin_m=0.01):
         keys = set.intersection(*[set(r['samples']) for r in runs])
         S = {k: np.concatenate([np.array(r['samples'][k]) for r in runs]) for k in keys}
         run_idx = np.concatenate([np.full(len(r['samples']['ts']), i) for i, r in enumerate(runs)])
-        # The sentry reads the same status field the model was fit on (model['current_signal'])
+        # model_1 reads the same status field the model was fit on (model['current_signal'])
         current_signal = args.fit_signal
         if current_signal not in S:
             print(f"{joint_name}: '{current_signal}' was not logged in every run of {tags}. Rerun --model_sweep to log it.")
             return
         print(f"{joint_name}: fitting on '{current_signal}'"
               + (f", low pass filtered at {args.signal_filter_hz} Hz" if args.signal_filter_hz > 0 else ''))
-        # Filter each run (and each part of a run: timestamps restart) as the sentry would see it
+        # Filter each run (and each part of a run: timestamps restart) as model_1 would see it
         cur = gcm.SignalFilter(args.signal_filter_hz).filter_series(S[current_signal], S['ts'] + 1e6 * run_idx)
         pos, absv = S['pos'], np.abs(S['vel'])
         is_pos = S['dir'].astype(bool)
@@ -1638,7 +1638,7 @@ def fit_model(tags, bin_m=0.01):
         noise_check = gcm.noise_envelope(np.where(noise_sel, sustained, np.nan), travel_dir, dist)
 
         def count_false_trips(noise, sel):
-            # Trips at sensitivity 0.0: in amps the force conversion cancels. One trip at most per motion.
+            # Trips at low_strength (no added force): in amps the force conversion cancels. One trip at most per motion.
             edges_n = np.array(gcm.NOISE_DIST_EDGES_M)
             b = np.clip(np.searchsorted(edges_n, dist, side='right') - 1, 0, len(edges_n) - 1)
             thr = noise_margin * np.where(travel_dir > 0, np.array(noise['pos'])[b], np.array(noise['neg'])[b])
@@ -1658,7 +1658,7 @@ def fit_model(tags, bin_m=0.01):
         n_motions = int(np.sum(val_sel & moving & ~np.r_[False, moving[:-1]]))
         trips = count_false_trips(noise_check, val_sel)
         print(f"\nNoise check: built from training cycles + jog moves 1-{int(2*n_jog/3)}, tested on the held-out cycle + "
-              f"jog moves {int(2*n_jog/3)+1}-{n_jog} ({n_motions} motions): {len(trips)} false trips at sensitivity 0.0 "
+              f"jog moves {int(2*n_jog/3)+1}-{n_jog} ({n_motions} motions): {len(trips)} false trips at low_strength "
               f"(noise margin {noise_margin})")
         for i in trips[:10]:
             print(f"  at {pos[i]:.3f} m, {dist[i]*1000:.1f} mm into a {'positive' if travel_dir[i] > 0 else 'negative'} motion, "
@@ -1671,22 +1671,23 @@ def fit_model(tags, bin_m=0.01):
         model['persistence_samples'] = persistence
         model['noise_check'] = {'false_trips_at_sensitivity_0': len(trips), 'motions': n_motions, 'noise_margin': noise_margin}
 
-        # Thresholds this model gives the sentry, with the drive calibration in the robot params
-        drive = sentry_params.get('drive', {}).get(joint_name, {'force_per_amp_N': 1.0, 'efficiency': 1.0})
+        # Thresholds this model gives guarded contact model_1, with the drive calibration in the robot params
+        drive = m1_params.get('drive', {'force_per_amp_N': 1.0, 'efficiency': 1.0})
         n_per_A = {}
         for d, d_name in [(1, 'pos'), (-1, 'neg')]:
             n_per_A[d] = gcm.contact_force_per_amp(model['directions'][d_name]['total_const_A'], d,
                                                    drive['force_per_amp_N'], drive['efficiency'])
-        def threshold_A(d, sens, noise_A):
-            return noise_margin * noise_A + sens * span_N / n_per_A[d]
-        sensitivities = [(0.0, 'g', '-'), (0.5, 'orange', '--'), (1.0, 'r', ':')]
-        print(f"\nSentry thresholds with this model (drive {drive['force_per_amp_N']} N/A, efficiency {drive['efficiency']}, "
-              f"margin {noise_margin}, span {span_N} N):")
-        print(f"{'Sensitivity':<12} | {'Dir':<3} | {'At motion start':>22} | {'After 5 cm':>22}")
+        def threshold_A(d, level, noise_A):
+            return noise_margin * noise_A + m1_params.get(level, {}).get('extra_N', 0.0) / n_per_A[d]
+        sensitivities = [('low_strength', 'g', '-'), ('medium_strength', 'orange', '--'), ('high_strength', 'r', ':')]
+        added = ', '.join(f"{lv} {m1_params.get(lv, {}).get('extra_N', 0.0):g} N" for lv, _, _ in sensitivities)
+        print(f"\nGuarded contact model_1 thresholds with this model (drive {drive['force_per_amp_N']} N/A, "
+              f"efficiency {drive['efficiency']}, margin {noise_margin}, added force {added}):")
+        print(f"{'Strength':<15} | {'Dir':<3} | {'At motion start':>22} | {'After 5 cm':>22}")
         for sens, _, _ in sensitivities:
             for d, d_name in [(1, 'pos'), (-1, 'neg')]:
                 a0, a1 = threshold_A(d, sens, noise[d_name][0]), threshold_A(d, sens, noise[d_name][-1])
-                print(f"{sens:<12} | {d_name:<3} | {a0:6.2f} A = {a0*n_per_A[d]:6.1f} N   | {a1:6.2f} A = {a1*n_per_A[d]:6.1f} N")
+                print(f"{sens:<15} | {d_name:<3} | {a0:6.2f} A = {a0*n_per_A[d]:6.1f} N   | {a1:6.2f} A = {a1*n_per_A[d]:6.1f} N")
 
         print_friction_feedforward_gains(joint_name, S, ~holdout & prof & moving & ~S['mg_accel'].astype(bool), is_pos)
 
@@ -1707,7 +1708,7 @@ def fit_model(tags, bin_m=0.01):
             for sens, color, ls in sensitivities:
                 th = threshold_A(dn, sens, noise[d_name][-1])
                 axs[row, 0].axhline(th, color=color, linestyle=ls, linewidth=1.5,
-                                    label=f"Threshold, sensitivity {sens} ({th*n_per_A[dn]:.0f} N)")
+                                    label=f"Threshold, {sens} ({th*n_per_A[dn]:.0f} N)")
                 axs[row, 0].axhline(-th, color=color, linestyle=ls, linewidth=1.5)
             axs[row, 0].set_title(f"Held-out residual, dir={d_name} (thresholds after 5 cm of motion)")
             axs[row, 0].set_ylabel("Measured - predicted (A)")
@@ -1723,7 +1724,7 @@ def fit_model(tags, bin_m=0.01):
             ax.step(x_step, np.r_[noise[d_name], noise[d_name][-1]], where='post', color='k', linewidth=1.5, label='Noise (largest seen)')
             for sens, color, ls in sensitivities:
                 th = [threshold_A(dn, sens, v) for v in noise[d_name]]
-                ax.step(x_step, np.r_[th, th[-1]], where='post', color=color, linestyle=ls, linewidth=1.5, label=f"Threshold, sensitivity {sens}")
+                ax.step(x_step, np.r_[th, th[-1]], where='post', color=color, linestyle=ls, linewidth=1.5, label=f"Threshold, {sens}")
             ax.set_xscale('log')
             ax.set_xlim(0.05, 200.0)
             ax.set_title(f"Start of motion, dir={d_name}: error sustained {persistence} samples")
@@ -1750,7 +1751,8 @@ def fit_model(tags, bin_m=0.01):
         ans = input(f"Save as the {joint_name} guarded contact calibration for the Stretch Body Server (y/n)? ")
         if ans.lower() == 'y':
             print(f"Saved calibration to {gcm.save_model(model)}")
-            print("It is used by sentry_guarded_contact_model, if enabled, from the next start of the Stretch Body Server.")
+            print(f"Guarded contact model_1 uses it from the next start of the Stretch Body Server, if 'model_1' is in "
+                  f"{joint_name}: guarded_contact: software_models.")
 
     if not found_any:
         print("No model sweep data found for tags. Collect it with --arm/--lift --model_sweep --tag <tag>")
@@ -1762,7 +1764,7 @@ def run_contact_trial(device, predictor, d, thresh_A, max_travel_m=0.15, v_des=0
     Returns {'peak_residual_A': largest current error opposing the motion, 'predicted_A': prediction at the
     trip, 'pos': trip position} or None if there was no contact within max_travel_m.
     """
-    from stretch4_body.behavior.sentries.sentry_guarded_contact_model import GuardedContactMonitor
+    from stretch4_body.core.guarded_contact_model import GuardedContactMonitor
     lo, hi = device.get_soft_motion_limits()
 
     # Back off first so the friction state is known exactly when the trial starts
@@ -1826,7 +1828,7 @@ CALIBRATE_FORCE_OVERVIEW = """
 ==================== Guarded contact force calibration: {joint} ====================
 The {joint} is pushed slowly into a force gauge, {trials} times in each direction. After each push you
 type in the gauge's peak reading. This measures the contact force per amp of current error in each
-direction, so that the guarded contact sentry can use the same force threshold in both directions.
+direction, so that guarded contact model_1 can use the same force threshold in both directions.
 
 You need:
   - A push-pull force gauge with a peak (max) hold mode, reading in N, range at least 50 N, flat tip.
@@ -1887,7 +1889,7 @@ def move_to_start_position(device, joint_name):
 
 def calibrate_force(device, joint_name):
     """
-    Calibrate the drive of a joint for SentryGuardedContactModel: the contact force per amp of current error
+    Calibrate the drive of a joint for guarded contact model_1: the contact force per amp of current error
     from the model, in each direction. See core/guarded_contact_model.contact_force_per_amp.
 
     The joint is pushed into a force gauge several times in each direction. In each direction the gauge
@@ -1902,7 +1904,7 @@ def calibrate_force(device, joint_name):
         print(f"No guarded contact model for {joint_name}. Make one first with --model_sweep and --fit_model.")
         return
     print(f"Using model {path} (on {predictor.current_signal})")
-    device.set_guarded_contact_sensitivity('sensitivity_low')  # Firmware contact detection as a backstop
+    device.set_guarded_contact_sensitivity('high_strength')  # Firmware contact detection as a backstop
     device.push_command()
 
     words = {'lift': {1: 'up', -1: 'down'}, 'arm': {1: 'out', -1: 'in'}}[joint_name]
@@ -1982,20 +1984,18 @@ def calibrate_force(device, joint_name):
         print(f"Gauge reads {k_gauge/k_gravity:.2f}x the gravity estimate. Using the gravity estimate.")
         force_per_amp = k_gravity
 
-    sp = device.robot_params.get('sentry_guarded_contact_model', {})
-    span_N = sp.get('sensitivity_span_N', 20.0)
-    print(f"\nWith this calibration, each step of 0.1 in sensitivity adds {0.1*span_N:.0f} N, which is a current error of:")
+    print(f"\nWith this calibration, each 10 N added to the threshold is a current error of:")
     for d in (1, -1):
         npa = gcm.contact_force_per_amp(1.0 if motoring[d] else -1.0, 1, force_per_amp, efficiency)
-        print(f"  moving {words[d]:<4}: {0.1*span_N/npa:.2f} A  ({npa:.1f} N/A)")
+        print(f"  moving {words[d]:<4}: {10.0/npa:.2f} A  ({npa:.1f} N/A)")
 
     ans = input(f"\nSave {joint_name} drive calibration (force_per_amp_N={force_per_amp:.1f}, efficiency={efficiency:.2f}) "
                 f"to stretch_configuration_params.yaml (y/n)? ")
     if ans.lower() == 'y':
-        key = f'sentry_guarded_contact_model.drive.{joint_name}'
+        key = f'{joint_name}.guarded_contact.model_1.drive'
         device.write_configuration_param_to_YAML(key + '.force_per_amp_N', round(force_per_amp, 2), force_creation=True)
         device.write_configuration_param_to_YAML(key + '.efficiency', round(efficiency, 3), force_creation=True)
-        print("Saved. Used by sentry_guarded_contact_model from the next start of the Stretch Body Server.")
+        print("Saved. Used by guarded contact model_1 from the next start of the Stretch Body Server.")
 
 def generate_model_data_arm():
     test_name='generate_model_data'

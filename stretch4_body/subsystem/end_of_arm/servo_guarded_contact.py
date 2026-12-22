@@ -31,6 +31,7 @@ class ServoGuardedContact:
     Positions are joint radians. This class does no I/O; GuardedWristJoint feeds it and acts on it.
     """
     DEFAULT_SENSITIVITY = 'medium_strength' # Matches the robot_params_SE4.py key.
+    name = 'servo_current'  # The model name in status, as 'model_0' / 'model_1' for the steppers (core/guarded_contact.py)
 
     def __init__(self, params=None):
         p = params or {}
@@ -74,6 +75,10 @@ class ServoGuardedContact:
         """Turn detection off. Clears any guarded event, so the joint can be driven freely."""
         self.enabled = False
         self.reset()
+
+    def get_modes(self):
+        """The names GuardedWristJoint.set_guarded_contact_sensitivity() takes ('off' and the strength levels)."""
+        return ['off'] + list(self.sensitivities) if self.available else []
 
     def set_sensitivity(self, name):
         """Select a sensitivity profile by name. Returns False, leaving the current one, if it is unknown."""
@@ -183,7 +188,10 @@ class ServoGuardedContact:
         return True
 
     def get_status(self):
+        # 'enabled', 'sensitivity', 'models', 'in_guarded_event' and 'source' are common to every joint's guarded contact status
         return {'enabled': self.enabled, 'sensitivity': self.sensitivity,
+                'models': [self.name] if self.enabled else [],
+                'in_guarded_event': self.in_event, 'source': self.name if self.in_event else None,
                 'contact_mA_pos': self.contact_mA_pos, 'contact_mA_neg': self.contact_mA_neg,
                 'contact_s': self.contact_s,
                 'release_after_s': self.release_after_s, 'trip_direction': self.trip_direction}

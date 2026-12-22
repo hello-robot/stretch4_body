@@ -93,9 +93,10 @@ class RobotMonitor(Device):
                 if j.name not in self.monitor_history[mn]:# Init history
                     self.monitor_history[mn][j.name] = 0
                 if j is not None:
-                    if self.monitor_history[mn][j.name]==0 and j.motor.status['in_guarded_event']:
-                        self.logger.info("Guarded contact %s"%j.name)
-                self.monitor_history[mn][j.name] =j.motor.status['in_guarded_event']
+                    # Any guarded contact model, not only the firmware's (see core/guarded_contact.py)
+                    if self.monitor_history[mn][j.name]==0 and j.status['in_guarded_event']:
+                        self.logger.info("Guarded contact %s (%s)"%(j.name, j.status['guarded_contact']['source']))
+                self.monitor_history[mn][j.name] =j.status['in_guarded_event']
 
     # ##################################
     def monitor_dynamixel_flags(self):

@@ -7,6 +7,7 @@ import pytest
 from stretch4_body.core.gamepad_enums import GuardedContactSensitivity
 from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
 from stretch4_body.core.prismatic_joint import PrismaticJoint
+from stretch4_body.core.guarded_contact import GuardedContact
 from stretch4_body.core.robot_params import RobotParams
 from stretch4_body.robot.robot import Robot
 from stretch4_body.robot.robot_client import OmniBaseClient, RobotClient
@@ -66,16 +67,15 @@ def test_stepper_joints_accept_deprecated_names(name):
     params = RobotParams.get_params()[1]['hello-motor-arm']
     joint = PrismaticJoint.__new__(PrismaticJoint)
     joint.logger = MagicMock()
-    joint.motor = MagicMock(hw_valid=False, params=params)
-    joint.enable_guarded_mode = MagicMock()
-    joint.contact_sensitivity_pos = joint.contact_sensitivity_neg = None
+    joint.motor = MagicMock(hw_valid=False, params=params, status={'in_guarded_event': 0})
+    joint.guarded_contact = GuardedContact('arm', [joint.motor], {}, joint.logger)
     joint.set_guarded_contact_sensitivity(name)
     joint.motor.set_guarded_contact_sensitivity.assert_called_once_with(JOINT_NAMES[name], JOINT_NAMES[name])
 
     base = OmniBase.__new__(OmniBase)
     base.logger = MagicMock()
-    base.wheels = [MagicMock(hw_valid=False, params=params)]
-    base.contact_sensitivity_pos = base.contact_sensitivity_neg = None
+    base.wheels = [MagicMock(hw_valid=False, params=params, status={'in_guarded_event': 0})]
+    base.guarded_contact = GuardedContact('omnibase', base.wheels, {}, base.logger)
     base.set_guarded_contact_sensitivity(name)
     base.wheels[0].set_guarded_contact_sensitivity.assert_called_once_with(JOINT_NAMES[name], JOINT_NAMES[name])
 

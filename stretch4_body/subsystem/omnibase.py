@@ -2,7 +2,8 @@
 
 from stretch4_body.core.stepper import *
 from stretch4_body.core.device import Device
-from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
+from stretch4_body.core.guarded_contact_names import resolve_contact_strength
+from stretch4_body.core.guarded_contact import GuardedContact
 from stretch4_body.core.hello_utils import *
 
 import time
@@ -18,9 +19,13 @@ class OmniBase(Device):
         self.wheels=[Stepper(usb='/dev/hello-motor-omni-0', name='hello-motor-omni-0'),
                      Stepper(usb='/dev/hello-motor-omni-1', name='hello-motor-omni-1'),
                      Stepper(usb='/dev/hello-motor-omni-2', name='hello-motor-omni-2')]
+        # Guarded contact: the wheels' firmware (model_0). The enable_guarded_mode param may forbid turning it on.
+        self.guarded_contact = GuardedContact(self.name, self.wheels, self.params.get('guarded_contact'), self.logger,
+                                              can_enable=bool(self.params['enable_guarded_mode']))
         self.status: "OmnibaseStatus" = {'timestamp_pc': 0, 'x': 0, 'y': 0, 'theta': 0, 'x_vel': 0, 'y_vel': 0, 'theta_vel': 0,
                        'pose_time_s': 0, 'effort': (0, 0,0), 'wheel_0': self.wheels[0].status,
-                       'wheel_1': self.wheels[1].status,'wheel_2': self.wheels[2].status}
+                       'wheel_1': self.wheels[1].status,'wheel_2': self.wheels[2].status,
+                       'in_guarded_event': False, 'guarded_contact': self.guarded_contact.status}
         self.status_aux = {}
 
         self.thread_rate_hz = 5.0
@@ -35,9 +40,6 @@ class OmniBase(Device):
         self._init_odom = time.perf_counter()
         self.status['pose_time_s'] = None
         self.lsvl=None #Line sensor velocity limit. Set by Robot when possible.
-        self.contact_sensitivity_pos = 0.5
-        self.contact_sensitivity_neg = 0.5
-        self.guarded_mode_active=False
 
      
         self.curr_max_vel_xy_m = self.params['motion']['max']['vel_xy_m']
@@ -140,39 +142,69 @@ class OmniBase(Device):
 
 
     # ###########
+    # ########### Guarded contact
+    # See core/guarded_contact.py. Each wheel's own enable/disable_guarded_mode() reach its firmware (model_0) only.
+
+    @property
+    def guarded_mode_active(self):
+        return self.guarded_contact.enabled
+
+    @property
+    def contact_strength_pos(self):
+        """The firmware contact strength coefficient now in use, positive direction."""
+        return self.guarded_contact.coeff_pos
+
+    @contact_strength_pos.setter
+    def contact_strength_pos(self, value):
+        self.guarded_contact.coeff_pos = value
+
+    @property
+    def contact_strength_neg(self):
+        """The firmware contact strength coefficient now in use, negative direction."""
+        return self.guarded_contact.coeff_neg
+
+    @contact_strength_neg.setter
+    def contact_strength_neg(self, value):
+        self.guarded_contact.coeff_neg = value
+
+    # DEPRECATED names, kept for existing code
+    contact_sensitivity_pos = contact_strength_pos
+    contact_sensitivity_neg = contact_strength_neg
+
     def disable_guarded_mode(self):
-        for w in self.wheels:
-            w.disable_guarded_mode()
-        self.guarded_mode_active=False
+        """Turn guarded contact off. Same as disable_guarded_contact()."""
+        self.guarded_contact.disable()
 
     def enable_guarded_mode(self):
-        if self.params['enable_guarded_mode']:
-            for w in self.wheels:
-                w.enable_guarded_mode()
-            self.guarded_mode_active=True
-    
+        """Turn guarded contact back on, at the level it had, unless the enable_guarded_mode param forbids it."""
+        self.guarded_contact.enable()
+
+    def enable_guarded_contact(self, mode_name=None):
+        """Turn on guarded contact at a strength level ('low_strength', ...). None means medium_strength."""
+        return self.set_guarded_contact_sensitivity(mode_name)
+
+    def disable_guarded_contact(self):
+        """Turn off guarded contact."""
+        return self.set_guarded_contact_sensitivity('off')
+
+    def get_guarded_contact_modes(self):
+        """The names set_guarded_contact_sensitivity() takes."""
+        return self.guarded_contact.get_modes()
+
     def set_guarded_contact_sensitivity(self, mode_name=None):
+        """
+        Set the guarded contact strength level ('low_strength', 'medium_strength', 'high_strength'), which also
+        turns guarded contact on (unless the enable_guarded_mode param forbids it), or 'off' to turn it off.
+        None means medium_strength. The deprecated sensitivity names are still accepted.
+        Returns False if nothing was turned on: an unknown name, or turning on is forbidden.
+        """
         for w in self.wheels:
             if w.hw_valid and int(str(w.board_info['protocol_version'])[1:]) < 8:
                 raise NotImplementedError('This method not supported for firmware on protocol {0}.'.format(w.board_info['protocol_version']))
-        mode_name = resolve_guarded_contact_name(mode_name, self.logger)
-
-        if mode_name == 'off':
-            self.disable_guarded_mode()
-            return
-
-        for w in self.wheels:
-            w.enable_guarded_mode()
-
-        for w in self.wheels:
-            c_sens_p = self.contact_sensitivity_pos if w.params['guarded_contact'][mode_name]['coeff_sensitivity_pos'] is None else w.params['guarded_contact'][mode_name]['coeff_sensitivity_pos']
-            c_sens_n = self.contact_sensitivity_neg if w.params['guarded_contact'][mode_name]['coeff_sensitivity_neg'] is None else w.params['guarded_contact'][mode_name]['coeff_sensitivity_neg']
-            self.contact_sensitivity_pos = c_sens_p
-            self.contact_sensitivity_neg = c_sens_n
-            w.set_guarded_contact_sensitivity(c_sens_p, c_sens_n)
+        return self.guarded_contact.set_sensitivity(mode_name)
 
     def set_velocity(self, translational_velocity_x, translational_velocity_y, angular_velocity_z, a_m=None,
-                     a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None, stiffness=1.0):
+                     a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None, stiffness=1.0, contact_strength_pos=None, contact_strength_neg=None):
         """
         Velocity control of the base.
         translational_velocity_x: desired vel (m/s) along x-axis (forward axis)
@@ -180,9 +212,13 @@ class OmniBase(Device):
         angular_velocity_z: desired vel (rad/s) along z-axis (right-handed frame formed by x-y axes)
         a_m: acceleration for trapezoidal motion profile (m/s^2) in direction of translation
         a_r: acceleration for trapezoidal motion profile (rad/s^2) in direction of rotation
-        contact_sensitivity_pos: postive contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
-        contact_sensitivity_neg: negative contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
+        contact_strength_pos: guarded contact strength for this motion, positive direction (firmware coefficient,
+                              0.0 stops on the least force, 1.0 needs the most). None: the present level
+        contact_strength_neg: as contact_strength_pos, negative direction
+        contact_sensitivity_pos, contact_sensitivity_neg: DEPRECATED names for contact_strength_pos/neg (same values)
         """
+        contact_strength_pos, contact_strength_neg = resolve_contact_strength(
+            contact_strength_pos, contact_strength_neg, contact_sensitivity_pos, contact_sensitivity_neg, self.logger, 'omnibase.set_velocity')
 
         # motion limits
         translational_velocity_x = np.clip(translational_velocity_x, -self.curr_max_vel_xy_m,
@@ -222,91 +258,101 @@ class OmniBase(Device):
         u = self.base_vel_to_motor_vel([translational_velocity_x, translational_velocity_y, angular_velocity_z])
         aa = self.compute_motor_acceleration(u, a_m_wheel)
         
-        if contact_sensitivity_pos is None:
-            contact_sensitivity_pos = self.contact_sensitivity_pos
-        if contact_sensitivity_neg is None:
-            contact_sensitivity_neg = self.contact_sensitivity_neg
+        if contact_strength_pos is None:
+            contact_strength_pos = self.contact_strength_pos
+        if contact_strength_neg is None:
+            contact_strength_neg = self.contact_strength_neg
 
         # push commands to the steppers
         ctrl_mode = Stepper.MODE_VEL_TRAJ if self.params['use_vel_traj'] else Stepper.MODE_VEL_PID
         if int(str(self.wheels[0].board_info['protocol_version'])[1:]) < 8:
             self.wheels[0].set_command(mode=ctrl_mode, v_des=u[0], a_des=abs(aa[0]), stiffness=stiffness)
         else:
-            self.wheels[0].set_command(mode=ctrl_mode, v_des=u[0], a_des=abs(aa[0]), coeff_sensitivity_pos=contact_sensitivity_pos, coeff_sensitivity_neg=contact_sensitivity_neg, stiffness=stiffness)
+            self.wheels[0].set_command(mode=ctrl_mode, v_des=u[0], a_des=abs(aa[0]), coeff_sensitivity_pos=contact_strength_pos, coeff_sensitivity_neg=contact_strength_neg, stiffness=stiffness)
         if int(str(self.wheels[1].board_info['protocol_version'])[1:]) < 8:
             self.wheels[1].set_command(mode=ctrl_mode, v_des=u[1], a_des=abs(aa[1]), stiffness=stiffness)
         else:
-            self.wheels[1].set_command(mode=ctrl_mode, v_des=u[1], a_des=abs(aa[1]), coeff_sensitivity_pos=contact_sensitivity_pos, coeff_sensitivity_neg=contact_sensitivity_neg, stiffness=stiffness)
+            self.wheels[1].set_command(mode=ctrl_mode, v_des=u[1], a_des=abs(aa[1]), coeff_sensitivity_pos=contact_strength_pos, coeff_sensitivity_neg=contact_strength_neg, stiffness=stiffness)
         if int(str(self.wheels[2].board_info['protocol_version'])[1:]) < 8:
             self.wheels[2].set_command(mode=ctrl_mode, v_des=u[2], a_des=abs(aa[2]), stiffness=stiffness)
         else:
-            self.wheels[2].set_command(mode=ctrl_mode, v_des=u[2], a_des=abs(aa[2]), coeff_sensitivity_pos=contact_sensitivity_pos, coeff_sensitivity_neg=contact_sensitivity_neg, stiffness=stiffness)
+            self.wheels[2].set_command(mode=ctrl_mode, v_des=u[2], a_des=abs(aa[2]), coeff_sensitivity_pos=contact_strength_pos, coeff_sensitivity_neg=contact_strength_neg, stiffness=stiffness)
 
-    def translate_by(self,x_m,y_m,v_m=None,a_m=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def translate_by(self,x_m,y_m,v_m=None,a_m=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None, contact_strength_pos=None, contact_strength_neg=None):
         """
         Incremental translation of the base
         x_m, y_m: desired motion (m)
         v_m: velocity for trapezoidal motion profile (m/s) in direction of translation
         a_m: acceleration for trapezoidal motion profile (m/s^2) in direction of translation
         X is forward (direction of arm), Y is right
-        contact_sensitivity_pos: postive contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
-        contact_sensitivity_neg: negative contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
+        contact_strength_pos: guarded contact strength for this motion, positive direction (firmware coefficient,
+                              0.0 stops on the least force, 1.0 needs the most). None: the present level
+        contact_strength_neg: as contact_strength_pos, negative direction
+        contact_sensitivity_pos, contact_sensitivity_neg: DEPRECATED names for contact_strength_pos/neg (same values)
         """
-        self.move_by(x_m,y_m,0,v_m,a_m,0,0, contact_sensitivity_pos, contact_sensitivity_neg)
+        self.move_by(x_m,y_m,0,v_m,a_m,0,0, contact_sensitivity_pos=contact_sensitivity_pos, contact_sensitivity_neg=contact_sensitivity_neg,
+                     contact_strength_pos=contact_strength_pos, contact_strength_neg=contact_strength_neg)
     
-    def rotate_by(self,w_r,v_r=None,a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def rotate_by(self,w_r,v_r=None,a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None, contact_strength_pos=None, contact_strength_neg=None):
         """
         Incremental rotation of the base
         w_r: rotation (rad)
         v_r: rotational velocity max (v_r)
         a_r: rotational acceleration (rad/s^2)
-        contact_sensitivity_pos: postive contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
-        contact_sensitivity_neg: negative contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
+        contact_strength_pos: guarded contact strength for this motion, positive direction (firmware coefficient,
+                              0.0 stops on the least force, 1.0 needs the most). None: the present level
+        contact_strength_neg: as contact_strength_pos, negative direction
+        contact_sensitivity_pos, contact_sensitivity_neg: DEPRECATED names for contact_strength_pos/neg (same values)
         """ 
-        self.move_by(0,0,w_r,0,0,v_r,a_r, contact_sensitivity_pos, contact_sensitivity_neg)
+        self.move_by(0,0,w_r,0,0,v_r,a_r, contact_sensitivity_pos=contact_sensitivity_pos, contact_sensitivity_neg=contact_sensitivity_neg,
+                     contact_strength_pos=contact_strength_pos, contact_strength_neg=contact_strength_neg)
 
-    def wheel_move_to(self, wheel_name, x_rad, v_r=None, a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def wheel_move_to(self, wheel_name, x_rad, v_r=None, a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None, contact_strength_pos=None, contact_strength_neg=None):
         """
         Move a specific wheel to an absolute position.
         """
+        contact_strength_pos, contact_strength_neg = resolve_contact_strength(
+            contact_strength_pos, contact_strength_neg, contact_sensitivity_pos, contact_sensitivity_neg, self.logger, 'omnibase.wheel_move_to')
         wheel_idx = int(wheel_name.split('_')[-1])
         w = self.wheels[wheel_idx]
         v_r = abs(v_r) if v_r is not None else w.params['motion'].get('default', w.params['motion']).get('vel', 5.0)
         a_r = abs(a_r) if a_r is not None else w.params['motion'].get('default', w.params['motion']).get('accel', 5.0)
 
-        if contact_sensitivity_pos is None:
-            contact_sensitivity_pos = self.contact_sensitivity_pos
-        if contact_sensitivity_neg is None:
-            contact_sensitivity_neg = self.contact_sensitivity_neg
+        if contact_strength_pos is None:
+            contact_strength_pos = self.contact_strength_pos
+        if contact_strength_neg is None:
+            contact_strength_neg = self.contact_strength_neg
 
         ctrl_mode = Stepper.MODE_POS_TRAJ
         if int(str(w.board_info['protocol_version'])[1:]) < 8:
             w.set_command(mode=ctrl_mode, x_des=x_rad, v_des=abs(v_r), a_des=abs(a_r))
         else:
-            w.set_command(mode=ctrl_mode, x_des=x_rad, v_des=abs(v_r), a_des=abs(a_r), coeff_sensitivity_pos=contact_sensitivity_pos, coeff_sensitivity_neg=contact_sensitivity_neg)
+            w.set_command(mode=ctrl_mode, x_des=x_rad, v_des=abs(v_r), a_des=abs(a_r), coeff_sensitivity_pos=contact_strength_pos, coeff_sensitivity_neg=contact_strength_neg)
 
-    def wheel_move_by(self, wheel_name, x_rad, v_r=None, a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def wheel_move_by(self, wheel_name, x_rad, v_r=None, a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None, contact_strength_pos=None, contact_strength_neg=None):
         """
         Move a specific wheel by a relative amount.
         """
+        contact_strength_pos, contact_strength_neg = resolve_contact_strength(
+            contact_strength_pos, contact_strength_neg, contact_sensitivity_pos, contact_sensitivity_neg, self.logger, 'omnibase.wheel_move_by')
         wheel_idx = int(wheel_name.split('_')[-1])
         w = self.wheels[wheel_idx]
         v_r = abs(v_r) if v_r is not None else w.params['motion'].get('default', w.params['motion']).get('vel', 5.0)
         a_r = abs(a_r) if a_r is not None else w.params['motion'].get('default', w.params['motion']).get('accel', 5.0)
 
-        if contact_sensitivity_pos is None:
-            contact_sensitivity_pos = self.contact_sensitivity_pos
-        if contact_sensitivity_neg is None:
-            contact_sensitivity_neg = self.contact_sensitivity_neg
+        if contact_strength_pos is None:
+            contact_strength_pos = self.contact_strength_pos
+        if contact_strength_neg is None:
+            contact_strength_neg = self.contact_strength_neg
 
         ctrl_mode = Stepper.MODE_POS_TRAJ_INCR
         if int(str(w.board_info['protocol_version'])[1:]) < 8:
             w.set_command(mode=ctrl_mode, x_des=x_rad, v_des=abs(v_r), a_des=abs(a_r))
         else:
-            w.set_command(mode=ctrl_mode, x_des=x_rad, v_des=abs(v_r), a_des=abs(a_r), coeff_sensitivity_pos=contact_sensitivity_pos, coeff_sensitivity_neg=contact_sensitivity_neg)
+            w.set_command(mode=ctrl_mode, x_des=x_rad, v_des=abs(v_r), a_des=abs(a_r), coeff_sensitivity_pos=contact_strength_pos, coeff_sensitivity_neg=contact_strength_neg)
 
 
-    def move_by(self,x_m,y_m,w_r,v_m=None,a_m=None,v_r=None,a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def move_by(self,x_m,y_m,w_r,v_m=None,a_m=None,v_r=None,a_r=None, contact_sensitivity_pos=None, contact_sensitivity_neg=None, contact_strength_pos=None, contact_strength_neg=None):
         """
         Incremental motion of the base
         X is forward (direction of arm), Y is right
@@ -317,9 +363,13 @@ class OmniBase(Device):
         a_m: acceleration for trapezoidal motion profile (m/s^2) in direction of translation
         v_r: rotation velocity for trapezoidal motion profile (rad/s)
         a_r: acceleration for trapezoidal motion profile (rad/s^2) in direction of rotation
-        contact_sensitivity_pos: postive contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
-        contact_sensitivity_neg: negative contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
+        contact_strength_pos: guarded contact strength for this motion, positive direction (firmware coefficient,
+                              0.0 stops on the least force, 1.0 needs the most). None: the present level
+        contact_strength_neg: as contact_strength_pos, negative direction
+        contact_sensitivity_pos, contact_sensitivity_neg: DEPRECATED names for contact_strength_pos/neg (same values)
         """
+        contact_strength_pos, contact_strength_neg = resolve_contact_strength(
+            contact_strength_pos, contact_strength_neg, contact_sensitivity_pos, contact_sensitivity_neg, self.logger, 'omnibase.move_by')
         if (x_m != 0 or y_m !=0) and (w_r != 0):
             return # can't blend translational & rotational cmds, use set_velocity instead
 
@@ -369,24 +419,24 @@ class OmniBase(Device):
         aa = self.compute_motor_acceleration(uu, a_m_wheel)
         #aa = self.base_vel_to_motor_vel([a_x, a_y, 0])
 
-        if contact_sensitivity_pos is None:
-            contact_sensitivity_pos = self.contact_sensitivity_pos
-        if contact_sensitivity_neg is None:
-            contact_sensitivity_neg = self.contact_sensitivity_neg
+        if contact_strength_pos is None:
+            contact_strength_pos = self.contact_strength_pos
+        if contact_strength_neg is None:
+            contact_strength_neg = self.contact_strength_neg
 
 
         if int(str(self.wheels[0].board_info['protocol_version'])[1:]) < 8:
             self.wheels[0].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[0], v_des=abs(uu[0]), a_des=abs(aa[0]))
         else:
-            self.wheels[0].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[0], v_des=abs(uu[0]), a_des=abs(aa[0]), coeff_sensitivity_pos=contact_sensitivity_pos, coeff_sensitivity_neg=contact_sensitivity_neg)
+            self.wheels[0].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[0], v_des=abs(uu[0]), a_des=abs(aa[0]), coeff_sensitivity_pos=contact_strength_pos, coeff_sensitivity_neg=contact_strength_neg)
         if int(str(self.wheels[1].board_info['protocol_version'])[1:]) < 8:
             self.wheels[1].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[1], v_des=abs(uu[1]), a_des=abs(aa[1]))
         else:
-            self.wheels[1].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[1], v_des=abs(uu[1]), a_des=abs(aa[1]), coeff_sensitivity_pos=contact_sensitivity_pos, coeff_sensitivity_neg=contact_sensitivity_neg)            
+            self.wheels[1].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[1], v_des=abs(uu[1]), a_des=abs(aa[1]), coeff_sensitivity_pos=contact_strength_pos, coeff_sensitivity_neg=contact_strength_neg)            
         if int(str(self.wheels[2].board_info['protocol_version'])[1:]) < 8:
             self.wheels[2].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[2], v_des=abs(uu[2]), a_des=abs(aa[2]))
         else:
-            self.wheels[2].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[2], v_des=abs(uu[2]), a_des=abs(aa[2]), coeff_sensitivity_pos=contact_sensitivity_pos, coeff_sensitivity_neg=contact_sensitivity_neg)        
+            self.wheels[2].set_command(mode=Stepper.MODE_POS_TRAJ_INCR,x_des=xx[2], v_des=abs(uu[2]), a_des=abs(aa[2]), coeff_sensitivity_pos=contact_strength_pos, coeff_sensitivity_neg=contact_strength_neg)        
 
     def hard_stop(self):
         """Come to a stop as quickly as possible.
@@ -470,13 +520,18 @@ class OmniBase(Device):
             #     self.push_command()
         if success:
             self._update_odom(None)
+        self._update_guarded_status()
         return success
 
     def load_rpc_results(self, wait_on_result=True):
         success = True
         for w in self.wheels:
             success = success and w.load_rpc_results(wait_on_result)
+        self._update_guarded_status()
         return success
+
+    def _update_guarded_status(self):
+        self.status['in_guarded_event'] = self.guarded_contact.update_status()['in_guarded_event']
 
     def enable_rate_logging(self,max_samples=1000):
         for w in self.wheels:
@@ -633,6 +688,8 @@ class OmnibaseStatus(TypedDict):
     wheel_0: StepperStatus
     wheel_1: StepperStatus
     wheel_2: StepperStatus
+    in_guarded_event: bool  # A contact on any wheel
+    guarded_contact: dict  # See core/guarded_contact.GuardedContact.update_status
 
 
 if __name__ == "__main__":

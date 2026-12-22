@@ -75,6 +75,18 @@ class GuardedWristJoint(FeetechSMHello):
         self._update_guarded_status()
         return FeetechSMHello.quick_stop(self)
 
+    def enable_guarded_contact(self, sensitivity_name=None):
+        """Turn on guarded contact at a strength level ('low_strength', ...). None means medium_strength."""
+        self.set_guarded_contact_sensitivity(sensitivity_name)
+
+    def disable_guarded_contact(self):
+        """Turn off guarded contact. Clears any guarded event."""
+        self.set_guarded_contact_sensitivity('off')
+
+    def get_guarded_contact_modes(self):
+        """The names set_guarded_contact_sensitivity() takes. Empty if the joint has no guarded contact params."""
+        return self.guarded_contact.get_modes()
+
     def set_guarded_contact_sensitivity(self, sensitivity_name=None):
         """
         sensitivity_name: a '*_strength' entry in this joint's guarded_contact params, which also turns
