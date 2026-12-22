@@ -1529,6 +1529,7 @@ nominal_params={
         'sentry_joint_runaway',
         'sentry_limit_vel_on_pose',
         'sentry_omnibase_guarded_contact', 
+        'sentry_guarded_contact_model',
         'sentry_cpu_temp',
         'sentry_eye_animations',
         'sentry_tool_swap']},
@@ -1563,6 +1564,36 @@ nominal_params={
         'py_class_name': 'SentryOmniBaseGuardedContact',
         'required_subsystems': ['omnibase', 'power_periph'],
         'enabled': 1,
+    },
+    'sentry_guarded_contact_model': {
+        # Guarded contact on the prismatic joints from a calibrated model of the expected motor current.
+        # Uses the most recent model for each joint in the calibration_guarded_contact directory (made by REx_joint_sweep)
+        'py_module_name': 'stretch4_body.behavior.sentries.sentry_guarded_contact_model',
+        'py_class_name': 'SentryGuardedContactModel',
+        'required_subsystems': [],
+        'enabled': 0,
+        'joints': ['lift', 'arm'], # A joint with no model is not monitored
+        # Contact sensitivity, 0.0 to 1.0: one number for all joints (eg 0.2), or per joint (eg {lift: 0.2, arm: 0.5}). None means 0.5.
+        # Lower stops more easily upon contact.
+        # 0.0: just above the largest error normal motion produced in calibration (so should never trip without a contact)
+        # 1.0: sensitivity_span_N more contact force than that
+        'sensitivity': None,
+        'sensitivity_span_N': 20.0,
+        # Multiplier on the calibrated noise, to allow for variation not seen in calibration
+        'noise_margin': 1.25,
+        # Noise (A) to use with a model that has no noise calibration (models made before it was added)
+        'fallback_noise_A': 0.6,
+        # Control cycles (10ms) the contact force must be over the threshold to trigger a contact. The model's noise is calibrated for this value
+        'persistence_samples': 5,
+        # Loosen the threshold by this much per m/s of speed above the fastest motion the model was fit to
+        'overspeed_thresh_N_per_mps': 50.0,
+        # Drive calibration, used to convert current error to contact force. Calibrate with REx_joint_sweep --calibrate_force
+        # force_per_amp_N: motor force at the joint per amp with no losses (N/A)
+        # efficiency: fraction of motor force that reaches the joint when the motor drives the load (0-1]
+        # Nominal values: lift from its moving mass (URDF ~4.6kg + tool) over its gravity current (~1.9A).
+        # Arm scaled from the lift by drive ratio (0.11 vs 0.061 m per motor rev), assuming the same motor. Efficiency 1.0 is uncalibrated.
+        'drive': {'lift': {'force_per_amp_N': 25.0, 'efficiency': 1.0},
+                  'arm':  {'force_per_amp_N': 45.0, 'efficiency': 1.0}},
     },
     'sentry_joint_runaway': {
         'py_module_name': 'stretch4_body.behavior.sentries.sentry_joint_runaway',

@@ -5,23 +5,35 @@ import time
 import numpy as np
 from scipy.optimize import curve_fit
 import stretch4_body.core.hello_utils as hu
+import stretch4_body.core.guarded_contact_model as gcm
 hu.print_stretch_re_use()
 
 parser=argparse.ArgumentParser(description='Run sweeps to characterize friction and other disturbances ')
 
 group1 = parser.add_mutually_exclusive_group(required=True)
-group1.add_argument("--arm", help="Test trajectories on the arm joint", action="store_true")
-group1.add_argument("--lift", help="Test trajectories on the lift joint", action="store_true")
+group1.add_argument("--arm", help="Run a full-range sweep on the arm joint", action="store_true")
+group1.add_argument("--lift", help="Run a full-range sweep on the lift joint", action="store_true")
 group1.add_argument("--compare", help="Compare data for provided tags", nargs='+', type=str)
 group1.add_argument("--report", help="Generate a PDF report for the provided tag", action="store_true")
 group1.add_argument("--model_tags", help="Build a predictive current model for provided tags", nargs='+', type=str)
+group1.add_argument("--fit_model", help="Fit and compare current predictors on --model_sweep data for provided tags (held-out residuals)", nargs='+', type=str)
 
 parser.add_argument("--test_model", help="Load and test a predictive model directory name", type=str)
 parser.add_argument("--generate_model_data", help="Generate model data", action="store_true")
+parser.add_argument("--model_sweep", help="With --arm/--lift: log full-range sweeps at several speeds/accelerations, no live plot", action="store_true")
+parser.add_argument("--calibrate_force", help="With --arm/--lift: calibrate the drive for guarded contact by pushing into a force gauge (step by step instructions are shown). Needs a model from --fit_model", action="store_true")
+parser.add_argument("--calib_trials", help="Gauge trials per direction for --calibrate_force", type=int, default=3)
+parser.add_argument("--calib_thresh_A", help="Current error that ends each --calibrate_force trial (A)", type=float, default=0.4)
+parser.add_argument("--moving_mass_kg", help="Mass moved by the lift for --calibrate_force (URDF: lift carriage to wrist 4.56 kg + SG4 gripper 0.34 kg)", type=float, default=4.9)
+parser.add_argument("--jog_moves", help="Short jog moves at the end of --model_sweep, to calibrate the start-of-motion noise", type=int, default=60)
+parser.add_argument("--rate_hz", help="Logging rate for --model_sweep", type=float, default=100.0)
+parser.add_argument("--fit_signal", help="Current signal --fit_model fits: 'current' (firmware low pass filtered) or "
+                    "'current_unfiltered' (reconstructed controller command; no filter lag, but it carries a ~7 Hz "
+                    "controller oscillation that makes the noise allowance larger on the lift)",
+                    choices=['current', 'current_unfiltered'], default='current')
 parser.add_argument("--tag", help="Tag to prefix saved data run", type=str, default="default_sweep")
 
-parser.add_argument("--nsweep", help="Num sweeps per test", type=int, default=6)
-parser.add_argument("--select", help="Select which test to run from a command line menu", action="store_true")
+parser.add_argument("--ncycle", "--nsweep", dest="ncycle", help="Number of full cycles (up then down / extend then retract)", type=int, default=3)
 
 args=parser.parse_args()
 
@@ -31,8 +43,8 @@ if args.arm:
     arm = aa.Arm()
     if not arm.startup():
         exit(1)
-    xtop = arm.params['range_m'][1]#-.003
-    xbottom = arm.params['range_m'][0]+.00
+    xtop = arm.params['range_m'][1]
+    xbottom = arm.params['range_m'][0]+.003
     arm.set_soft_motion_limit_max(x=xtop)
     arm.set_soft_motion_limit_min(x=xbottom)
     arm.motor.disable_sync_mode()
@@ -59,7 +71,96 @@ if args.lift:
 
 
 
-def collect_data(test_name,device, x_start, x_end, v_des, a_des,n_sweep):
+STROKE_LOG_KEYS = ['ts', 'pos', 'vel', 'current', 'current_unfiltered', 'err', 'voltage', 'temperature', 'mg_moving', 'mg_accel', 'dir', 'sweep']
+
+def run_strokes(device, x_start, x_end, v_des, a_des, n_cycle, rate_hz=None, on_sample=None):
+    """
+    Run n_cycle full cycles: x_start -> x_end -> x_start, logging one sample per loop.
+    A stroke ends (and the joint reverses) only once the trajectory has finished and the
+    joint is within tol_m of the stroke end, so each stroke covers the full commanded range.
+    Each sample is tagged with its stroke index ('sweep') and direction ('dir', True = positive).
+    The motion command is sent once per stroke so the trajectory is not disturbed mid-stroke.
+    rate_hz: loop rate to hold (None = run as fast as the loop allows)
+    on_sample: optional callback(log) run after every sample (eg live plotting)
+    Returns a dict of per-sample lists, see STROKE_LOG_KEYS.
+    """
+    tol_m = 0.005  # How close to the stroke end counts as arrived
+    stall_timeout_s = 2.0  # Reverse anyway if motion has stopped short of the end this long
+    n_stroke = 2 * n_cycle
+    stroke = 0
+    dir_pos = True
+    target = x_end
+    ts_stalled = None
+    send_cmd = True
+    period = 1.0 / rate_hz if rate_hz else None
+
+    device.move_to(x_m=x_start)
+    device.push_command()
+    device.pull_status()
+    while abs(device.status['pos']-x_start) > tol_m:
+        device.pull_status()
+    time.sleep(0.5)
+
+    log = {k: [] for k in STROKE_LOG_KEYS}
+    ts_start = time.time()
+    t_next = ts_start
+
+    print(f'Cycle 1/{n_cycle}: positive stroke')
+    while stroke < n_stroke:
+        if send_cmd:
+            device.move_to(x_m=target, v_m=v_des, a_m=a_des)
+            device.push_command()
+            send_cmd = False
+
+        device.pull_status()
+        m = device.motor.status
+        log['ts'].append(time.time()-ts_start)
+        log['pos'].append(device.status['pos'])
+        log['vel'].append(device.status['vel'])
+        log['current'].append(m['current'])
+        log['current_unfiltered'].append(m['current_unfiltered'])
+        log['err'].append(m['err'])
+        log['voltage'].append(m['voltage'])
+        log['temperature'].append(m['temperature'])
+        log['mg_moving'].append(bool(m['is_mg_moving']))
+        log['mg_accel'].append(bool(m['is_mg_accelerating']))
+        log['dir'].append(dir_pos)
+        log['sweep'].append(stroke)
+
+        if on_sample is not None:
+            on_sample(log)
+
+        mg_done = not m['is_mg_moving']
+        at_target = abs(device.status['pos'] - target) < tol_m
+        stalled = False
+        if mg_done and not at_target:
+            if ts_stalled is None:
+                ts_stalled = time.time()
+            stalled = time.time() - ts_stalled > stall_timeout_s
+        else:
+            ts_stalled = None
+
+        if mg_done and (at_target or stalled):
+            if stalled:
+                print(f'Warning: stroke {stroke} stopped at {device.status["pos"]:.4f} m, short of target {target:.4f} m')
+            ts_stalled = None
+            stroke = stroke + 1
+            dir_pos = not dir_pos
+            target = x_end if dir_pos else x_start
+            send_cmd = True
+            if stroke < n_stroke:
+                print(f'Cycle {stroke // 2 + 1}/{n_cycle}: {"positive" if dir_pos else "negative"} stroke')
+
+        if period is not None:
+            t_next += period
+            dt = t_next - time.time()
+            if dt > 0:
+                time.sleep(dt)
+            else:
+                t_next = time.time()  # Running behind, do not try to catch up
+    return log
+
+def collect_data(test_name,device, x_start, x_end, v_des, a_des,n_cycle):
     import matplotlib
     matplotlib.use('TkAgg')
     import matplotlib.pyplot as plt
@@ -71,69 +172,24 @@ def collect_data(test_name,device, x_start, x_end, v_des, a_des,n_sweep):
     line, = ax.plot([], [], 'r-')
     plt.show(block=False)
 
-    cnt = 0
-    dir_pos = True
-
-    device.move_to(x_m=x_start)
-    device.push_command()
-    while abs(device.status['pos']-x_start) > 0.005:
-        device.pull_status()
-    print('Collecting data for ', test_name)
-    time.sleep(0.2)
-    pos = []
-    current = []
-    vel=[]
-    ts=[]
-    dir=[]
-    sweep=[]
-    ts_start=time.time()
-    
-    while cnt < n_sweep:
-        
-        device.pull_status()
-        current.append(device.status['motor']['current'])
-        pos.append(device.status['pos'])
-        vel.append(device.status['vel'])
-        dir.append(dir_pos)
-        ts.append(time.time()-ts_start)
-        sweep.append(cnt)
-
-        line.set_data(pos, current)
+    def update_plot(log):
+        line.set_data(log['pos'], log['current'])
         ax.relim()
         ax.autoscale_view()
         fig.canvas.draw()
         fig.canvas.flush_events()
 
-        if device.status['pos'] <= 1.05*x_start and not dir_pos:
-            dir_pos = True
-            cnt = cnt + 1
-            print('Starting pos sweep #', cnt)
-
-        if device.status['pos'] >= 0.95*x_end and dir_pos:
-            dir_pos = False
-            cnt = cnt + 1
-            print('Starting neg sweep #', cnt)
-        
-        if dir_pos:
-            device.move_to(x_m=x_end, v_m=v_des, a_m=a_des)
-
-        if not dir_pos: 
-            device.move_to(x_m=-x_start, v_m=v_des, a_m=a_des)
-
-        device.push_command()
-
-    device.move_to(x_m=x_start, v_m=v_des, a_m=a_des)
-    device.push_command()
+    print('Collecting data for ', test_name)
+    log = run_strokes(device, x_start, x_end, v_des, a_des, n_cycle, on_sample=update_plot)
     print('Finished collecting data for ', test_name)
-    import os
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     tmp_path = f"/tmp/{args.tag}_{test_name}_{timestamp}.png"
     fig.savefig(tmp_path)
     print(f"Saved plot to {tmp_path}")
-    
+
     plt.ioff()
     plt.show(block=False)
-    return ts,dir,sweep,current, pos, vel, tmp_path
+    return log['ts'],log['dir'],log['sweep'],log['current'], log['pos'], log['vel'], tmp_path
 
 def process_data(test_name, device_name, x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t=0.1):
     print('Processing data for ',test_name, 'and device',device_name)
@@ -926,101 +982,726 @@ def test_model(joint_name, model_tag):
     plt.show(block=True)
 
 # #################################################3
-def measure_arm_near_retraction():
-    test_name='measure_arm_near_retraction'
-    x_start=0.003
-    x_end=0.03
-    v_des=0.02
-    a_des=1.0
-    n_sweep=args.nsweep
-    pad_accel_t=0.1
-    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, arm, x_start, x_end, v_des, a_des, n_sweep)
-    processed_data=process_data(test_name, 'arm', x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
-    display_images=display_data(processed_data)
-    if display_images is None:
-        display_images = []
-    display_images.insert(0, tmp_path)
-    return processed_data, display_images
+# Motion profile for the full-range sweep, per joint
+FULL_RANGE_PROFILE = {
+    'arm':  {'v_des': 0.02, 'a_des': 1.0, 'pad_accel_t': 0.1},
+    'lift': {'v_des': 0.1,  'a_des': 0.5, 'pad_accel_t': 0.2},
+}
 
-def measure_arm_mid_range_small():
-    test_name='measure_arm_mid_range_small'
-    x_start=0.1
-    x_end=0.2
-    v_des=0.02
-    a_des=1.0
-    n_sweep=args.nsweep
-    pad_accel_t=0.15
-    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, arm, x_start, x_end, v_des, a_des, n_sweep)
-    processed_data=process_data(test_name, 'arm', x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
-    display_images=display_data(processed_data)
-    if display_images is None:
-        display_images = []
-    display_images.insert(0, tmp_path)
-    return processed_data, display_images
-
-def measure_arm_mid_range_large():
-    test_name='measure_arm_mid_range_large'
-    x_start=0.1
-    x_end=0.4
-    v_des=0.02
-    a_des=1.0
-    n_sweep=args.nsweep
-    pad_accel_t=0.15
-    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, arm, x_start, x_end, v_des, a_des, n_sweep)
-    processed_data=process_data(test_name, 'arm', x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
-    display_images=display_data(processed_data)
-    if display_images is None:
-        display_images = []
-    display_images.insert(0, tmp_path)
-    return processed_data, display_images
-
-def measure_arm_end_range_small():
-    test_name='measure_arm_end_range_small'
-    x_start=0.45
-    x_end=0.55
-    v_des=0.02
-    a_des=1.0
-    n_sweep=args.nsweep
-    pad_accel_t=0.1
-    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, arm, x_start, x_end, v_des, a_des, n_sweep)
-    processed_data=process_data(test_name, 'arm', x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
-    display_images=display_data(processed_data)
-    if display_images is None:
-        display_images = []
-    display_images.insert(0, tmp_path)
-    return processed_data, display_images
-
-def measure_full_range():
+def measure_full_range(device, joint_name):
     test_name='measure_full_range'
-    x_start=0.003
-    x_end=0.55
-    v_des=0.02
-    a_des=1.0
-    n_sweep=args.nsweep
-    pad_accel_t=0.1
-    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, arm, x_start, x_end, v_des, a_des, n_sweep)
-    processed_data=process_data(test_name, 'arm', x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
+    x_start = xbottom
+    x_end = xtop
+    v_des = FULL_RANGE_PROFILE[joint_name]['v_des']
+    a_des = FULL_RANGE_PROFILE[joint_name]['a_des']
+    pad_accel_t = FULL_RANGE_PROFILE[joint_name]['pad_accel_t']
+    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, device, x_start, x_end, v_des, a_des, args.ncycle)
+    processed_data=process_data(test_name, joint_name, x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
     display_images=display_data(processed_data)
     if display_images is None:
         display_images = []
     display_images.insert(0, tmp_path)
     return processed_data, display_images
 
-def measure_lift_full_range():
-    test_name='measure_full_range'
-    x_start = 0.005
-    x_end = lift.params['range_m'][1]-.005
-    v_des = 0.1
-    a_des = 0.5
-    n_sweep=args.nsweep
-    pad_accel_t=0.2
-    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, lift, x_start, x_end, v_des, a_des, n_sweep)
-    processed_data=process_data(test_name, 'lift', x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
-    display_images=display_data(processed_data)
-    if display_images is None:
-        display_images = []
-    display_images.insert(0, tmp_path)
-    return processed_data, display_images
+# (v_des m/s, a_des m/s^2) profiles for --model_sweep. Spread so velocity and acceleration terms are identifiable.
+MODEL_SWEEP_PROFILES = {
+    'arm':  [(0.05, 0.2), (0.1, 0.4), (0.2, 0.2), (0.3, 0.4)],
+    'lift': [(0.05, 0.2), (0.1, 0.5), (0.2, 0.3), (0.3, 0.5)],
+}
+
+# Jog phase of --model_sweep: short moves like teleoperation makes, to measure the current error at the start of motion.
+# Breakaway after a dwell and restarts after a guarded contact (safety mode) are not in the full-range strokes.
+JOG_PROFILES = ['slow', 'default', 'fast']  # From the joint's motion params
+JOG_LENGTHS_M = [0.005, 0.01, 0.02, 0.05, 0.1]
+JOG_DWELL_S = [0.1, 0.5, 1.0, 2.0]
+JOG_SAFETY_EVERY = 4  # Every Nth move starts from safety mode, as after a guarded contact
+JOG_LOG_KEYS = STROKE_LOG_KEYS + ['v_des', 'a_des']
+
+def run_jog(device, n_moves, rate_hz, seed=0):
+    """
+    Log n_moves short moves with random length, direction, speed profile and dwell, in the middle 70% of travel.
+    Every JOG_SAFETY_EVERY-th move starts after 1 s in safety mode. 'sweep' is the move index and 'dir' its direction.
+    """
+    rng = np.random.default_rng(seed)
+    span = xtop - xbottom
+    region = (xbottom + 0.15 * span, xtop - 0.15 * span)
+    log = {k: [] for k in JOG_LOG_KEYS}
+    period = 1.0 / rate_hz
+    ts_start = time.time()
+    t_next = [ts_start]
+    move = {'i': 0, 'dir': True, 'v': 0.0, 'a': 0.0}
+
+    def sample():
+        device.pull_status()
+        m = device.motor.status
+        log['ts'].append(time.time() - ts_start)
+        log['pos'].append(device.status['pos'])
+        log['vel'].append(device.status['vel'])
+        log['current'].append(m['current'])
+        log['current_unfiltered'].append(m['current_unfiltered'])
+        log['err'].append(m['err'])
+        log['voltage'].append(m['voltage'])
+        log['temperature'].append(m['temperature'])
+        log['mg_moving'].append(bool(m['is_mg_moving']))
+        log['mg_accel'].append(bool(m['is_mg_accelerating']))
+        log['dir'].append(move['dir'])
+        log['sweep'].append(move['i'])
+        log['v_des'].append(move['v'])
+        log['a_des'].append(move['a'])
+        t_next[0] += period
+        dt = t_next[0] - time.time()
+        if dt > 0:
+            time.sleep(dt)
+        else:
+            t_next[0] = time.time()
+
+    def run_move(x, v_m=None, a_m=None):
+        device.move_to(x, v_m=v_m, a_m=a_m)
+        device.push_command()
+        t0 = time.time()
+        while True:
+            sample()
+            if time.time() - t0 > 0.2 and not device.motor.status['is_mg_moving']:
+                break
+            if time.time() - t0 > 20.0:
+                break
+
+    move['dir'] = True
+    run_move(0.5 * (region[0] + region[1]))
+    for i in range(n_moves):
+        if i % JOG_SAFETY_EVERY == JOG_SAFETY_EVERY - 1:
+            device.motor.enable_safety()
+            device.push_command()
+            dwell = 1.0
+        else:
+            dwell = float(rng.choice(JOG_DWELL_S))
+        t0 = time.time()
+        while time.time() - t0 < dwell:
+            sample()
+        p = device.params['motion'][str(rng.choice(JOG_PROFILES))]
+        length = float(rng.choice(JOG_LENGTHS_M))
+        x = device.status['pos']
+        d = 1 if rng.random() < 0.5 else -1
+        if not region[0] <= x + d * length <= region[1]:
+            d = -d
+        move.update(i=i + 1, dir=d > 0, v=p['vel_m'], a=p['accel_m'])
+        run_move(x + d * length, p['vel_m'], p['accel_m'])
+        if (i + 1) % 10 == 0:
+            print(f'Jog move {i+1}/{n_moves}')
+    return log
+
+def model_sweep_path(joint_name, tag):
+    import os
+    return os.path.join(hu.get_fleet_path(), 'log', f'sweep_{joint_name}', tag, f"{tag}_model_sweep.json")
+
+def collect_model_sweep(device, joint_name):
+    """
+    Log full-range cycles at each MODEL_SWEEP_PROFILES entry at args.rate_hz, with no live plotting,
+    then args.jog_moves short jog moves (see run_jog).
+    Returns a dict with the settings and 'samples': per-sample lists (STROKE_LOG_KEYS plus
+    'profile', 'v_des', 'a_des'). Stroke index 'sweep' restarts at 0 for each profile.
+    Jog samples have profile -1, and 'sweep' is the jog move index.
+    """
+    profiles = MODEL_SWEEP_PROFILES[joint_name]
+    data = {'test_name': 'model_sweep', 'device_name': joint_name, 'x_start': xbottom, 'x_end': xtop,
+            'rate_hz': args.rate_hz, 'n_cycle': args.ncycle, 'test_time': time.time(),
+            'profiles': [{'v_des': v, 'a_des': a} for v, a in profiles],
+            'samples': {k: [] for k in STROKE_LOG_KEYS + ['profile', 'v_des', 'a_des']}}
+    for i, (v_des, a_des) in enumerate(profiles):
+        print(f'--- Profile {i+1}/{len(profiles)}: v={v_des} m/s, a={a_des} m/s^2 ---')
+        log = run_strokes(device, xbottom, xtop, v_des, a_des, args.ncycle, rate_hz=args.rate_hz)
+        n = len(log['ts'])
+        print(f'Logged {n} samples at {n/log["ts"][-1]:.1f} Hz (requested {args.rate_hz} Hz)')
+        for k in STROKE_LOG_KEYS:
+            data['samples'][k].extend(log[k])
+        data['samples']['profile'].extend([i]*n)
+        data['samples']['v_des'].extend([v_des]*n)
+        data['samples']['a_des'].extend([a_des]*n)
+    if args.jog_moves > 0:
+        print(f'--- Jog: {args.jog_moves} short moves with dwells and restarts from safety mode ---')
+        log = run_jog(device, args.jog_moves, args.rate_hz)
+        n = len(log['ts'])
+        for k in JOG_LOG_KEYS:
+            data['samples'][k].extend(log[k])
+        data['samples']['profile'].extend([-1] * n)
+        data['jog_moves'] = args.jog_moves
+    return data
+
+def save_model_sweep(data, joint_name):
+    import os, json
+    path = model_sweep_path(joint_name, args.tag)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        json.dump(data, f)
+    print(f"Saved model sweep data to {path}")
+
+def fit_model(tags, bin_m=0.01):
+    """
+    Fit current predictors to --model_sweep data and report residuals on held-out data
+    (the last cycle of every profile of every tag). Per direction of travel:
+      firmware-style : c0 + c1*a_des (constant over the stroke, like the firmware threshold)
+      poly3(pos)     : cubic in position only (what --model_tags fits)
+      base           : g + b*|v| + m*a_ref, a_ref from the commanded trapezoid
+      base+poly5(pos): base plus a degree 5 polynomial in position
+      base+table(pos): base plus a position lookup table (bin_m bins), fit jointly
+    and across both directions:
+      fstate+table   : blends the two direction models (g + b*|v| + table(pos), no acceleration term)
+                       by a friction state w in [0,1] that relaxes toward the direction of travel
+                       over a travelled distance friction_length_m. It covers reversals, starts,
+                       stops and holding, where the current depends on the last direction moved.
+    Saves the fstate+table model, with per-bin residual sigma, and a residual plot.
+
+    Noise: the jog moves are not used to fit the model. With the model's error over all the data, the largest
+    error sustained over the sentry's persistence window is found per direction and per distance since the motion
+    started (gcm.noise_envelope). It sets the sentry's threshold at sensitivity 0.0. It is checked first by building
+    it from the training cycles and the first 2/3 of the jog moves, and counting false trips at sensitivity 0.0 on
+    the held-out cycle and the last 1/3 of the jog moves. The saved noise uses all the data.
+
+    On request, also saves the model as a new guarded contact calibration, which
+    SentryGuardedContactModel of the Stretch Body Server loads at its next start.
+    """
+    import os, json
+    import matplotlib
+    matplotlib.use('TkAgg')
+    import matplotlib.pyplot as plt
+    from numpy.polynomial import Polynomial
+    from stretch4_body.core.robot_params import RobotParams
+    sentry_params = RobotParams.get_params()[1].get('sentry_guarded_contact_model', {})
+    persistence = sentry_params.get('persistence_samples', 5)
+    noise_margin = sentry_params.get('noise_margin', 1.25)
+    span_N = sentry_params.get('sensitivity_span_N', 20.0)
+
+    found_any = False
+    for joint_name in ['arm', 'lift']:
+        runs = []
+        for t in tags:
+            path = model_sweep_path(joint_name, t)
+            if os.path.exists(path):
+                with open(path, 'r') as f:
+                    runs.append(json.load(f))
+        if not runs:
+            continue
+        found_any = True
+
+        # Flatten all runs into arrays, with a unique id per stroke
+        keys = set.intersection(*[set(r['samples']) for r in runs])
+        S = {k: np.concatenate([np.array(r['samples'][k]) for r in runs]) for k in keys}
+        run_idx = np.concatenate([np.full(len(r['samples']['ts']), i) for i, r in enumerate(runs)])
+        # The sentry reads the same status field the model was fit on (model['current_signal'])
+        current_signal = args.fit_signal
+        if current_signal not in S:
+            print(f"{joint_name}: '{current_signal}' was not logged in every run of {tags}. Rerun --model_sweep to log it.")
+            return
+        print(f"{joint_name}: fitting on '{current_signal}'")
+        cur, pos, absv = S[current_signal], S['pos'], np.abs(S['vel'])
+        is_pos = S['dir'].astype(bool)
+        moving = S['mg_moving'].astype(bool)
+        cycle = S['sweep'] // 2
+        prof = S['profile'] >= 0  # Full-range strokes. Jog moves (profile -1) are only used for the noise
+        jog = ~prof
+        a_ref = np.zeros(len(cur))
+        holdout = np.zeros(len(cur), dtype=bool)
+        for ri in np.unique(run_idx):
+            for pi in np.unique(S['profile'][(run_idx == ri) & prof]):
+                in_prof = (run_idx == ri) & (S['profile'] == pi)
+                if cycle[in_prof].max() < 1:
+                    print(f"Need at least 2 cycles per profile to hold one out ({joint_name}, tag {tags[ri]}).")
+                    return
+                holdout |= in_prof & (cycle == cycle[in_prof].max())
+                # Commanded acceleration, rebuilt from the trapezoid timing of each stroke
+                for si in np.unique(S['sweep'][in_prof]):
+                    idx = np.where(in_prof & (S['sweep'] == si) & moving)[0]
+                    if len(idx) < 3:
+                        continue
+                    t = S['ts'][idx]
+                    a = S['a_des'][idx[0]]
+                    t_acc = min(S['v_des'][idx[0]] / a, (t[-1] - t[0]) / 2.0)
+                    sgn = 1.0 if is_pos[idx[0]] else -1.0
+                    a_ref[idx[t <= t[0] + t_acc]] = sgn * a
+                    a_ref[idx[t >= t[-1] - t_acc]] = -sgn * a
+        train = moving & ~holdout & prof
+        test = moving & holdout
+
+        edges = np.arange(pos[moving & prof].min(), pos[moving & prof].max() + bin_m, bin_m)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+
+        def bin_stat(x, y, fn, min_n=1):
+            which = np.digitize(x, edges) - 1
+            out = np.array([fn(y[which == i]) if np.sum(which == i) >= min_n else np.nan for i in range(len(centers))])
+            ok = ~np.isnan(out)
+            return np.interp(centers, centers[ok], out[ok])
+
+        def friction_state(length_m):
+            # w=1: friction fully opposing positive travel, w=0: negative travel.
+            # Every profile (and the jog) starts just after a negative move to x_start, so w starts at 0.
+            w = np.zeros(len(cur))
+            for ri in np.unique(run_idx):
+                for pi in np.unique(S['profile'][run_idx == ri]):
+                    idx = np.where((run_idx == ri) & (S['profile'] == pi))[0]
+                    fs = gcm.FrictionState(length_m, w=0.0)  # Same tracker as the Stretch Body Server runs
+                    for i in idx:
+                        w[i] = fs.step(pos[i])
+            return w
+
+        def fit_fstate(length_m):
+            w = friction_state(length_m)
+            A = np.c_[np.ones(len(cur)), absv]
+            dirs = {}
+            for d, d_name in [(True, 'pos'), (False, 'neg')]:
+                tr = ~holdout & moving & prof & ((w > 0.99) if d else (w < 0.01))  # Fit each direction where its friction is fully developed
+                table = np.zeros(len(centers))
+                for _ in range(10):
+                    coeff = np.linalg.lstsq(A[tr], cur[tr] - np.interp(pos[tr], centers, table), rcond=None)[0]
+                    table = bin_stat(pos[tr], cur[tr] - A[tr] @ coeff, np.mean)
+                    coeff[0] += table.mean()
+                    table -= table.mean()
+                dirs[d_name] = {'coeff': coeff, 'table': table, 'pred': A @ coeff + np.interp(pos, centers, table)}
+            p = dirs['neg']['pred'] + w * (dirs['pos']['pred'] - dirs['neg']['pred'])
+            return p, w, dirs
+
+        names = ['firmware-style', 'poly3(pos)', 'base', 'base+poly5(pos)', 'base+table(pos)', 'fstate+table']
+        pred = {n: np.zeros(len(cur)) for n in names}
+        model = {'joint_name': joint_name, 'model_type': gcm.FrictionStateTableModel.MODEL_TYPE, 'tags_used': tags,
+                 'current_signal': current_signal,
+                 'max_vel_fit_mps': float(S['v_des'][prof].max()), 'bin_centers_m': centers.tolist(), 'directions': {}}
+        for d, d_name in [(True, 'pos'), (False, 'neg')]:
+            tr = train & (is_pos == d)
+            al = is_pos == d
+            one = np.ones(len(cur))
+
+            A = np.c_[one, S['a_des']]
+            pred['firmware-style'][al] = (A @ np.linalg.lstsq(A[tr], cur[tr], rcond=None)[0])[al]
+
+            pred['poly3(pos)'][al] = Polynomial.fit(pos[tr], cur[tr], 3)(pos[al])
+
+            A = np.c_[one, absv, a_ref]
+            coeff = np.linalg.lstsq(A[tr], cur[tr], rcond=None)[0]
+            base = A @ coeff
+            pred['base'][al] = base[al]
+
+            r = cur - base
+            pred['base+poly5(pos)'][al] = base[al] + Polynomial.fit(pos[tr], r[tr], 5)(pos[al])
+
+            # Acceleration always happens at the stroke ends, so position features there get mistaken
+            # for inertia if the base is fit first. Fit base and table together by alternating.
+            table = np.zeros(len(centers))
+            for _ in range(20):
+                coeff = np.linalg.lstsq(A[tr], cur[tr] - np.interp(pos[tr], centers, table), rcond=None)[0]
+                table = bin_stat(pos[tr], cur[tr] - A[tr] @ coeff, np.mean)
+                coeff[0] += table.mean()  # Keep the table zero-mean, the constant belongs to the base
+                table -= table.mean()
+            base = A @ coeff
+            pred['base+table(pos)'][al] = base[al] + np.interp(pos[al], centers, table)
+            r_tr = cur[tr] - base[tr] - np.interp(pos[tr], centers, table)
+            sigma = bin_stat(pos[tr], r_tr, np.std, min_n=5)
+
+        # Friction state model: pick the friction length by training error over every sample, including reversals and holds
+        lengths = [0.0005, 0.00075, 0.001, 0.00125, 0.0015, 0.002, 0.0025, 0.003, 0.004, 0.006]
+        length_m = min(lengths, key=lambda L: np.mean((cur - fit_fstate(L)[0])[~holdout & prof]**2))
+        pred['fstate+table'], w, dirs = fit_fstate(length_m)
+        model['friction_length_m'] = length_m
+        model['friction_deadband_m'] = gcm.FrictionState(length_m).deadband_m
+        for d, d_name in [(True, 'pos'), (False, 'neg')]:
+            tr = ~holdout & prof & ((w > 0.5) == d)
+            sigma = bin_stat(pos[tr], (cur - pred['fstate+table'])[tr], np.std, min_n=5)
+            model['directions'][d_name] = {'coeff_const_A': dirs[d_name]['coeff'][0], 'coeff_vel_A_per_mps': dirs[d_name]['coeff'][1],
+                                           'table_A': dirs[d_name]['table'].tolist(), 'sigma_A': sigma.tolist()}
+
+        print(f"\n=== {joint_name}: held-out residuals (A), {int(test.sum())} test / {int(train.sum())} train samples ===")
+        print(f"Bus voltage during data: {S['voltage'].min():.2f} to {S['voltage'].max():.2f} V (too narrow a range to fit a voltage term)")
+        print(f"{'Model':<18} | {'Dir':<3} | {'Phase':<9} | {'RMS':>7} | {'99.9%':>7} | {'Max':>7}")
+        print('-' * 64)
+        metrics = []
+        for n in names:
+            for d, d_name in [(True, 'pos'), (False, 'neg')]:
+                for ph_name, ph in [('const vel', a_ref == 0), ('acc/dec', a_ref != 0)]:
+                    m = test & (is_pos == d) & ph
+                    if not m.any():
+                        continue
+                    e = np.abs(cur[m] - pred[n][m])
+                    row = {'model': n, 'dir': d_name, 'phase': ph_name, 'rms': float(np.sqrt(np.mean(e**2))),
+                           'p999': float(np.percentile(e, 99.9)), 'max': float(e.max())}
+                    metrics.append(row)
+                    print(f"{n:<18} | {d_name:<3} | {ph_name:<9} | {row['rms']:7.4f} | {row['p999']:7.4f} | {row['max']:7.4f}")
+            print('-' * 64)
+        e = np.abs(cur - pred['fstate+table'])[holdout]
+        print(f"fstate+table over every held-out sample, including holds: RMS {np.sqrt(np.mean(e**2)):.4f}, max {e.max():.4f}, friction length {length_m*1000:.2f} mm")
+        model['holdout_metrics'] = metrics
+
+        # ---- Noise: largest sustained error by distance since the start of a motion ----
+        residual = cur - pred['fstate+table']
+        travel_dir = np.where(w >= 0.5, 1, -1)
+        dist = np.zeros(len(cur))
+        sustained = np.full(len(cur), np.nan)
+        for ri in np.unique(run_idx):
+            for pi in np.unique(S['profile'][run_idx == ri]):
+                idx = np.where((run_idx == ri) & (S['profile'] == pi))[0]
+                dist[idx], ok = gcm.motion_tracks(pos[idx], moving[idx], persistence)
+                sustained[idx] = gcm.sustained_error(residual[idx], ok, persistence)
+        jog_move = np.where(jog, S['sweep'], -1)
+        n_jog = int(jog_move.max()) if jog.any() else 0
+        jog_train = jog & (jog_move <= int(2 * n_jog / 3))
+        noise_sel = (prof & ~holdout) | jog_train
+        val_sel = (prof & holdout) | (jog & ~jog_train)
+        noise_check = gcm.noise_envelope(np.where(noise_sel, sustained, np.nan), travel_dir, dist)
+
+        def count_false_trips(noise, sel):
+            # Trips at sensitivity 0.0: in amps the force conversion cancels. One trip at most per motion.
+            edges_n = np.array(gcm.NOISE_DIST_EDGES_M)
+            b = np.clip(np.searchsorted(edges_n, dist, side='right') - 1, 0, len(edges_n) - 1)
+            thr = noise_margin * np.where(travel_dir > 0, np.array(noise['pos'])[b], np.array(noise['neg'])[b])
+            trips, run, tripped = [], 0, False
+            for i in np.where(sel)[0]:
+                if not moving[i] or (i > 0 and not moving[i - 1]):
+                    run, tripped = 0, False
+                if moving[i] and abs(residual[i]) > thr[i]:
+                    run += 1
+                    if run == persistence and not tripped:
+                        trips.append(i)
+                        tripped = True
+                else:
+                    run = 0
+            return trips
+
+        n_motions = int(np.sum(val_sel & moving & ~np.r_[False, moving[:-1]]))
+        trips = count_false_trips(noise_check, val_sel)
+        print(f"\nNoise check: built from training cycles + jog moves 1-{int(2*n_jog/3)}, tested on the held-out cycle + "
+              f"jog moves {int(2*n_jog/3)+1}-{n_jog} ({n_motions} motions): {len(trips)} false trips at sensitivity 0.0 "
+              f"(noise margin {noise_margin})")
+        for i in trips[:10]:
+            print(f"  at {pos[i]:.3f} m, {dist[i]*1000:.1f} mm into a {'positive' if travel_dir[i] > 0 else 'negative'} motion, "
+                  f"error {residual[i]:+.2f} A{' (jog)' if jog[i] else ''}")
+        if not jog.any():
+            print("  This sweep has no jog moves, so starts after a dwell or a contact are not covered. "
+                  "Record a new sweep to include them.")
+        noise = gcm.noise_envelope(sustained, travel_dir, dist)
+        model['noise'] = dict(noise, dist_edges_m=list(gcm.NOISE_DIST_EDGES_M))
+        model['persistence_samples'] = persistence
+        model['noise_check'] = {'false_trips_at_sensitivity_0': len(trips), 'motions': n_motions, 'noise_margin': noise_margin}
+
+        # Thresholds this model gives the sentry, with the drive calibration in the robot params
+        drive = sentry_params.get('drive', {}).get(joint_name, {'force_per_amp_N': 1.0, 'efficiency': 1.0})
+        n_per_A = {}
+        for d, d_name in [(1, 'pos'), (-1, 'neg')]:
+            n_per_A[d] = gcm.contact_force_per_amp(model['directions'][d_name]['coeff_const_A'], d,
+                                                   drive['force_per_amp_N'], drive['efficiency'])
+        def threshold_A(d, sens, noise_A):
+            return noise_margin * noise_A + sens * span_N / n_per_A[d]
+        sensitivities = [(0.0, 'g', '-'), (0.5, 'orange', '--'), (1.0, 'r', ':')]
+        print(f"\nSentry thresholds with this model (drive {drive['force_per_amp_N']} N/A, efficiency {drive['efficiency']}, "
+              f"margin {noise_margin}, span {span_N} N):")
+        print(f"{'Sensitivity':<12} | {'Dir':<3} | {'At motion start':>22} | {'After 5 cm':>22}")
+        for sens, _, _ in sensitivities:
+            for d, d_name in [(1, 'pos'), (-1, 'neg')]:
+                a0, a1 = threshold_A(d, sens, noise[d_name][0]), threshold_A(d, sens, noise[d_name][-1])
+                print(f"{sens:<12} | {d_name:<3} | {a0:6.2f} A = {a0*n_per_A[d]:6.1f} N   | {a1:6.2f} A = {a1*n_per_A[d]:6.1f} N")
+
+        model_dir = os.path.join(hu.get_fleet_path(), 'log', f'sweep_{joint_name}', 'model', "_".join(tags))
+        os.makedirs(model_dir, exist_ok=True)
+        model_path = os.path.join(model_dir, f"{joint_name}_current_model.json")
+        with open(model_path, 'w') as f:
+            json.dump(model, f, indent=2)
+        print(f"Saved fstate+table model to {model_path}")
+
+        fig, axs = plt.subplots(2, 3, figsize=(19, 9))
+        fig.suptitle(f"Current predictors: {joint_name}, tags {', '.join(tags)}, fit on {current_signal}")
+        for row, (d, d_name) in enumerate([(True, 'pos'), (False, 'neg')]):
+            dn = 1 if d else -1
+            m = test & (is_pos == d)
+            for n, style in [('poly3(pos)', 'r.'), ('base+table(pos)', 'y.'), ('fstate+table', 'b.')]:
+                axs[row, 0].plot(pos[m], cur[m] - pred[n][m], style, markersize=2, label=n)
+            for sens, color, ls in sensitivities:
+                th = threshold_A(dn, sens, noise[d_name][-1])
+                axs[row, 0].axhline(th, color=color, linestyle=ls, linewidth=1.5,
+                                    label=f"Threshold, sensitivity {sens} ({th*n_per_A[dn]:.0f} N)")
+                axs[row, 0].axhline(-th, color=color, linestyle=ls, linewidth=1.5)
+            axs[row, 0].set_title(f"Held-out residual, dir={d_name} (thresholds after 5 cm of motion)")
+            axs[row, 0].set_ylabel("Measured - predicted (A)")
+
+            # Start of motion: sustained error against distance since the motion started
+            ax = axs[row, 2]
+            sel = (travel_dir == dn) & ~np.isnan(sustained)
+            x_mm = np.maximum(dist * 1000.0, 0.05)
+            ax.plot(x_mm[sel & prof], sustained[sel & prof], '.', color='b', markersize=2, alpha=0.4, label='Full-range strokes')
+            ax.plot(x_mm[sel & jog], sustained[sel & jog], '.', color='m', markersize=3, alpha=0.6, label='Jog moves')
+            e_mm = np.maximum(np.array(gcm.NOISE_DIST_EDGES_M) * 1000.0, 0.05)
+            x_step = np.r_[e_mm, 200.0]
+            ax.step(x_step, np.r_[noise[d_name], noise[d_name][-1]], where='post', color='k', linewidth=1.5, label='Noise (largest seen)')
+            for sens, color, ls in sensitivities:
+                th = [threshold_A(dn, sens, v) for v in noise[d_name]]
+                ax.step(x_step, np.r_[th, th[-1]], where='post', color=color, linestyle=ls, linewidth=1.5, label=f"Threshold, sensitivity {sens}")
+            ax.set_xscale('log')
+            ax.set_xlim(0.05, 200.0)
+            ax.set_title(f"Start of motion, dir={d_name}: error sustained {persistence} samples")
+            ax.set_xlabel("Distance since motion start (mm)")
+            ax.set_ylabel("|Measured - predicted| (A)")
+            ax.grid(True, which='both', alpha=0.4)
+            ax.legend(fontsize=8)
+            md = model['directions'][d_name]
+            table, sigma = np.array(md['table_A']), np.array(md['sigma_A'])
+            axs[row, 1].plot(centers, table, 'b-', label='Position table')
+            axs[row, 1].fill_between(centers, table - 3*sigma, table + 3*sigma, color='b', alpha=0.2, label='+/- 3 sigma')
+            axs[row, 1].set_title(f"Position table, dir={d_name}")
+            axs[row, 1].set_ylabel("Current offset (A)")
+            for ax in axs[row, :2]:
+                ax.set_xlabel("Position (m)")
+                ax.grid(True)
+                ax.legend(fontsize=8)
+        plt.tight_layout()
+        img_path = os.path.join(model_dir, f"{joint_name}_current_model.png")
+        fig.savefig(img_path)
+        print(f"Saved plot to {img_path}")
+        plt.show(block=True)
+
+        ans = input(f"Save as the {joint_name} guarded contact calibration for the Stretch Body Server (y/n)? ")
+        if ans.lower() == 'y':
+            print(f"Saved calibration to {gcm.save_model(model)}")
+            print("It is used by sentry_guarded_contact_model, if enabled, from the next start of the Stretch Body Server.")
+
+    if not found_any:
+        print("No model sweep data found for tags. Collect it with --arm/--lift --model_sweep --tag <tag>")
+
+def run_contact_trial(device, predictor, d, thresh_A, max_travel_m=0.15, v_des=0.02, a_des=0.1, backoff_m=0.01, rate_hz=100.0):
+    """
+    Move slowly in direction d (+1/-1) until the current error from the model shows a contact, then put the
+    joint in safety mode and return to the start.
+    Returns {'peak_residual_A': largest current error opposing the motion, 'predicted_A': prediction at the
+    trip, 'pos': trip position} or None if there was no contact within max_travel_m.
+    """
+    from stretch4_body.behavior.sentries.sentry_guarded_contact_model import GuardedContactMonitor
+    lo, hi = device.get_soft_motion_limits()
+
+    # Back off first so the friction state is known exactly when the trial starts
+    device.pull_status()
+    x_home = device.status['pos']  # Returned to after the trial, so every trial starts from the same place
+    x0 = min(hi, max(lo, x_home - d * backoff_m))
+    device.move_to(x0)
+    device.push_command()
+    time.sleep(0.2)
+    device.wait_while_is_moving(timeout=10.0)
+    device.pull_status()
+    predictor.reset(w=1.0 if d < 0 else 0.0)  # Last motion was in direction -d
+
+    # Unit drive so the monitor's 'force' is the current error in amps
+    monitor = GuardedContactMonitor(predictor, persistence_samples=5, drive={'force_per_amp_N': 1.0, 'efficiency': 1.0}, noise_margin=0.0)
+    target = min(hi, x0 + max_travel_m) if d > 0 else max(lo, x0 - max_travel_m)
+    device.move_to(target, v_m=v_des, a_m=a_des)
+    device.push_command()
+
+    from collections import deque
+    ts_start = time.time()
+    ts_trip = None
+    peak = 0.0
+    recent = deque(maxlen=int(0.2 * rate_hz))  # Current errors over the last 0.2 s, to find the peak around the trip
+    predicted_at_trip = None
+    pos_at_trip = None
+    period = 1.0 / rate_hz
+    t_next = ts_start
+    while True:
+        device.pull_status()
+        m = device.motor.status
+        moving = bool(m['is_mg_moving'])
+        current = m.get(predictor.current_signal, m['current'])  # Same signal the model was fit on
+        if monitor.step(device.status['pos'], device.status['vel'], current, thresh_A, moving and ts_trip is None):
+            device.motor.enable_safety()
+            device.push_command()
+            ts_trip = time.time()
+            predicted_at_trip = monitor.status['current_predicted']
+            pos_at_trip = device.status['pos']
+        # A contact opposes the motion: current error of sign d. Peak from 0.2 s before the trip to 0.3 s after.
+        recent.append(d * monitor.status['current_residual'])
+        if ts_trip is not None:
+            peak = max(peak, max(recent))
+        if ts_trip is None and not moving and time.time() - ts_start > 0.5:
+            break  # Reached the end of travel without a contact
+        if ts_trip is not None and time.time() - ts_trip > 0.3:
+            break  # Allow for the filtered current to peak after the trip
+        t_next += period
+        time.sleep(max(0.0, t_next - time.time()))
+
+    device.move_to(x_home)
+    device.push_command()
+    time.sleep(0.2)
+    device.wait_while_is_moving(timeout=15.0)
+    if ts_trip is None:
+        return None
+    return {'peak_residual_A': peak, 'predicted_A': predicted_at_trip, 'pos': pos_at_trip}
+
+CALIBRATE_FORCE_OVERVIEW = """
+==================== Guarded contact force calibration: {joint} ====================
+The {joint} is pushed slowly into a force gauge, {trials} times in each direction. After each push you
+type in the gauge's peak reading. This measures the contact force per amp of current error in each
+direction, so that the guarded contact sentry can use the same force threshold in both directions.
+
+You need:
+  - A push-pull force gauge with a peak (max) hold mode, reading in N, range at least 50 N, flat tip.
+  - A way to fix the gauge rigidly: a clamp or gauge stand on something that will not move.
+    A gauge held by hand gives inconsistent readings. If you must hand-hold it, brace your hand
+    against something rigid and keep it still.
+
+Before you start:
+  - Stop the Stretch Body Server (this tool talks to the motors directly).
+  - Use the same tool and arm extension as when the model sweep was recorded (normally arm retracted).
+  - Make sure the robot base cannot move and nothing else is near the {joint}.
+
+The gauge reading does not need to be accurate, only consistent: the efficiency comes from the ratio
+of the two directions, in which a gauge scale error cancels.
+"""
+
+CALIBRATE_FORCE_PLACEMENT = {
+    'lift': {
+        1: """Contact point: a rigid, flat spot on the TOP of the arm, close to the mast (not out at the wrist, where
+the arm flexes). Fix the gauge ABOVE that spot, pointing straight DOWN, with its axis vertical.
+The lift moving up presses the arm into the gauge tip.""",
+        -1: """Contact point: a rigid, flat spot on the UNDERSIDE of the arm, close to the mast. Fix the gauge BELOW
+that spot, pointing straight UP, with its axis vertical, eg clamped to a stand on the floor or the base.
+The lift moving down presses the arm onto the gauge tip.""",
+    },
+    'arm': {
+        1: """Contact point: a rigid, flat face at the END of the arm (the wrist end), facing outward. Fix the gauge in
+FRONT of that face, pointing back toward the mast, with its axis horizontal and along the arm.
+The arm extending presses into the gauge tip.""",
+        -1: """Contact point: a rigid, flat face of the end of the arm that faces the MAST (eg the back of the wrist
+mount). Fix the gauge between that face and the mast, pointing outward along the arm, with its axis
+horizontal. The arm retracting presses that face into the gauge tip. Keep the gauge clear of the mast and lift.""",
+    },
+}
+
+def move_to_start_position(device, joint_name):
+    """Let the user choose where the joint starts its trials from."""
+    lo, hi = device.get_soft_motion_limits()
+    while True:
+        device.pull_status()
+        x = device.status['pos']
+        ans = input(f"\nThe {joint_name} is at {x:.3f} m (range {lo:.3f} to {hi:.3f} m). Pick a start position with room to fit\n"
+                    f"the gauge. Enter a position in m to move there, or press Enter to stay here: ")
+        if ans.strip() == '':
+            return
+        try:
+            x_new = float(ans)
+        except ValueError:
+            print("Not a number.")
+            continue
+        if not lo <= x_new <= hi:
+            print(f"Out of range ({lo:.3f} to {hi:.3f} m).")
+            continue
+        device.move_to(x_new, v_m=0.1, a_m=0.2)
+        device.push_command()
+        time.sleep(0.2)
+        device.wait_while_is_moving(timeout=30.0)
+
+def calibrate_force(device, joint_name):
+    """
+    Calibrate the drive of a joint for SentryGuardedContactModel: the contact force per amp of current error
+    from the model, in each direction. See core/guarded_contact_model.contact_force_per_amp.
+
+    The joint is pushed into a force gauge several times in each direction. In each direction the gauge
+    force over the peak current error gives newtons per amp: force_per_amp*efficiency where the motor drives
+    the load, force_per_amp/efficiency where the load drives the motor (lift moving down).
+      efficiency comes from the ratio of the two directions, in which any scale error of the gauge cancels.
+      force_per_amp for the lift comes from gravity: the hold currents up and down and the moving mass,
+      independent of the gauge. The gauge's own estimate is printed to check the gauge scale against it.
+    """
+    predictor, path = gcm.load_latest_model(joint_name)
+    if predictor is None:
+        print(f"No guarded contact model for {joint_name}. Make one first with --model_sweep and --fit_model.")
+        return
+    print(f"Using model {path} (on {predictor.current_signal})")
+    device.set_guarded_contact_sensitivity('sensitivity_low')  # Firmware contact detection as a backstop
+    device.push_command()
+
+    words = {'lift': {1: 'up', -1: 'down'}, 'arm': {1: 'out', -1: 'in'}}[joint_name]
+    print(CALIBRATE_FORCE_OVERVIEW.format(joint=joint_name, trials=args.calib_trials))
+    input("Press Enter when ready...")
+
+    trials = {1: [], -1: []}
+    for d in (1, -1):
+        print(f"\n=== Part {1 if d > 0 else 2} of 2: {joint_name} moving {words[d]} into the gauge ===")
+        if d < 0:
+            input("Remove the gauge and any fixture from part 1, so nothing is in the way, then press Enter...")
+        print(CALIBRATE_FORCE_PLACEMENT[joint_name][d])
+        move_to_start_position(device, joint_name)
+        print(f"\nNow fix the gauge in place 2 to 10 cm {words[d]} from the contact point, as above, and set it to peak mode in N.")
+        print(f"Each trial: the {joint_name} backs off 1 cm, then moves {words[d]} at 2 cm/s (at most 15 cm) until it presses on the gauge,")
+        print(f"stops, and comes back here. Keep the gauge in the same place for all {args.calib_trials} trials.")
+        while len(trials[d]) < args.calib_trials:
+            input(f"\nTrial {len(trials[d])+1}/{args.calib_trials}: zero the gauge, keep hands clear, then press Enter...")
+            r = run_contact_trial(device, predictor, d, args.calib_thresh_A)
+            if r is None:
+                print(f"No contact within 15 cm. Move the gauge closer (2 to 10 cm {words[d]} from the contact point) and try again.")
+                continue
+            ans = input(f"Contact at {r['pos']:.3f} m, peak current error {r['peak_residual_A']:.2f} A.\n"
+                        f"Enter the gauge's peak force in N (blank to discard this trial): ")
+            if ans.strip() == '':
+                continue
+            try:
+                r['force_N'] = float(ans)
+            except ValueError:
+                print("Not a number. Trial discarded.")
+                continue
+            if r['force_N'] < 3.0:
+                print(f"Warning: {r['force_N']} N is near the bottom of most gauges' range. Consider --calib_thresh_A "
+                      f"{2 * args.calib_thresh_A:.1f} for larger forces.")
+            r['n_per_A'] = r['force_N'] / r['peak_residual_A']
+            trials[d].append(r)
+            print(f"  {r['n_per_A']:.1f} N/A")
+
+    print("\n=== Results ===")
+    n_per_A = {}
+    motoring = {}
+    for d in (1, -1):
+        v = np.array([r['n_per_A'] for r in trials[d]])
+        n_per_A[d] = float(np.mean(v))
+        motoring[d] = float(np.median([r['predicted_A'] for r in trials[d]])) * d > 0
+        print(f"Moving {words[d]:<4}: {n_per_A[d]:6.1f} N/A (spread {np.std(v)/np.mean(v)*100:.0f}%), "
+              f"motor {'drives the load' if motoring[d] else 'is driven by the load'}")
+
+    if motoring[1] != motoring[-1]:
+        r_m = n_per_A[1] if motoring[1] else n_per_A[-1]
+        r_g = n_per_A[-1] if motoring[1] else n_per_A[1]
+        efficiency = float(np.sqrt(r_m / r_g))
+        k_gauge = float(np.sqrt(r_m * r_g))
+    else:
+        # The motor drives the load both ways (eg the arm): efficiency can not be separated, and does not affect symmetry
+        efficiency = 1.0
+        k_gauge = float(np.mean(list(n_per_A.values())))
+    if efficiency > 1.0:
+        print(f"Measured efficiency {efficiency:.2f} is over 1, which is not physical. Limiting it to 1.0. "
+              f"Check the gauge readings and try more trials.")
+        efficiency = 1.0
+    print(f"Drive efficiency: {efficiency:.2f} (from the ratio of the two directions; independent of gauge scale)")
+    print(f"Force per amp from gauge: {k_gauge:.1f} N/A")
+
+    force_per_amp = k_gauge
+    if joint_name == 'lift':
+        dirs = predictor.model['directions']
+        i_up, i_down = dirs['pos']['coeff_const_A'], dirs['neg']['coeff_const_A']
+        weight = args.moving_mass_kg * 9.81
+        # Hold currents: up i_up = W/(k*eta) + c, down i_down = W*eta/k - c, for gravity W and constant friction c
+        k_gravity = weight * (efficiency + 1.0 / efficiency) / (i_up + i_down)
+        friction_A = i_up - weight / (k_gravity * efficiency)
+        print(f"Force per amp from gravity: {k_gravity:.1f} N/A (moving mass {args.moving_mass_kg} kg, hold currents "
+              f"{i_up:.2f} A up / {i_down:.2f} A down, leaving {friction_A:.2f} A of constant friction)")
+        if friction_A < 0:
+            print(f"Warning: negative constant friction is not physical. Efficiency must be at least "
+                  f"{np.sqrt(i_down / i_up):.2f} to match the hold currents. Check the gauge readings and try more trials.")
+        print(f"Gauge reads {k_gauge/k_gravity:.2f}x the gravity estimate. Using the gravity estimate.")
+        force_per_amp = k_gravity
+
+    sp = device.robot_params.get('sentry_guarded_contact_model', {})
+    span_N = sp.get('sensitivity_span_N', 20.0)
+    print(f"\nWith this calibration, each step of 0.1 in sensitivity adds {0.1*span_N:.0f} N, which is a current error of:")
+    for d in (1, -1):
+        npa = gcm.contact_force_per_amp(1.0 if motoring[d] else -1.0, 1, force_per_amp, efficiency)
+        print(f"  moving {words[d]:<4}: {0.1*span_N/npa:.2f} A  ({npa:.1f} N/A)")
+
+    ans = input(f"\nSave {joint_name} drive calibration (force_per_amp_N={force_per_amp:.1f}, efficiency={efficiency:.2f}) "
+                f"to stretch_configuration_params.yaml (y/n)? ")
+    if ans.lower() == 'y':
+        key = f'sentry_guarded_contact_model.drive.{joint_name}'
+        device.write_configuration_param_to_YAML(key + '.force_per_amp_N', round(force_per_amp, 2), force_creation=True)
+        device.write_configuration_param_to_YAML(key + '.efficiency', round(efficiency, 3), force_creation=True)
+        print("Saved. Used by sentry_guarded_contact_model from the next start of the Stretch Body Server.")
 
 def generate_model_data_arm():
     test_name='generate_model_data'
@@ -1028,9 +1709,8 @@ def generate_model_data_arm():
     x_end=0.55
     v_des=0.4
     a_des=0.6
-    n_sweep=args.nsweep
     pad_accel_t=0.1
-    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, arm, x_start, x_end, v_des, a_des, n_sweep)
+    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, arm, x_start, x_end, v_des, a_des, args.ncycle)
     processed_data=process_data(test_name, 'arm', x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
     display_images=display_data(processed_data)
     if display_images is None:
@@ -1040,13 +1720,12 @@ def generate_model_data_arm():
 
 def generate_model_data_lift():
     test_name='generate_model_data'
-    x_start = 0.05 * r.params['range_m'][1]
-    x_end = 0.9 * r.params['range_m'][1]
+    x_start = 0.05 * lift.params['range_m'][1]
+    x_end = 0.9 * lift.params['range_m'][1]
     v_des = 0.05
     a_des = 0.1
-    n_sweep=args.nsweep
     pad_accel_t=0.1
-    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, r, x_start, x_end, v_des, a_des, n_sweep)
+    ts,dir,sweep,current, pos, vel, tmp_path=collect_data(test_name, lift, x_start, x_end, v_des, a_des, args.ncycle)
     processed_data=process_data(test_name, 'lift', x_start, x_end, v_des, a_des, ts,dir,sweep,current, pos, vel,pad_accel_t)
     display_images=display_data(processed_data)
     if display_images is None:
@@ -1061,6 +1740,23 @@ elif args.report:
     generate_report(args.tag)
 elif args.model_tags:
     build_model(args.model_tags)
+elif args.fit_model:
+    fit_model(args.fit_model)
+elif args.calibrate_force:
+    joint_name = 'arm' if args.arm else 'lift'
+    device = arm if args.arm else lift
+    calibrate_force(device, joint_name)
+    device.stop()
+elif args.model_sweep:
+    joint_name = 'arm' if args.arm else 'lift'
+    device = arm if args.arm else lift
+    data = collect_model_sweep(device, joint_name)
+    device.stop()
+    device.push_command()
+    ans = input("Save data (y/n)? ")
+    if ans.lower() == 'y':
+        save_model_sweep(data, joint_name)
+        print(f"Fit a guarded contact model to it with: REx_joint_sweep --fit_model {args.tag}")
 elif args.test_model:
     if args.arm:
         test_model('arm', args.test_model)
@@ -1087,6 +1783,7 @@ elif args.generate_model_data:
                     generate_report(args.tag)
     elif args.lift:
         joint_name = 'lift'
+        device = lift
         results = []
         res = generate_model_data_lift()
         if res:
@@ -1102,91 +1799,17 @@ elif args.generate_model_data:
                     generate_report(args.tag)
     else:
         print("Please specify --arm or --lift when using --generate_model_data")
-elif args.arm:
-    joint_name = 'arm'
-    results = []
-    
-    tests = [
-        ('measure_arm_near_retraction', measure_arm_near_retraction),
-        ('measure_arm_mid_range_small', measure_arm_mid_range_small),
-        ('measure_arm_mid_range_large', measure_arm_mid_range_large),
-        ('measure_arm_end_range_small', measure_arm_end_range_small),
-        ('measure_full_range', measure_full_range),
-        ('generate_model_data', generate_model_data_arm)
-    ]
-    
-    tests_to_run = tests
-    
-    if args.select:
-        print("\nAvailable tests:")
-        for i, (name, _) in enumerate(tests):
-            print(f"{i}: {name}")
-        print("a: all")
-        
-        val = input("\nSelect test to run: ")
-        if val == 'a':
-            tests_to_run = tests
-        else:
-            try:
-                tests_to_run = [tests[int(val)]]
-            except (ValueError, IndexError):
-                print("Invalid selection. Exiting.")
-                tests_to_run = []
-                
-    for name, func in tests_to_run:
-        res = func()
-        if res:
-            results.append(res)
-    
-    arm.stop()
-    arm.push_command()
-    
-    if results:
-        ans = input("Save data (y/n)? ")
-        if ans.lower() == 'y':
-            for pd, imgs in results:
-                save_data(pd, imgs, joint_name)
-            if args.tag:
-                generate_report(args.tag)
+elif args.arm or args.lift:
+    joint_name = 'arm' if args.arm else 'lift'
+    device = arm if args.arm else lift
+    results = [measure_full_range(device, joint_name)]
 
-elif args.lift:
-    joint_name = 'lift'
-    results = []
-    
-    tests = [
-        ('measure_lift_full_range', measure_lift_full_range)
-    ]
-    
-    tests_to_run = tests
-    
-    if args.select:
-        print("\nAvailable tests:")
-        for i, (name, _) in enumerate(tests):
-            print(f"{i}: {name}")
-        print("a: all")
-        
-        val = input("\nSelect test to run: ")
-        if val == 'a':
-            tests_to_run = tests
-        else:
-            try:
-                tests_to_run = [tests[int(val)]]
-            except (ValueError, IndexError):
-                print("Invalid selection. Exiting.")
-                tests_to_run = []
-                
-    for name, func in tests_to_run:
-        res = func()
-        if res:
-            results.append(res)
-            
-    lift.stop()
-    lift.push_command()
-    
-    if results:
-        ans = input("Save data (y/n)? ")
-        if ans.lower() == 'y':
-            for pd, imgs in results:
-                save_data(pd, imgs, joint_name)
-            if args.tag:
-                generate_report(args.tag)
+    device.stop()
+    device.push_command()
+
+    ans = input("Save data (y/n)? ")
+    if ans.lower() == 'y':
+        for pd, imgs in results:
+            save_data(pd, imgs, joint_name)
+        if args.tag:
+            generate_report(args.tag)

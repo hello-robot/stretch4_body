@@ -69,6 +69,7 @@ class PrismaticJoint(Device):
         if success:
             Device.startup(self)
             self.__update_status()
+            self._sync_safety_feedforward()
             self.motor.set_motion_limits(self.translate_m_to_motor_rad(self.soft_motion_limits['current'][0]),
                                          self.translate_m_to_motor_rad(self.soft_motion_limits['current'][1]))
             if int(str(self.motor.board_info['protocol_version'])[1:]) >= 8:
@@ -100,7 +101,24 @@ class PrismaticJoint(Device):
         self.status['at_limit'] = self.get_at_limit(self.status['pos'])
 
     def push_command(self,blocking=True):
+        self._sync_safety_feedforward()
         return self.motor.push_command(blocking)
+
+    def get_i_feedforward(self):
+        """Feedforward current (A) sent with every motion command: the joint's own term plus the payload term."""
+        return self.i_feedforward+self.i_feedforward_payload
+
+    def _sync_safety_feedforward(self):
+        """
+        Keep the motor's safety-mode feedforward equal to the motion feedforward, so the current does not
+        step when the motor enters or leaves safety mode. Checked on every push, so a change to
+        i_feedforward or i_feedforward_payload (by method or by attribute) reaches the motor with the
+        next command. The value in the motor's flash is only the fallback when this class is not running.
+        """
+        ff=self.get_i_feedforward()
+        if abs(self.motor.gains['i_safety_feedforward']-ff)>1e-6:
+            self.motor.gains['i_safety_feedforward']=ff
+            self.motor.set_gains()
 
 
     def pretty_print(self):
@@ -258,7 +276,7 @@ class PrismaticJoint(Device):
             self._step_vel_braking(v_des=v_m,
                                 a_des=a_r,
                                 stiffness=stiffness,
-                                i_feedforward=self.i_feedforward+self.i_feedforward_payload,
+                                i_feedforward=self.get_i_feedforward(),
                                 contact_sensitivity_pos=contact_sensitivity_pos,
                                 contact_sensitivity_neg=contact_sensitivity_neg)
         else:
@@ -271,7 +289,7 @@ class PrismaticJoint(Device):
                                 v_des=v_r,
                                 a_des=a_r,
                                 stiffness=stiffness,
-                                i_feedforward=self.i_feedforward+self.i_feedforward_payload,
+                                i_feedforward=self.get_i_feedforward(),
                                 coeff_sensitivity_pos=contact_sensitivity_pos,
                                 coeff_sensitivity_neg=contact_sensitivity_neg)
             self._prev_set_vel_ts = time.time()
@@ -411,7 +429,7 @@ class PrismaticJoint(Device):
                                 v_des=v_r,
                                 a_des=a_r,
                                 stiffness=stiffness,
-                                i_feedforward=self.i_feedforward+self.i_feedforward_payload,
+                                i_feedforward=self.get_i_feedforward(),
                                 coeff_sensitivity_pos=contact_sensitivity_pos,
                                 coeff_sensitivity_neg=contact_sensitivity_neg)
 
@@ -484,7 +502,7 @@ class PrismaticJoint(Device):
                                 v_des=v_r,
                                 a_des=a_r,
                                 stiffness=stiffness,
-                                i_feedforward=self.i_feedforward+self.i_feedforward_payload,
+                                i_feedforward=self.get_i_feedforward(),
                                 coeff_sensitivity_pos=contact_sensitivity_pos,
                                 coeff_sensitivity_neg=contact_sensitivity_neg)
 

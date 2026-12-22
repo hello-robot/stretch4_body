@@ -12,6 +12,60 @@ import math
 import os
 
 # ######################## STEPPER #################################
+class EffortLPFInverter:
+    """
+    Recovers the controller's unfiltered current command from the filtered effort the
+    stepper reports.
+
+    The firmware filters its current command u once per control cycle (5 kHz) and reports
+    the filter output:  eff = a*eff + (1-a)*u,  a = exp(-2*pi*effort_LPF/5000).
+    Between two status samples taken dt apart the filter decays by alpha = a^(dt*5000)
+    = exp(-2*pi*effort_LPF*dt), so the average of u over that interval is exactly
+        u_avg = (eff_now - alpha*eff_prev) / (1 - alpha)
+    The average weights later cycles slightly more (for the lift at 100 Hz the weights only
+    fall from 1 to 0.88 across the 10 ms). It holds nothing from before the interval, so it has
+    no filter lag. It amplifies noise by about 1/(1-alpha): roughly 8x for the lift
+    (2 Hz filter) when sampled at 100 Hz.
+
+    Firmware timestamps (us, 32 bit) are used for dt, so jitter on the host side does not matter.
+    Status samples closer together than min_dt_s leave the output and the reference
+    sample unchanged, to avoid amplifying noise. A long gap (or a board reset) makes
+    alpha tiny, so the output falls back to the filtered value.
+    """
+    CONTROL_RATE_HZ = 5000.0
+    PI_FW = 3.14159  # The firmware uses this value of pi to compute a
+
+    def __init__(self, min_dt_s=0.005, max_dt_s=1.0):
+        self.min_dt_s = min_dt_s
+        self.max_dt_s = max_dt_s
+        self.reset()
+
+    def reset(self):
+        self.ts_prev_us = None
+        self.eff_prev = None
+        self.u = 0.0
+
+    def step(self, eff, ts_us, effort_LPF):
+        """eff: reported (filtered) effort, in any linear unit (e.g. A). ts_us: firmware timestamp (us).
+        Returns the reconstructed unfiltered effort, in the same unit."""
+        if self.ts_prev_us is None or effort_LPF is None or effort_LPF <= 0:
+            self.ts_prev_us, self.eff_prev, self.u = ts_us, eff, eff
+            return self.u
+        dt_us = ts_us - self.ts_prev_us
+        if dt_us < 0:  # 32 bit micros() rollover, or a board reset
+            dt_us += 0x100000000
+        dt = dt_us * 1e-6
+        if dt < self.min_dt_s:  # Repeated or very closely spaced status: hold
+            return self.u
+        if dt > self.max_dt_s:
+            self.u = eff
+        else:
+            alpha = math.exp(-2.0 * self.PI_FW * effort_LPF * dt)
+            self.u = (eff - alpha * self.eff_prev) / (1.0 - alpha)
+        self.ts_prev_us, self.eff_prev = ts_us, eff
+        return self.u
+
+
 class StepperDefn():
     RPC_SET_COMMAND = 1
     RPC_REPLY_COMMAND = 2
@@ -703,13 +757,14 @@ class StepperBase(StepperMotion, StepperCalibration, StepperTrace, StepperHelper
                                    default_backend=backend,
                                    qid=self.params['transport']['qid'])
         self._command = {'mode':0, 'x_des':0,'v_des':0,'a_des':0,'stiffness':1.0,'i_feedforward':0.0,'i_contact_pos':0,'i_contact_neg':0,'incr_trigger':0,'coeff_sensitivity_pos':0,'coeff_sensitivity_neg':0}
-        self.status: "StepperStatus" = {'mode': 0, 'effort_ticks': 0, 'effort_pct':0,'current':0,'pos': 0, 'vel': 0, 'err':0,'diag': 0,'timestamp': 0, 'debug':0,'guarded_event':0,
+        self.status: "StepperStatus" = {'mode': 0, 'effort_ticks': 0, 'effort_pct':0,'current':0,'current_unfiltered':0,'pos': 0, 'vel': 0, 'err':0,'diag': 0,'timestamp': 0, 'debug':0,'guarded_event':0,
                        'transport': self.transport.status,'pos_calibrated':0,'runstop_on':0,'near_pos_setpoint':0,'near_vel_setpoint':0,
                        'is_moving':0,'is_moving_filtered':0,'is_drv_fault':0,'is_mg_accelerating':0,'is_mg_moving':0,'calibration_rcvd': 0,'in_guarded_event':0,
                        'in_safety_event':0,'waiting_on_sync':0,'in_sync_mode':0,'trace_on':0,'ctrl_cycle_cnt':0,
                        'voltage':0, 'temperature':0, 'enable_guarded_mode':0}
 
         self.status_zero=self.status.copy()
+        self.current_inverter = EffortLPFInverter()
         self.board_info={'board_variant':None, 'firmware_version':None,'protocol_version':None,'hardware_id':0, 'stepper_type':0}
         self._dirty_command = False
         self._dirty_gains = False
@@ -726,6 +781,7 @@ class StepperBase(StepperMotion, StepperCalibration, StepperTrace, StepperHelper
     def startup(self):
         try:
             Device.startup(self)
+            self.current_inverter.reset()
             self.hw_valid = self.transport.startup()
             if self.hw_valid:
                 # Pull board info
@@ -996,7 +1052,12 @@ class StepperBase(StepperMotion, StepperCalibration, StepperTrace, StepperHelper
         unpack_to['vel'] = unpack_float_t(s[sidx:]);sidx+=4
         unpack_to['err'] = unpack_float_t(s[sidx:]);sidx += 4
         unpack_to['diag'] = unpack_uint32_t(s[sidx:]);sidx += 4
-        unpack_to['timestamp'] = self.timestamp.set(unpack_uint64_t(s[sidx:]));sidx += 8
+        ts_us = unpack_uint64_t(s[sidx:])
+        unpack_to['timestamp'] = self.timestamp.set(ts_us);sidx += 8
+        if unpack_to is self.status:
+            unpack_to['current_unfiltered'] = self.current_inverter.step(unpack_to['current'], ts_us, self.gains.get('effort_LPF'))
+        else: # Trace samples are not a continuous stream from this inverter's view
+            unpack_to['current_unfiltered'] = unpack_to['current']
         unpack_to['debug'] = unpack_float_t(s[sidx:]);sidx += 4
         unpack_to['guarded_event'] = unpack_uint32_t(s[sidx:]);sidx += 4
         foo = unpack_float_t(s[sidx:]);sidx += 4 #deprecated
@@ -1317,6 +1378,7 @@ class StepperStatus(TypedDict):
     effort_ticks: int
     effort_pct: float
     current: float
+    current_unfiltered: float
     pos: float
     vel: float
     err: float
