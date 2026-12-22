@@ -2,12 +2,13 @@
 What a stepper joint (lift, arm) does after one of its software guarded contact models (eg model_1) detects a contact.
 
 Response types (the joint's guarded_contact.response.type param):
-  float  Go limp at once (stiffness 0, see PrismaticJoint.enable_float). The joint is free to move: a person
-         pushing on it moves it, and any force stored in the contact pushes it back out.
-  stop   Back off to just before where the contact began, then hold there stiffly. Suits objects and surfaces.
-  yield  As stop. Then, if something keeps pushing on the held joint (its current rises yield_force_N above the
-         current it settled at, for yield_persist_s), go limp so it can be moved by hand. Once it has been still
-         for yield_idle_s, hold again where it was left, and watch for the next push.
+  float  Go limp at once (stiffness 0, see PrismaticJoint.enable_float).
+  stop   Stop where the joint is and hold there stiffly.
+  yield  Stop where the joint is, then after yield_delay_s relax the stiffness smoothly to 0 over yield_ramp_s,
+         ending limp. While stiffness is part way down the joint acts as a softening spring about where it stopped.
+
+To stop where it is, the joint first goes limp for release_s, so that the firmware's motion generator follows the
+joint instead of carrying on into the contact, then holds at the position it has then.
 
 The response runs until the joint is given a motion command (any change to its motor command other than the
 response's own; a zero velocity command does not count, see absorbs_stop), or until the runstop or the firmware
@@ -33,18 +34,10 @@ RESPONSE_TYPES = ('float', 'stop', 'yield')
 
 DEFAULT_PARAMS = {
     'type': 'stop',
-    'backoff_m': 0.002,         # Hold this far short of where the contact began, back along the motion (m)
-    'backoff_vel_m': 0.02,      # Speed (m/s) and acceleration (m/s^2) of the move back
-    'backoff_accel_m': 0.2,
-    'release_s': 0.02,          # Time limp before holding, so the firmware's motion generator starts from the joint
-    'settle_s': 0.3,            # yield: time held still before the holding current is taken as the baseline
-    'baseline_s': 0.1,          # yield: time the baseline current is averaged over
-    'yield_force_N': 15.0,      # yield: push (N, from the current over the baseline) that makes the joint go limp...
-    'yield_persist_s': 0.2,     # ...once it lasts this long
-    'yield_idle_s': 1.0,        # yield: once limp, hold again after the joint has been still this long...
-    'yield_idle_vel_m': 0.005,  # ...under this speed (m/s)
-    'current_signal': 'current',  # Motor status current used for the push measure
-    'latch_release_s': 0.5,     # 0 turns the latch off
+    'release_s': 0.02,       # Time limp before holding, so the firmware's motion generator stops with the joint
+    'yield_delay_s': 0.0,    # yield: time held at full stiffness before relaxing
+    'yield_ramp_s': 2.0,     # yield: time to relax from full stiffness to limp
+    'latch_release_s': 0.5,  # 0 turns the latch off
     'trace': 1,
     'trace_pre_s': 1.0,
     'trace_post_s': 2.0,
@@ -74,14 +67,15 @@ class ContactResponse:
             self.p['type'] = 'stop'
         self.clock = clock
         self.state = IDLE
+        self.t_state = 0.0
+        self.hold_target = None
         self.sent = None  # CMD_KEYS of the last command the response gave
         self.latch_dir = 0
         self.latch_ts = 0.0
         self.trace = ContactTrace(joint.name, self.p['trace_pre_s'], self.p['trace_post_s']) if self.p['trace'] else None
         self._firmware_event = False
-        self._reset_hold()
         self.status = {'type': self.p['type'], 'state': self.state, 'latched_dir': 0, 'hold_pos_m': None,
-                       'push_N': 0.0, 'contacts': 0, 'yields': 0}
+                       'stiffness': None, 'contacts': 0}
 
     @property
     def type(self):
@@ -110,21 +104,14 @@ class ContactResponse:
     def on_contact(self, info):
         """
         A software model detected a contact. info: {'pos': where the contact began (m), 'direction': the travel
-        direction into it (+1/-1), 'force_per_amp_N': to convert current to force}
+        direction into it (+1/-1), ...}, as ModelGuardedContact.contact_info gives it
         """
         now = self.clock()
-        d = 1 if info.get('direction', 0) >= 0 else -1
-        self.latch_dir, self.latch_ts = d, now
-        self.n_per_A = float(info.get('force_per_amp_N') or 1.0)
+        self.latch_dir, self.latch_ts = (1 if info.get('direction', 0) >= 0 else -1), now
         self.status['contacts'] += 1
         self.joint.enable_float()
         self._sent_now()
-        if self.p['type'] == 'float':
-            self._set_state(FLOATING)
-        else:
-            onset = info.get('pos', self.joint.status['pos'])
-            self.hold_target = self._clip(onset - d * self.p['backoff_m'])
-            self._set_state(RELEASING, now)
+        self._set_state(FLOATING if self.p['type'] == 'float' else RELEASING, now)
         if self.trace is not None:
             self.trace.trigger(dict(info, source='software', response=self.p['type']))
 
@@ -140,21 +127,26 @@ class ContactResponse:
         if self.state in ACTIVE and (ms['runstop_on'] or firmware_event):
             self._set_state(PASSIVE)  # The firmware has the joint in safety mode; a motion command takes it back
         elif self.state == RELEASING and now - self.t_state >= self.p['release_s']:
-            self._hold_at(self.hold_target, self.p['backoff_vel_m'], self.p['backoff_accel_m'])
-        elif self.state == HOLDING and self.p['type'] == 'yield':
-            self._watch_for_push(now, ms)
-        elif self.state == YIELDING:
-            if abs(j.status['vel']) < self.p['yield_idle_vel_m']:
-                if self.still_since is None:
-                    self.still_since = now
-                elif now - self.still_since >= self.p['yield_idle_s']:
-                    # Limp, the motion generator follows the joint, so this holds where it is without a jump
-                    self._hold_at(j.status['pos'], self.p['backoff_vel_m'], self.p['backoff_accel_m'])
+            # Limp, the motion generator has followed the joint: hold where it is, with no motion
+            self.hold_target = self._clip(j.status['pos'])
+            self._command_hold(1.0)
+            self.status['hold_pos_m'] = self.hold_target
+            self._set_state(HOLDING, now)
+        elif self.state == HOLDING and self.p['type'] == 'yield' and now - self.t_state >= self.p['yield_delay_s']:
+            self._set_state(YIELDING, now)
+        if self.state == YIELDING:
+            ramp = self.p['yield_ramp_s']
+            stiffness = 1.0 - (now - self.t_state) / ramp if ramp > 0 else 0.0
+            if stiffness > 0.0:
+                self._command_hold(stiffness)
             else:
-                self.still_since = None
+                j.enable_float()  # Limp, with the motion generator following the joint, as for float
+                self._sent_now()
+                self._set_state(FLOATING, now)
 
         self.status['state'] = self.state
         self.status['latched_dir'] = self.latch_dir
+        self.status['stiffness'] = j.motor._command.get('stiffness') if self.state != IDLE else None
         if self.trace is not None:
             self.trace.step(self._sample(now, ms))
 
@@ -189,21 +181,9 @@ class ContactResponse:
 
     # ---- internals -------------------------------------------------------------------------------------
 
-    def _reset_hold(self):
-        self.t_state = 0.0
-        self.hold_target = None
-        self.n_per_A = 1.0
-        self.moving = False
-        self.still_since = None
-        self.baseline = None
-        self.baseline_samples = []
-        self.over_since = None
-
     def _set_state(self, state, now=None):
         self.state = state
         self.t_state = self.clock() if now is None else now
-        if state in (IDLE, PASSIVE):
-            self.status['push_N'] = 0.0
         if state == IDLE:
             self.status['hold_pos_m'] = None
 
@@ -218,47 +198,14 @@ class ContactResponse:
         lo, hi = self.joint.get_soft_motion_limits()
         return min(max(x, lo), hi)
 
-    def _hold_at(self, x_m, v_m, a_m):
+    def _command_hold(self, stiffness):
+        """Hold at hold_target with this stiffness."""
         j = self.joint
         c = j.motor._command
-        x_m = self._clip(x_m)
-        j.motor.set_command(mode=Stepper.MODE_POS_TRAJ, x_des=j.translate_m_to_motor_rad(x_m),
-                            v_des=j.translate_m_to_motor_rad(v_m), a_des=j.translate_m_to_motor_rad(a_m),
-                            stiffness=1.0, i_feedforward=j.get_i_feedforward(),
+        j.motor.set_command(mode=Stepper.MODE_POS_TRAJ, x_des=j.translate_m_to_motor_rad(self.hold_target),
+                            v_des=j.vel_r, a_des=j.accel_r, stiffness=stiffness, i_feedforward=j.get_i_feedforward(),
                             coeff_sensitivity_pos=c.get('coeff_sensitivity_pos'), coeff_sensitivity_neg=c.get('coeff_sensitivity_neg'))
         self._sent_now()
-        self.hold_target = x_m
-        self.moving, self.still_since, self.baseline, self.baseline_samples, self.over_since = True, None, None, [], None
-        self.status['hold_pos_m'] = x_m
-        self._set_state(HOLDING)
-
-    def _watch_for_push(self, now, ms):
-        if self.moving:
-            if ms['is_mg_moving']:
-                return
-            self.moving, self.still_since = False, now
-        current = ms.get(self.p['current_signal'], ms['current'])
-        if self.baseline is None:
-            t = now - self.still_since
-            if t >= self.p['settle_s']:
-                self.baseline_samples.append(current)
-            if t >= self.p['settle_s'] + self.p['baseline_s'] and self.baseline_samples:
-                self.baseline = sum(self.baseline_samples) / len(self.baseline_samples)
-            return
-        push = (current - self.baseline) * self.n_per_A
-        self.status['push_N'] = push
-        if abs(push) <= self.p['yield_force_N']:
-            self.over_since = None
-        elif self.over_since is None:
-            self.over_since = now
-        elif now - self.over_since >= self.p['yield_persist_s']:
-            self.joint.enable_float()
-            self._sent_now()
-            self.still_since = None
-            self.status['yields'] += 1
-            self.joint.logger.info(f"{self.joint.name.capitalize()}: pushed while holding after a guarded contact "
-                                   f"({push:.0f} N). Going limp until it is still for {self.p['yield_idle_s']} s")
-            self._set_state(YIELDING, now)
 
     def _sample(self, now, ms):
         j, c = self.joint, self.joint.motor._command
@@ -266,7 +213,7 @@ class ContactResponse:
              'current_unfiltered': ms.get('current_unfiltered'), 'current_feedback': ms.get('current_feedback'),
              'mode': ms.get('mode'), 'cmd_mode': c.get('mode'), 'cmd_stiffness': c.get('stiffness'),
              'is_mg_moving': bool(ms.get('is_mg_moving')), 'model_0_event': bool(ms.get('in_guarded_event')),
-             'state': self.state, 'push_N': self.status['push_N']}
+             'state': self.state}
         gc = j.guarded_contact
         for name in gc.software:
             m = gc.status.get(name, {})
@@ -351,7 +298,7 @@ def plot_traces(paths):
         t0 = S[ev[0]['sample']]['t'] if ev and ev[0]['sample'] < len(S) else S[0]['t']
         t = [s['t'] - t0 for s in S]
         col = lambda k: [s.get(k) if s.get(k) is not None else float('nan') for s in S]
-        fig, ax = plt.subplots(4, 1, sharex=True, figsize=(11, 9))
+        fig, ax = plt.subplots(5, 1, sharex=True, figsize=(11, 10.5))
         fig.canvas.manager.set_window_title(os.path.basename(path))
         ax[0].plot(t, [p * 1000 for p in col('pos')], label='position')
         ax[0].set_ylabel('Position (mm)')
@@ -364,9 +311,11 @@ def plot_traces(paths):
         ax[3].plot(t, col('force_N'), label='model_1 force estimate')
         ax[3].plot(t, col('threshold_N'), 'k:', label='threshold')
         ax[3].plot(t, [-x for x in col('threshold_N')], 'k:')
-        ax[3].plot(t, col('push_N'), label='push while held')
         ax[3].set_ylabel('Force (N)')
-        ax[3].set_xlabel('Time from contact (s)')
+        ax[4].plot(t, col('cmd_stiffness'), drawstyle='steps-post')
+        ax[4].set_ylim(-0.05, 1.05)
+        ax[4].set_ylabel('Commanded stiffness')
+        ax[4].set_xlabel('Time from contact (s)')
         # Shade the response states
         i0 = 0
         for i in range(1, len(S) + 1):
@@ -383,7 +332,7 @@ def plot_traces(paths):
                 ax[0].annotate(e.get('source', ''), (t[e['sample']], ax[0].get_ylim()[1]), fontsize=8, va='top')
         handles = [matplotlib.patches.Patch(color=c, alpha=0.3, label=s) for s, c in state_colors.items()]
         ax[0].legend(handles=handles, loc='upper right', fontsize=8, ncol=5)
-        for a in ax[2:]:
+        for a in ax[2:4]:
             a.legend(loc='upper left', fontsize=8)
         for a in ax:
             a.grid(True)

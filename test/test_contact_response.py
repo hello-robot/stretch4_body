@@ -59,6 +59,8 @@ def lift():
     gc.software['model_1'] = FakeModel()
     gc.set_sensitivity('medium_strength')
     gc.set_software_running(True)
+    j.contact_response.p = dict(cr.DEFAULT_PARAMS)  # Not the robot's user params
+    j.contact_response.set_type('stop')
     j.contact_response.clock = Clock()
     j.contact_response.trace = None  # The trace test turns it on, writing to a temporary folder
     j.status['pos'], j.status['vel'] = 0.4012, -0.01  # Lowering, a little past where the contact began
@@ -85,19 +87,19 @@ def x_des_m(j):
     return j.motor_rad_to_translate_m(j.motor._command['x_des'])
 
 
-def test_stop_backs_off_to_where_the_contact_began_and_holds(lift):
+def test_stop_holds_where_the_joint_is(lift):
     r = lift.contact_response
     assert r.type == 'stop'
     trip(lift)
     assert r.state == 'releasing' and lift.status['in_guarded_event']
     assert lift.motor._command['mode'] == Stepper.MODE_SAFETY  # Offline enable_float falls back to safety
+    lift.status['pos'] = 0.4010  # Where the joint is once limp
     run(lift, 0.03)
     c = lift.motor._command
     assert r.state == 'holding' and c['mode'] == Stepper.MODE_POS_TRAJ and c['stiffness'] == 1.0
-    assert x_des_m(lift) == pytest.approx(0.40 + 0.002)  # Short of the onset, back along the downward motion
-    assert lift.motor_rad_to_translate_m(c['v_des']) == pytest.approx(0.02)
-    run(lift, 2.0)
-    assert r.state == 'holding' and lift.status['in_guarded_event']  # Holds until told otherwise
+    assert x_des_m(lift) == pytest.approx(0.4010)  # No move: not back to where the contact began (0.40)
+    run(lift, 3.0)
+    assert r.state == 'holding' and lift.motor._command['stiffness'] == 1.0 and lift.status['in_guarded_event']
 
 
 def test_float_goes_limp_and_stays(lift):
@@ -144,7 +146,8 @@ def test_teleop_zero_velocity_while_idle_leaves_the_response_running(lift):
         r.clock.t += 0.01
         lift.set_velocity(0, req_calibration=False)
         lift.step_software_guarded_contact()
-    assert r.state == 'holding' and r.latch_dir == 0 and lift.motor._command['mode'] == Stepper.MODE_POS_TRAJ
+    assert r.state == 'yielding' and r.latch_dir == 0 and lift.motor._command['mode'] == Stepper.MODE_POS_TRAJ
+    assert lift.motor._command['stiffness'] < 1.0  # Still relaxing
     lift.set_velocity(0.05, req_calibration=False)  # A real command takes over
     lift.step_software_guarded_contact()
     assert r.state == 'idle'
@@ -165,34 +168,26 @@ def test_the_latch_lets_the_joint_move_away_or_stop(lift):
     assert lift._contact_latch_allows(-1, 'test')
 
 
-def test_yield_goes_limp_when_pushed_and_holds_again_when_left(lift):
-    r, ms = lift.contact_response, lift.motor.status
+def test_yield_stops_where_it_is_then_relaxes_to_limp(lift):
+    r = lift.contact_response
     lift.set_contact_response('yield')
+    r.p['yield_delay_s'], r.p['yield_ramp_s'] = 0.5, 2.0
     trip(lift)
     run(lift, 0.03)
-    assert r.state == 'holding'
-    ms['is_mg_moving'] = 1
-    run(lift, 0.2)  # Backing off
-    ms['is_mg_moving'] = 0
-    run(lift, 0.5)  # Settles, and the baseline is taken
-    assert r.baseline == pytest.approx(1.0)
-    ms['current'] = 1.4  # 10 N push at 25 N/A: under yield_force_N
-    run(lift, 1.0)
-    assert r.state == 'holding'
-    ms['current'] = 1.0 + 20.0 / 25.0  # 20 N
-    run(lift, 0.1)
-    assert r.state == 'holding'  # Not for yield_persist_s yet
-    run(lift, 0.15)
-    assert r.state == 'yielding' and r.status['yields'] == 1 and lift.motor._command['mode'] == Stepper.MODE_SAFETY
-    lift.status['vel'] = 0.05  # Being moved by hand
-    run(lift, 2.0, each=lambda: lift.status.__setitem__('pos', lift.status['pos'] + 0.0005))
+    assert r.state == 'holding' and x_des_m(lift) == pytest.approx(0.4012)
+    run(lift, 0.4)
+    assert r.state == 'holding' and lift.motor._command['stiffness'] == 1.0  # Held for yield_delay_s
+    run(lift, 0.2)
     assert r.state == 'yielding'
-    lift.status['vel'] = 0.0
+    stiffness = []
+    run(lift, 1.6, each=lambda: stiffness.append(lift.motor._command['stiffness']))
+    assert r.state == 'yielding' and all(a >= b for a, b in zip(stiffness, stiffness[1:]))  # Down smoothly
+    assert lift.motor._command['stiffness'] == pytest.approx(1.0 - 1.7 / 2.0, abs=0.02)
+    assert lift.motor._command['mode'] == Stepper.MODE_POS_TRAJ and x_des_m(lift) == pytest.approx(0.4012)
     run(lift, 0.5)
-    assert r.state == 'yielding'
-    run(lift, 0.6)
-    assert r.state == 'holding' and x_des_m(lift) == pytest.approx(lift.status['pos'])  # Holds where it was left
-    assert lift.motor._command['stiffness'] == 1.0
+    assert r.state == 'floating' and lift.motor._command['mode'] == Stepper.MODE_SAFETY  # Limp (offline: safety)
+    run(lift, 1.0)
+    assert r.state == 'floating' and lift.status['in_guarded_event']  # Stays limp until the next command
 
 
 def test_runstop_or_a_firmware_contact_leaves_the_joint_to_the_firmware(lift):

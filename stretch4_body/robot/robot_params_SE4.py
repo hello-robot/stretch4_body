@@ -1041,21 +1041,13 @@ nominal_params={
             # 'model_1': the calibrated current model, from REx_joint_sweep --arm --model_sweep / --fit_model
             'models': ['model_0'],
             # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
-            #   type: 'float' (go limp), 'stop' (back off to where the contact began and hold),
-            #         'yield' (as stop, then go limp if pushed on, and hold again once left still)
+            #   type: 'float' (go limp), 'stop' (stop where it is and hold),
+            #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
             'response': {
                 'type': 'stop',
-                'backoff_m': 0.002,  # Hold this far short of where the contact began (m)
-                'backoff_vel_m': 0.02,  # Speed (m/s) and acceleration (m/s^2) of the move back
-                'backoff_accel_m': 0.2,
-                'release_s': 0.02,  # Time limp before holding, so the firmware motion generator restarts from the joint
-                'settle_s': 0.3,  # yield: time held still before the holding current is taken as the baseline
-                'baseline_s': 0.1,  # yield: time the baseline current is averaged over
-                'yield_force_N': 15.0,  # yield: a push this far over the baseline (N)...
-                'yield_persist_s': 0.2,  # ...for this long makes the joint go limp
-                'yield_idle_s': 1.0,  # yield: hold again once the joint has been still this long...
-                'yield_idle_vel_m': 0.005,  # ...under this speed (m/s)
-                'current_signal': 'current',  # Motor status current for the push measure
+                'release_s': 0.02,  # Time limp before holding, so the firmware motion generator stops with the joint
+                'yield_delay_s': 0.0,  # yield: time held at full stiffness before relaxing
+                'yield_ramp_s': 2.0,  # yield: time to relax from full stiffness to limp
                 # After a contact, commands that drive further into it are refused until they stop arriving for this
                 # long (s), or the joint is stopped or reversed. 0: off
                 'latch_release_s': 0.5,
@@ -1469,21 +1461,13 @@ nominal_params={
             # 'model_1': the calibrated current model, from REx_joint_sweep --lift --model_sweep / --fit_model
             'models': ['model_0'],
             # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
-            #   type: 'float' (go limp), 'stop' (back off to where the contact began and hold),
-            #         'yield' (as stop, then go limp if pushed on, and hold again once left still)
+            #   type: 'float' (go limp), 'stop' (stop where it is and hold),
+            #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
             'response': {
                 'type': 'stop',
-                'backoff_m': 0.002,  # Hold this far short of where the contact began (m)
-                'backoff_vel_m': 0.02,  # Speed (m/s) and acceleration (m/s^2) of the move back
-                'backoff_accel_m': 0.2,
-                'release_s': 0.02,  # Time limp before holding, so the firmware motion generator restarts from the joint
-                'settle_s': 0.3,  # yield: time held still before the holding current is taken as the baseline
-                'baseline_s': 0.1,  # yield: time the baseline current is averaged over
-                'yield_force_N': 15.0,  # yield: a push this far over the baseline (N)...
-                'yield_persist_s': 0.2,  # ...for this long makes the joint go limp
-                'yield_idle_s': 1.0,  # yield: hold again once the joint has been still this long...
-                'yield_idle_vel_m': 0.005,  # ...under this speed (m/s)
-                'current_signal': 'current',  # Motor status current for the push measure
+                'release_s': 0.02,  # Time limp before holding, so the firmware motion generator stops with the joint
+                'yield_delay_s': 0.0,  # yield: time held at full stiffness before relaxing
+                'yield_ramp_s': 2.0,  # yield: time to relax from full stiffness to limp
                 # After a contact, commands that drive further into it are refused until they stop arriving for this
                 # long (s), or the joint is stopped or reversed. 0: off
                 'latch_release_s': 0.5,
