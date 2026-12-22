@@ -1328,7 +1328,13 @@ nominal_params={
             'iMax_pos': 6.7,
             'i_contact_neg': -2.0,
             'i_contact_pos': 2.0,
-            'i_safety_feedforward': 1.5,
+            'i_safety_feedforward': 1.5, #Fallback only: the Lift class sets it to the motion feedforward
+            #Friction feedforward (firmware P9 and up). 0 is off. REx_joint_sweep.py --fit_model prints values for a robot
+            'ff_friction_pos': 0.0, #A, added when commanded up
+            'ff_friction_neg': 0.0, #A, subtracted when commanded down
+            'ff_viscous_pos': 0.0,  #A per rad/s of commanded velocity
+            'ff_viscous_neg': 0.0,  #A per rad/s of commanded velocity
+            'ff_vel_smooth': 0.0,   #rad/s, the friction term ramps in below this commanded speed
             'toff_setting': 0 ,
             'decay_setting': 1,
             'pKd_d': 0.05,

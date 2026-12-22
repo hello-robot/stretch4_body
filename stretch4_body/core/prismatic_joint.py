@@ -140,6 +140,27 @@ class PrismaticJoint(Device):
     def enable_safety(self):
         self.motor.enable_safety()
 
+    def enable_float(self):
+        """
+        Let the joint go limp without leaving its control mode: stiffness drops to 0, so the motor only
+        applies the feedforward current. The firmware fades the PID out over a few control cycles and makes
+        its motion generator follow the joint, so the next motion command starts cleanly from where the joint is.
+        Needs firmware protocol P9 for the trajectory modes handled here; otherwise this falls back to safety mode.
+        """
+        m = self.motor
+        c = m._command
+        keep = dict(stiffness=0.0, i_feedforward=self.get_i_feedforward(), a_des=c['a_des'],
+                    coeff_sensitivity_pos=c['coeff_sensitivity_pos'], coeff_sensitivity_neg=c['coeff_sensitivity_neg'])
+        p9 = m.hw_valid and int(str(m.board_info['protocol_version'])[1:]) >= 9
+        if p9 and c['mode'] == Stepper.MODE_POS_TRAJ:
+            m.set_command(mode=c['mode'], x_des=m.status['pos'], v_des=c['v_des'], **keep)  # Retarget to here
+        elif p9 and c['mode'] == Stepper.MODE_POS_TRAJ_INCR:
+            m.set_command(mode=c['mode'], x_des=0.0, v_des=c['v_des'], **keep)  # An increment of zero
+        elif p9 and c['mode'] == Stepper.MODE_VEL_TRAJ:
+            m.set_command(mode=c['mode'], v_des=0.0, **keep)
+        else:
+            m.enable_safety()
+
     def disable_guarded_mode(self):
         self.motor.disable_guarded_mode()
 

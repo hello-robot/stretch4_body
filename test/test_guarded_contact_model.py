@@ -238,3 +238,82 @@ def test_effort_inverter_missed_repeated_and_rollover_samples():
 def test_model_current_signal_defaults_to_filtered_for_old_models():
     assert gcm.FrictionStateTableModel(MODEL).current_signal == 'current'
     assert gcm.FrictionStateTableModel(dict(MODEL, current_signal='current_unfiltered')).current_signal == 'current_unfiltered'
+
+
+def test_p9_status_reports_unfiltered_and_feedback_current():
+    import struct
+    from types import SimpleNamespace as NS
+    from stretch4_body.core.stepper import Stepper_Protocol_P9, StepperBase
+    fake = NS(effort_ticks_to_current=lambda e: e / 500.0, _command={'i_feedforward': 1.7})
+    s = struct.pack('ff', 1400.0, 1000.0) + b'\x00' * 8
+    st = {'current_unfiltered': 9.9}
+    assert Stepper_Protocol_P9._unpack_status_effort(fake, s, 0, st) == 8
+    assert st['current_unfiltered'] == pytest.approx(2.8)
+    assert st['current_feedforward'] == pytest.approx(2.0)
+    assert st['current_feedback'] == pytest.approx(0.8)
+    # Older protocols: 6 unused bytes, and the feedforward is taken to be the commanded one
+    st = {'current_unfiltered': 2.5}
+    assert StepperBase._unpack_status_effort(fake, s, 0, st) == 6
+    assert st['current_feedback'] == pytest.approx(0.8)
+
+
+def test_p9_gains_default_friction_feedforward_to_off():
+    import array, struct
+    from types import SimpleNamespace as NS
+    import stretch4_body.core.stepper as stp
+    fake = NS(gains={'coeff_acc_pos': 1.0, 'coeff_intercept_pos': 2.0, 'coeff_acc_neg': 3.0, 'coeff_intercept_neg': 4.0,
+                     'ff_friction_pos': 0.8})
+    orig = stp.StepperBase._pack_gains
+    stp.StepperBase._pack_gains = lambda self, s, sidx: sidx  # Only the P8 and P9 parts are under test
+    try:
+        buf = array.array('B', [0] * 64)
+        n = stp.Stepper_Protocol_P9._pack_gains(fake, buf, 0)
+    finally:
+        stp.StepperBase._pack_gains = orig
+    assert n == 36
+    assert struct.unpack('9f', bytes(buf[:36])) == pytest.approx((1.0, 2.0, 3.0, 4.0, 0.8, 0.0, 0.0, 0.0, 0.0))
+
+
+def test_enable_float_keeps_mode_and_falls_back_to_safety():
+    from types import SimpleNamespace as NS
+    from stretch4_body.core.prismatic_joint import PrismaticJoint
+    from stretch4_body.core.stepper import Stepper
+
+    def make(protocol, mode):
+        calls = []
+        motor = NS(hw_valid=True, board_info={'protocol_version': protocol}, status={'pos': 12.5},
+                   _command={'mode': mode, 'v_des': 3.0, 'a_des': 5.0, 'coeff_sensitivity_pos': 0.1, 'coeff_sensitivity_neg': 0.2},
+                   set_command=lambda **kw: calls.append(kw), enable_safety=lambda: calls.append('safety'))
+        return NS(motor=motor, get_i_feedforward=lambda: 2.0), calls
+
+    j, calls = make('p9', Stepper.MODE_POS_TRAJ)
+    PrismaticJoint.enable_float(j)
+    assert calls[0]['stiffness'] == 0.0 and calls[0]['x_des'] == 12.5 and calls[0]['mode'] == Stepper.MODE_POS_TRAJ
+    assert calls[0]['i_feedforward'] == 2.0
+    j, calls = make('p9', Stepper.MODE_VEL_TRAJ)
+    PrismaticJoint.enable_float(j)
+    assert calls[0]['stiffness'] == 0.0 and calls[0]['v_des'] == 0.0
+    j, calls = make('p8', Stepper.MODE_POS_TRAJ)
+    PrismaticJoint.enable_float(j)
+    assert calls == ['safety']
+    j, calls = make('p9', Stepper.MODE_POS_PID)
+    PrismaticJoint.enable_float(j)
+    assert calls == ['safety']
+
+
+def test_signal_filter_matches_first_order_and_restarts():
+    f = gcm.SignalFilter(2.0)
+    a = np.exp(-2 * np.pi * 2.0 * 0.01)
+    y = f.filter_series([0.0, 1.0, 1.0], [0.0, 0.01, 0.02])
+    assert y == pytest.approx([0.0, 1 - a, 1 - a * a])
+    assert f.step(5.0, 0.0) == 5.0  # Timestamp went backwards: restart at the sample
+    assert gcm.SignalFilter(0.0).filter_series([1.0, 3.0], [0.0, 0.01]) == pytest.approx([1.0, 3.0])
+
+
+def test_monitor_filters_the_signal_like_the_fit():
+    model = dict(MODEL, signal_filter_hz=2.0)
+    m = GuardedContactMonitor(gcm.FrictionStateTableModel(model), persistence_samples=1,
+                              drive={'force_per_amp_N': 1.0, 'efficiency': 1.0}, noise_margin=0.0)
+    m.step(0.5, 0.0, 0.0, 100.0, False, ts=0.0)
+    m.step(0.5, 0.0, 1.0, 100.0, False, ts=0.01)
+    assert m.signal_filter.y == pytest.approx(1 - np.exp(-2 * np.pi * 2.0 * 0.01))

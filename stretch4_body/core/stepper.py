@@ -757,7 +757,7 @@ class StepperBase(StepperMotion, StepperCalibration, StepperTrace, StepperHelper
                                    default_backend=backend,
                                    qid=self.params['transport']['qid'])
         self._command = {'mode':0, 'x_des':0,'v_des':0,'a_des':0,'stiffness':1.0,'i_feedforward':0.0,'i_contact_pos':0,'i_contact_neg':0,'incr_trigger':0,'coeff_sensitivity_pos':0,'coeff_sensitivity_neg':0}
-        self.status: "StepperStatus" = {'mode': 0, 'effort_ticks': 0, 'effort_pct':0,'current':0,'current_unfiltered':0,'pos': 0, 'vel': 0, 'err':0,'diag': 0,'timestamp': 0, 'debug':0,'guarded_event':0,
+        self.status: "StepperStatus" = {'mode': 0, 'effort_ticks': 0, 'effort_pct':0,'current':0,'current_unfiltered':0,'current_feedforward':0,'current_feedback':0,'pos': 0, 'vel': 0, 'err':0,'diag': 0,'timestamp': 0, 'debug':0,'guarded_event':0,
                        'transport': self.transport.status,'pos_calibrated':0,'runstop_on':0,'near_pos_setpoint':0,'near_vel_setpoint':0,
                        'is_moving':0,'is_moving_filtered':0,'is_drv_fault':0,'is_mg_accelerating':0,'is_mg_moving':0,'calibration_rcvd': 0,'in_guarded_event':0,
                        'in_safety_event':0,'waiting_on_sync':0,'in_sync_mode':0,'trace_on':0,'ctrl_cycle_cnt':0,
@@ -1060,8 +1060,7 @@ class StepperBase(StepperMotion, StepperCalibration, StepperTrace, StepperHelper
             unpack_to['current_unfiltered'] = unpack_to['current']
         unpack_to['debug'] = unpack_float_t(s[sidx:]);sidx += 4
         unpack_to['guarded_event'] = unpack_uint32_t(s[sidx:]);sidx += 4
-        foo = unpack_float_t(s[sidx:]);sidx += 4 #deprecated
-        foo = unpack_uint16_t(s[sidx:]);sidx += 2 #deprecated
+        sidx = self._unpack_status_effort(s, sidx, unpack_to)
 
         unpack_to['pos_calibrated'] =unpack_to['diag'] & self.DIAG_POS_CALIBRATED > 0
         unpack_to['runstop_on'] =unpack_to['diag'] & self.DIAG_RUNSTOP_ON > 0
@@ -1087,6 +1086,17 @@ class StepperBase(StepperMotion, StepperCalibration, StepperTrace, StepperHelper
 
         unpack_to['voltage']=self.get_voltage(unpack_float_t(s[sidx:]));sidx+=4
         unpack_to['temperature']=self.get_temperature(unpack_float_t(s[sidx:]));sidx+=4
+        return sidx
+
+    def _unpack_status_effort(self, s, sidx, unpack_to):
+        """
+        Protocols before P9: this part of the status holds two unused fields. The feedforward is not reported,
+        so take it to be the commanded one, and the feedback as the rest of the (reconstructed) unfiltered current.
+        """
+        sidx += 4 #deprecated float
+        sidx += 2 #deprecated uint16
+        unpack_to['current_feedforward'] = self._command['i_feedforward']
+        unpack_to['current_feedback'] = unpack_to['current_unfiltered'] - unpack_to['current_feedforward']
         return sidx
 
     def _pack_motion_limits(self, s, sidx):
@@ -1311,6 +1321,39 @@ class Stepper_Protocol_P8(StepperBase):
         self._dirty_command=True
 
 # ######################## STEPPER #################################
+# ######################## STEPPER PROTOCOL P9 #################################
+
+class Stepper_Protocol_P9(StepperBase):
+    """
+    P9 adds:
+    - Friction feedforward gains. In the trajectory modes the firmware adds the current that the commanded
+      velocity is expected to need (ff_friction_*, ff_viscous_*), so the PID only handles what is left.
+    - Status reports the unfiltered current command and its feedforward part, each as the mean over the
+      control cycles since the last status read. The difference is the feedback (PID) current.
+    """
+    FF_GAINS = ['ff_friction_pos', 'ff_friction_neg', 'ff_viscous_pos', 'ff_viscous_neg', 'ff_vel_smooth']
+
+    def _pack_gains(self, s, sidx):
+        sidx = Stepper_Protocol_P8._pack_gains(self, s, sidx)
+        for k in Stepper_Protocol_P9.FF_GAINS:
+            pack_float_t(s, sidx, self.gains.get(k, 0.0))  # Off unless the parameters set them
+            sidx += 4
+        return sidx
+
+    def _un_pack_gains(self, s):
+        sidx = Stepper_Protocol_P8._un_pack_gains(self, s)
+        for k in Stepper_Protocol_P9.FF_GAINS:
+            self.gains_flash[k] = unpack_float_t(s[sidx:])
+            sidx += 4
+        return sidx
+
+    def _unpack_status_effort(self, s, sidx, unpack_to):
+        unpack_to['current_unfiltered'] = self.effort_ticks_to_current(unpack_float_t(s[sidx:])); sidx += 4
+        unpack_to['current_feedforward'] = self.effort_ticks_to_current(unpack_float_t(s[sidx:])); sidx += 4
+        unpack_to['current_feedback'] = unpack_to['current_unfiltered'] - unpack_to['current_feedforward']
+        return sidx
+
+
 class Stepper(StepperBase):
     """
     API to the Stretch Stepper Board
@@ -1318,7 +1361,7 @@ class Stepper(StepperBase):
     def __init__(self,usb, name=None,backend=None):
         StepperBase.__init__(self,usb,name,backend)
         # Order in descending order so more recent protocols/methods override less recent
-        self._supported_protocols = {'p8': (Stepper_Protocol_P8,), 'p7': (Stepper_Protocol_P7,),}
+        self._supported_protocols = {'p9': (Stepper_Protocol_P9, Stepper_Protocol_P8,), 'p8': (Stepper_Protocol_P8,), 'p7': (Stepper_Protocol_P7,),}
     
     def _expand_protocol_methods(self, protocol_class):
         for attr_name, attr_value in protocol_class.__dict__.items():
@@ -1379,6 +1422,8 @@ class StepperStatus(TypedDict):
     effort_pct: float
     current: float
     current_unfiltered: float
+    current_feedforward: float
+    current_feedback: float
     pos: float
     vel: float
     err: float

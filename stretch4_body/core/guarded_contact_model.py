@@ -113,6 +113,37 @@ class FrictionState:
         return self.w
 
 
+class SignalFilter:
+    """
+    First order low pass filter for the current signal, applied the same way when fitting and when monitoring.
+    cutoff_hz <= 0 passes the signal through. dt comes from timestamps (s); a gap of over 1 s or a timestamp
+    going backwards restarts the filter at the new sample.
+    """
+    def __init__(self, cutoff_hz):
+        self.cutoff_hz = cutoff_hz or 0.0
+        self.reset()
+
+    def reset(self):
+        self.y = None
+        self.ts = None
+
+    def step(self, x, ts):
+        if self.cutoff_hz <= 0:
+            return x
+        if self.y is None or self.ts is None or not 0.0 <= ts - self.ts <= 1.0:
+            self.y = x
+        else:
+            a = np.exp(-2.0 * np.pi * self.cutoff_hz * (ts - self.ts))
+            self.y = a * self.y + (1.0 - a) * x
+        self.ts = ts
+        return self.y
+
+    def filter_series(self, x, ts):
+        """Filter a whole series from a fresh state."""
+        self.reset()
+        return np.array([self.step(xi, ti) for xi, ti in zip(x, ts)])
+
+
 class FrictionStateTableModel:
     """
     Model type 'fstate_table'.
@@ -129,9 +160,16 @@ class FrictionStateTableModel:
             md = model['directions'][d]
             self.directions[d] = (md['coeff_const_A'], md['coeff_vel_A_per_mps'], np.array(md['table_A']))
         self.max_vel_fit = model.get('max_vel_fit_mps')  # Fastest motion in the fit data
-        # Stepper status field the model was fit on: 'current_unfiltered' (reconstructed, no filter lag)
-        # or 'current' (the firmware's low pass filtered value; models made before the reconstruction existed)
+        # Stepper status field the model was fit on:
+        #  'current': the firmware's low pass filtered total current (also models made before there was a choice)
+        #  'current_unfiltered': the total current command with no filter lag
+        #  'current_feedback': the PID part only, what is left after the firmware's feedforward
         self.current_signal = model.get('current_signal', 'current')
+        self.signal_filter_hz = model.get('signal_filter_hz', 0.0)  # Low pass on that signal before comparing, see SignalFilter
+        # Total motor current when cruising in each direction. It says whether the motor drives the load or
+        # the load drives the motor, which a model of the feedback current alone can not.
+        self.total_const = {d: model['directions'][d].get('total_const_A', model['directions'][d]['coeff_const_A'])
+                            for d in ('pos', 'neg')}
         self.friction_state = FrictionState(model['friction_length_m'], model.get('friction_deadband_m', 0.00002))
         # Largest sustained current error seen in calibration, by distance travelled since the motion started
         noise = model.get('noise')
@@ -160,6 +198,10 @@ class FrictionStateTableModel:
         """+1 if the joint is (or was last) moving in the positive direction, else -1."""
         return 1 if self.friction_state.w >= 0.5 else -1
 
+    def total_current(self, travel_dir):
+        """Typical total motor current (A) when moving in travel_dir (+1 / -1)."""
+        return self.total_const['pos' if travel_dir > 0 else 'neg']
+
     def predict_direction(self, d, pos, vel):
         const, coeff_vel, table = self.directions[d]
         return const + coeff_vel * abs(vel) + float(np.interp(pos, self.bin_centers, table))
@@ -171,7 +213,7 @@ class FrictionStateTableModel:
         return i_neg + w * (self.predict_direction('pos', pos, vel) - i_neg)
 
 
-def contact_force_per_amp(predicted_A, travel_dir, force_per_amp_N, efficiency):
+def contact_force_per_amp(total_A, travel_dir, force_per_amp_N, efficiency):
     """
     Return the contact force (N) per amp of current error from prediction, for a joint moving in travel_dir (+1 / -1).
 
@@ -180,9 +222,10 @@ def contact_force_per_amp(predicted_A, travel_dir, force_per_amp_N, efficiency):
     force, so 1 A of error is eta*force_per_amp_N newtons. When the load drives the motor (motor force against the
     direction of travel, eg lift going down, holding back gravity) F needs only eta*F, so 1 A is force_per_amp_N/eta.
 
+    total_A: total motor current expected for this motion (A); only its sign against travel_dir matters
     force_per_amp_N: motor force at the joint per amp with no losses (N/A)
     """
-    motoring = predicted_A * travel_dir > 0
+    motoring = total_A * travel_dir > 0
     return force_per_amp_N * efficiency if motoring else force_per_amp_N / efficiency
 
 

@@ -27,12 +27,14 @@ class GuardedContactMonitor:
         self.fallback_noise_A = fallback_noise_A
         self.n_over = 0
         self.x_start = None
+        self.signal_filter = gcm.SignalFilter(predictor.signal_filter_hz)
         self.status = {'in_guarded_event': False, 'guarded_events': 0, 'monitoring': False,
                        'current_predicted': 0.0, 'current_residual': 0.0, 'contact_force_N': 0.0,
                        'threshold_N': 0.0, 'threshold_A': 0.0, 'dist_since_start_m': 0.0, 'model_file': ''}
 
     def reset(self):
         self.predictor.reset()
+        self.signal_filter.reset()
         self.n_over = 0
         self.x_start = None
         self.status['monitoring'] = False
@@ -42,17 +44,21 @@ class GuardedContactMonitor:
             return self.predictor.noise(travel_dir, dist_since_start_m)
         return self.fallback_noise_A
 
-    def step(self, pos, vel, current, extra_N, check):
+    def step(self, pos, vel, current, extra_N, check, ts=None):
         """
         Call every control cycle so the predictor tracks the joint.
         extra_N: force added to the noise threshold (N)
         check: False when the comparison should be skipped this cycle (not moving, guarded mode off, ...)
+        ts: timestamp of the sample (s), for the signal filter when the model has one
         Returns True on the cycle a new contact is detected.
         """
+        if ts is not None:
+            current = self.signal_filter.step(current, ts)
         predicted = self.predictor.step(pos, vel)
         residual = current - predicted
         travel_dir = self.predictor.travel_direction()
-        n_per_A = gcm.contact_force_per_amp(predicted, travel_dir, self.drive['force_per_amp_N'], self.drive['efficiency'])
+        n_per_A = gcm.contact_force_per_amp(self.predictor.total_current(travel_dir), travel_dir,
+                                            self.drive['force_per_amp_N'], self.drive['efficiency'])
         force = residual * n_per_A
         check = check and self.predictor.is_ready()
         if not check:
@@ -88,9 +94,9 @@ class SentryGuardedContactModel(Sentry):
     The current error from prediction is converted to a contact force with the joint's drive calibration
     (params['drive'], see core/guarded_contact_model.contact_force_per_amp), so one sensitivity setting gives
     the same contact force in both directions. While a joint is executing a motion, a contact force over the
-    threshold for persistence_samples cycles is a contact. The joint is put in safety mode, as the firmware does
-    for its own guarded contacts, and status[joint]['in_guarded_event'] is set until the next
-    motion command for the joint arrives.
+    threshold for persistence_samples cycles is a contact. The joint then goes limp (PrismaticJoint.enable_float:
+    stiffness 0 in the same control mode, or safety mode on firmware before P9), and
+    status[joint]['in_guarded_event'] is set until the next motion command for the joint arrives.
 
     Threshold: noise_margin * (largest error seen in calibration at this point of a motion) + sensitivity * sensitivity_span_N
       sensitivity 0.0: just above anything normal motion produced in calibration, so it should not trip without a contact
@@ -161,7 +167,8 @@ class SentryGuardedContactModel(Sentry):
             motor = joint.motor
             ms = motor.status
 
-            if monitor.status['in_guarded_event'] and motor._command['mode'] != Stepper.MODE_SAFETY:
+            if (monitor.status['in_guarded_event'] and motor._command['mode'] != Stepper.MODE_SAFETY
+                    and motor._command['stiffness'] > 0):
                 monitor.status['in_guarded_event'] = False  # A new motion command has arrived
 
             check = (motor.hw_valid and bool(motor.gains['enable_guarded_mode']) and ms['pos_calibrated']
@@ -170,10 +177,11 @@ class SentryGuardedContactModel(Sentry):
 
             vel = joint.status['vel']
             current = ms.get(monitor.predictor.current_signal, ms['current'])  # Same signal the model was fit on
-            if monitor.step(joint.status['pos'], vel, current, self.get_extra_force(joint_name, monitor, vel), check):
+            if monitor.step(joint.status['pos'], vel, current, self.get_extra_force(joint_name, monitor, vel), check,
+                            ts=ms['timestamp']):
                 monitor.status['in_guarded_event'] = True
                 monitor.status['guarded_events'] += 1
-                motor.enable_safety()
+                joint.enable_float()  # Go limp. A new motion command re-engages the joint
                 self.logger.info(f"SentryGuardedContactModel: guarded contact on {joint_name} at {joint.status['pos']:.3f} m, "
                                  f"{monitor.status['dist_since_start_m']*1000:.1f} mm into the motion. "
                                  f"Estimated force {monitor.status['contact_force_N']:.1f} N (threshold {monitor.status['threshold_N']:.1f} N). "

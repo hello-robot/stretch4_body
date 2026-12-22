@@ -27,11 +27,17 @@ parser.add_argument("--calib_thresh_A", help="Current error that ends each --cal
 parser.add_argument("--moving_mass_kg", help="Mass moved by the lift for --calibrate_force (URDF: lift carriage to wrist 4.56 kg + SG4 gripper 0.34 kg)", type=float, default=4.9)
 parser.add_argument("--jog_moves", help="Short jog moves at the end of --model_sweep, to calibrate the start-of-motion noise", type=int, default=60)
 parser.add_argument("--rate_hz", help="Logging rate for --model_sweep", type=float, default=100.0)
-parser.add_argument("--fit_signal", help="Current signal --fit_model fits: 'current' (firmware low pass filtered) or "
-                    "'current_unfiltered' (reconstructed controller command; no filter lag, but it carries a ~7 Hz "
-                    "controller oscillation that makes the noise allowance larger on the lift)",
-                    choices=['current', 'current_unfiltered'], default='current')
+parser.add_argument("--fit_signal", help="Current signal --fit_model fits: 'current' (total, firmware low pass filtered), "
+                    "'current_unfiltered' (total, no filter lag, noisier) or 'current_feedback' (the PID part only: "
+                    "what is left after the firmware's feedforward. Use it once the friction feedforward gains are set)",
+                    choices=['current', 'current_unfiltered', 'current_feedback'], default='current')
+parser.add_argument("--signal_filter_hz", help="Low pass filter (Hz) on the --fit_signal before fitting; the sentry applies the same. "
+                    "0 for none. Useful on 'current_feedback', which is unfiltered", type=float, default=0.0)
 parser.add_argument("--tag", help="Tag to prefix saved data run", type=str, default="default_sweep")
+parser.add_argument("--tune", help="With --arm/--lift: try each gain set in turn on the same short sweep and jog moves, then print "
+                    "a comparison. Each set is comma separated gain=value pairs on top of the current gains, "
+                    "eg --tune pKp_d=125 pKp_d=60 pKp_d=60,pKd_d=0.1. The gains are restored at the end", nargs='+', type=str)
+parser.add_argument("--tune_jogs", help="Jog moves per gain set for --tune", type=int, default=16)
 
 parser.add_argument("--ncycle", "--nsweep", dest="ncycle", help="Number of full cycles (up then down / extend then retract)", type=int, default=3)
 
@@ -59,6 +65,11 @@ if args.lift:
     lift = ll.Lift()
     if not lift.startup():
         exit(1)
+    # Same payload feedforward for the tool as the robot applies, so data taken here matches the robot in use
+    try:
+        lift.set_i_feedforward_payload(lift.robot_params[lift.robot_params['robot']['tool']]['i_feedforward_payload'])
+    except KeyError:
+        pass
     xtop = lift.params['range_m'][1]-.005
     xbottom = lift.params['range_m'][0]+.005
     lift.set_soft_motion_limit_max(x=xtop)
@@ -71,7 +82,7 @@ if args.lift:
 
 
 
-STROKE_LOG_KEYS = ['ts', 'pos', 'vel', 'current', 'current_unfiltered', 'err', 'voltage', 'temperature', 'mg_moving', 'mg_accel', 'dir', 'sweep']
+STROKE_LOG_KEYS = ['ts', 'pos', 'vel', 'current', 'current_unfiltered', 'current_feedforward', 'current_feedback', 'err', 'voltage', 'temperature', 'mg_moving', 'mg_accel', 'dir', 'sweep']
 
 def run_strokes(device, x_start, x_end, v_des, a_des, n_cycle, rate_hz=None, on_sample=None):
     """
@@ -119,6 +130,8 @@ def run_strokes(device, x_start, x_end, v_des, a_des, n_cycle, rate_hz=None, on_
         log['vel'].append(device.status['vel'])
         log['current'].append(m['current'])
         log['current_unfiltered'].append(m['current_unfiltered'])
+        log['current_feedforward'].append(m['current_feedforward'])
+        log['current_feedback'].append(m['current_feedback'])
         log['err'].append(m['err'])
         log['voltage'].append(m['voltage'])
         log['temperature'].append(m['temperature'])
@@ -1017,7 +1030,7 @@ JOG_DWELL_S = [0.1, 0.5, 1.0, 2.0]
 JOG_SAFETY_EVERY = 4  # Every Nth move starts from safety mode, as after a guarded contact
 JOG_LOG_KEYS = STROKE_LOG_KEYS + ['v_des', 'a_des']
 
-def run_jog(device, n_moves, rate_hz, seed=0):
+def run_jog(device, n_moves, rate_hz, seed=0, on_sample=None):
     """
     Log n_moves short moves with random length, direction, speed profile and dwell, in the middle 70% of travel.
     Every JOG_SAFETY_EVERY-th move starts after 1 s in safety mode. 'sweep' is the move index and 'dir' its direction.
@@ -1039,6 +1052,8 @@ def run_jog(device, n_moves, rate_hz, seed=0):
         log['vel'].append(device.status['vel'])
         log['current'].append(m['current'])
         log['current_unfiltered'].append(m['current_unfiltered'])
+        log['current_feedforward'].append(m['current_feedforward'])
+        log['current_feedback'].append(m['current_feedback'])
         log['err'].append(m['err'])
         log['voltage'].append(m['voltage'])
         log['temperature'].append(m['temperature'])
@@ -1048,6 +1063,8 @@ def run_jog(device, n_moves, rate_hz, seed=0):
         log['sweep'].append(move['i'])
         log['v_des'].append(move['v'])
         log['a_des'].append(move['a'])
+        if on_sample is not None:
+            on_sample(log)
         t_next[0] += period
         dt = t_next[0] - time.time()
         if dt > 0:
@@ -1135,6 +1152,276 @@ def save_model_sweep(data, joint_name):
         json.dump(data, f)
     print(f"Saved model sweep data to {path}")
 
+TUNE_PROFILES = [(0.1, 0.5), (0.3, 0.5)]  # (v m/s, a m/s^2): one full cycle each per gain set
+TUNE_ABORT_ERR_M = 0.005     # Abort a gain set if the tracking error passes this
+TUNE_ABORT_FB_A = 2.5        # ... or the feedback current stays over this
+TUNE_RING_BAND_HZ = (4.0, 15.0)  # Band for the ringing measure: above the position ripple, below the logging Nyquist
+# A gain set is only recommended if it stays inside these limits...
+TUNE_LIMIT_MAX_ERR_MM = 2.0     # largest tracking error while moving
+TUNE_LIMIT_OVERSHOOT_MM = 0.3   # worst overshoot past a jog target
+TUNE_LIMIT_REST_SHORT_MM = 0.2  # mean distance a jog stops short of (or past) its target
+# ...and lowers the worst-case ringing by more than this against the current gains (about the run-to-run spread)
+TUNE_MIN_RING_GAIN_A = 0.03
+
+class TuneAbort(Exception):
+    pass
+
+def parse_gain_set(text, gains):
+    out = {}
+    for item in text.split(','):
+        k, v = item.split('=')
+        k = k.strip()
+        if k not in gains:
+            raise ValueError(f"Unknown gain '{k}'")
+        out[k] = float(v)
+    return out
+
+def tune_metrics(log, m_per_rad, rate_hz):
+    """Ringing, tracking and settling measures from one gain set's sweep and jog logs."""
+    L = {k: np.array(v) for k, v in log.items()}
+    out = {}
+    prof, mv, acc = L['profile'], L['mg_moving'].astype(bool), L['mg_accel'].astype(bool)
+    errmm = L['err'] * m_per_rad * 1000
+    fb = L['current_feedback']
+    for pi, (v, _) in enumerate(TUNE_PROFILES):
+        for d, dn in ((True, 'up'), (False, 'dn')):
+            idx = np.where((prof == pi) & mv & ~acc & (L['dir'] == d))[0]
+            if len(idx) < 64:
+                continue
+            runs = np.split(idx, np.where(np.diff(idx) > 1)[0] + 1)
+            r = max(runs, key=len)
+            x = fb[r] - fb[r].mean()
+            f = np.fft.rfftfreq(len(x), 1.0 / rate_hz)
+            P = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+            band = (f >= TUNE_RING_BAND_HZ[0]) & (f < TUNE_RING_BAND_HZ[1])
+            out[f'ring_{v}_{dn}'] = float(np.std(x) * np.sqrt(P[band].sum() / P[1:].sum()))
+            out[f'peak_{v}_{dn}'] = float(f[band][np.argmax(P[band])])
+            out[f'err_{v}_{dn}'] = float(np.mean(errmm[r]))
+    out['max_err_mm'] = float(np.max(np.abs(errmm[mv]))) if mv.any() else np.nan
+    # Jog moves: after the motion generator stops, signed so that + means short of the target
+    short, over, hold = [], [], {True: [], False: []}
+    jog = prof < 0
+    for i in np.unique(L['sweep'][jog]):
+        idx = np.where(jog & (L['sweep'] == i))[0]
+        stop = idx[~mv[idx]]
+        stop = stop[stop > idx[mv[idx]].max()] if mv[idx].any() else []
+        if len(stop) < 10:
+            continue
+        sgn = 1.0 if L['dir'][idx[0]] else -1.0
+        se = sgn * errmm[stop]
+        over.append(max(0.0, -se[:int(0.5 * rate_hz)].min()))
+        short.append(float(np.mean(se[-5:])))
+        hold[bool(L['dir'][idx[0]])].append(float(np.mean(L['current'][stop[-5:]])))
+    out['rest_short_mm'] = float(np.mean(short)) if short else np.nan
+    out['overshoot_mm'] = float(np.max(over)) if over else np.nan
+    out['hold_gap_A'] = float(np.mean(hold[True]) - np.mean(hold[False])) if hold[True] and hold[False] else np.nan
+    return out
+
+def tune_gains(device, joint_name, gain_sets):
+    """
+    Run the same short test for each gain set: one full-range cycle at each TUNE_PROFILES entry, then
+    args.tune_jogs jog moves (the same moves each time). Print ringing, tracking and settling for each.
+    """
+    import os, json, copy
+    original = copy.deepcopy(device.motor.gains)
+    sets = [parse_gain_set(t, original) for t in gain_sets]
+    # Always measure the current gains too, as the baseline the recommendation has to beat
+    is_current = lambda gs: all(abs(original[k] - v) < 1e-9 for k, v in gs.items())
+    if not any(is_current(gs) for gs in sets):
+        sets.insert(0, {})
+    m_per_rad = device.motor_rad_to_translate_m(1.0)
+    results = []
+
+    def guard(log):
+        if device.motor.status['runstop_on']:
+            raise TuneAbort("runstop")
+        if abs(log['err'][-1] * m_per_rad) > TUNE_ABORT_ERR_M:
+            raise TuneAbort(f"tracking error {log['err'][-1] * m_per_rad * 1000:.1f} mm")
+        if len(log['current_feedback']) >= 10 and min(abs(c) for c in log['current_feedback'][-10:]) > TUNE_ABORT_FB_A:
+            raise TuneAbort(f"feedback current over {TUNE_ABORT_FB_A} A")
+
+    print("Keep a hand on the runstop. A gain set is abandoned if the joint tracks badly or oscillates.")
+    try:
+        for si, gs in enumerate(sets):
+            label = ','.join(f'{k}={v:g}' for k, v in gs.items()) or 'current gains'
+            print(f"\n=== Gain set {si+1}/{len(sets)}: {label} ===")
+            device.motor.gains = copy.deepcopy(original)
+            device.motor.gains.update(gs)
+            device.motor.set_gains()
+            device.push_command()
+            time.sleep(0.5)
+            log = {k: [] for k in JOG_LOG_KEYS + ['profile']}
+            try:
+                for pi, (v, a) in enumerate(TUNE_PROFILES):
+                    l = run_strokes(device, xbottom, xtop, v, a, 1, rate_hz=args.rate_hz, on_sample=guard)
+                    for k in STROKE_LOG_KEYS:
+                        log[k].extend(l[k])
+                    log['v_des'].extend([v] * len(l['ts']))
+                    log['a_des'].extend([a] * len(l['ts']))
+                    log['profile'].extend([pi] * len(l['ts']))
+                l = run_jog(device, args.tune_jogs, args.rate_hz, seed=1, on_sample=guard)
+                for k in JOG_LOG_KEYS:
+                    log[k].extend(l[k])
+                log['profile'].extend([-1] * len(l['ts']))
+                r = tune_metrics(log, m_per_rad, args.rate_hz)
+            except TuneAbort as e:
+                device.motor.enable_safety()
+                device.push_command()
+                print(f"Abandoned: {e}")
+                if str(e) == 'runstop':
+                    input("Release the runstop and press Enter to go on with the next gain set...")
+                r = {'aborted': str(e)}
+            results.append({'gains': gs, 'label': label, 'metrics': r, 'samples': log, 'is_current': is_current(gs)})
+    finally:
+        device.motor.gains = original
+        device.motor.set_gains()
+        device.motor.enable_safety()
+        device.push_command()
+        print("\nRestored the original gains.")
+
+    v0, v1 = TUNE_PROFILES[0][0], TUNE_PROFILES[1][0]
+    print(f"\nRinging: {TUNE_RING_BAND_HZ[0]:g}-{TUNE_RING_BAND_HZ[1]:g} Hz RMS of the feedback current at constant speed (A), and its peak (Hz).")
+    print("Err: mean tracking error at constant speed (mm, + = lagging). Max err: largest tracking error while moving (mm).")
+    print("Rest short: mean distance the jog moves stop short of the target (mm). Overshoot: worst past the target (mm).")
+    print("Hold gap: hold current after an up move minus after a down move (A), the direction memory.\n")
+    hdr = (f"{'#':>2} {'Gains':<24} | {'ring ' + str(v0) + ' up/dn':>15} | {'ring ' + str(v1) + ' up/dn':>15} | {'peak Hz':>9} | "
+           f"{'err ' + str(v1) + ' up/dn':>14} | {'max err':>7} | {'rest short':>10} | {'overshoot':>9} | {'hold gap':>8}")
+    print(hdr)
+    print('-' * len(hdr))
+    for ri, res in enumerate(results):
+        m = res['metrics']
+        if 'aborted' in m:
+            print(f"{ri+1:>2} {res['label']:<24} | abandoned: {m['aborted']}")
+            continue
+        g = lambda k: m.get(k, np.nan)
+        print(f"{ri+1:>2} {res['label']:<24} | {g(f'ring_{v0}_up'):6.3f} / {g(f'ring_{v0}_dn'):5.3f} | {g(f'ring_{v1}_up'):6.3f} / {g(f'ring_{v1}_dn'):5.3f} | "
+              f"{g(f'peak_{v1}_up'):4.1f}/{g(f'peak_{v1}_dn'):4.1f} | {g(f'err_{v1}_up'):+6.2f}/{g(f'err_{v1}_dn'):+6.2f} | "
+              f"{g('max_err_mm'):7.2f} | {g('rest_short_mm'):+10.2f} | {g('overshoot_mm'):9.2f} | {g('hold_gap_A'):+8.2f}")
+
+    best = recommend_gain_set(results)
+
+    path = os.path.join(hu.get_fleet_path(), 'log', f'sweep_{joint_name}', 'tune', f"{args.tag}_tune.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        json.dump({'joint_name': joint_name, 'rate_hz': args.rate_hz, 'profiles': TUNE_PROFILES, 'base_gains': original,
+                   'results': results, 'recommended': best}, f)
+    print(f"\nSaved to {path}")
+    prompt_save_gains(device.motor.name, results, best)
+
+def worst_ring(m):
+    """The largest ringing over speeds and directions: the contact threshold has to clear the noisiest case."""
+    r = [v for k, v in m.items() if k.startswith('ring_') and np.isfinite(v)]
+    return max(r) if r else np.nan
+
+def recommend_gain_set(results):
+    """
+    Pick the gain set to recommend, by fixed rules, and print why. Returns its index into results, or None
+    to keep the current gains.
+    A set qualifies if it finished and stays inside the TUNE_LIMIT_* limits. Of those, the one with the lowest
+    worst-case ringing wins, but only if it beats the current gains by more than TUNE_MIN_RING_GAIN_A.
+    """
+    print(f"\nRecommendation rules: stay inside max err {TUNE_LIMIT_MAX_ERR_MM:g} mm, overshoot {TUNE_LIMIT_OVERSHOOT_MM:g} mm "
+          f"and rest short {TUNE_LIMIT_REST_SHORT_MM:g} mm; then lowest worst-case ringing, if it beats the current gains "
+          f"by more than {TUNE_MIN_RING_GAIN_A:g} A.")
+    base = next((i for i, r in enumerate(results) if r['is_current'] and 'aborted' not in r['metrics']), None)
+    ok = []
+    for i, res in enumerate(results):
+        m = res['metrics']
+        if 'aborted' in m:
+            continue
+        why = []
+        if not m.get('max_err_mm', np.inf) <= TUNE_LIMIT_MAX_ERR_MM:
+            why.append(f"max err {m.get('max_err_mm', np.nan):.2f} mm")
+        if not m.get('overshoot_mm', np.inf) <= TUNE_LIMIT_OVERSHOOT_MM:
+            why.append(f"overshoot {m.get('overshoot_mm', np.nan):.2f} mm")
+        if not abs(m.get('rest_short_mm', np.inf)) <= TUNE_LIMIT_REST_SHORT_MM:
+            why.append(f"rest short {m.get('rest_short_mm', np.nan):+.2f} mm")
+        if why and not res['is_current']:
+            print(f"  #{i+1} {res['label']}: out, {', '.join(why)}")
+        elif np.isfinite(worst_ring(m)):
+            ok.append(i)
+    if not ok:
+        print("  No gain set qualified. Keep the current gains.")
+        return None
+    best = min(ok, key=lambda i: worst_ring(results[i]['metrics']))
+    wb = worst_ring(results[best]['metrics'])
+    if base is None:
+        print(f"  The current gains were not measured, so nothing is recommended. Lowest ringing: #{best+1} {results[best]['label']} ({wb:.3f} A).")
+        return None
+    w0 = worst_ring(results[base]['metrics'])
+    if best == base or w0 - wb <= TUNE_MIN_RING_GAIN_A:
+        print(f"  Keep the current gains: worst ringing {w0:.3f} A; the best other set (#{best+1} {results[best]['label']}, "
+              f"{wb:.3f} A) is not clearly better." if best != base else f"  Keep the current gains: worst ringing {w0:.3f} A is already the lowest.")
+        return None
+    print(f"  Recommended: #{best+1} {results[best]['label']}, worst ringing {wb:.3f} A against {w0:.3f} A with the current gains.")
+    return best
+
+def prompt_save_gains(motor_name, results, best):
+    """Offer to write a gain set under <motor_name>: gains: in stretch_user_params.yaml."""
+    from stretch4_body.core.robot_params import RobotParams
+    if best is None:
+        ans = input(f"\nSave a row's gains to {motor_name} in stretch_user_params.yaml? [row number, or Enter to skip] ").strip().lower()
+    else:
+        ans = input(f"\nSave #{best+1} ({results[best]['label']}) to {motor_name} in stretch_user_params.yaml? "
+                    f"[y/N, or a row number to save that row instead] ").strip().lower()
+    if ans in ('y', 'yes') and best is not None:
+        pick = best
+    elif ans.isdigit() and 1 <= int(ans) <= len(results):
+        pick = int(ans) - 1
+    else:
+        print("Nothing saved.")
+        return
+    res = results[pick]
+    if 'aborted' in res['metrics']:
+        print(f"#{pick+1} was abandoned. Nothing saved.")
+        return
+    if res['is_current']:
+        print("Those are the current gains. Nothing to save.")
+        return
+    user_params = hu.read_fleet_yaml('stretch_user_params.yaml')
+    gains = user_params.setdefault(motor_name, {}).setdefault('gains', {})
+    for k, v in res['gains'].items():
+        print(f"  {motor_name}.gains.{k}: {gains.get(k, '(not set)')} -> {v:g}")
+        gains[k] = v
+    hu.write_fleet_yaml('stretch_user_params.yaml', user_params, header=RobotParams.get_user_params_header())
+    print("Saved. Restart stretch_body_server (or any running program) to use them.")
+
+FF_FRACTION = 0.85     # Feed forward this much of the measured friction, so it never over-compensates
+FF_VEL_SMOOTH_MPS = 0.005  # The Coulomb term ramps in below this commanded speed
+
+def print_friction_feedforward_gains(joint_name, S, cruise, is_pos):
+    """
+    Print friction feedforward gains for the stepper (firmware protocol P9 and up), from the total current
+    the joint needs at constant velocity in each direction: current = c0 + c1*|vel|.
+    The firmware adds, on top of i_feedforward: +(ff_friction_pos + ff_viscous_pos*|v|) when commanded
+    positive, -(ff_friction_neg + ff_viscous_neg*|v|) when commanded negative.
+    The total current is a property of the mechanism, so this holds with the feedforward already on or off.
+    """
+    import numpy as np
+    from stretch4_body.core.robot_params import RobotParams
+    params = RobotParams.get_params()[1]
+    jp = params.get(joint_name, {})
+    if joint_name != 'lift' or 'pinion_t' not in jp or 'belt_pitch_m' not in jp:
+        return  # Only the lift transmission is handled here so far
+    rad_per_m = 2 * np.pi / (jp['pinion_t'] * jp['belt_pitch_m'])
+    i_ff = jp['i_feedforward']
+    if 'current_feedforward' in S:  # As logged with the joint at rest: includes the payload feedforward
+        i_ff = float(np.median(S['current_feedforward'][~S['mg_moving'].astype(bool)]))
+    c = {}
+    for d in (True, False):
+        m = cruise & (is_pos == d)
+        c[d] = np.linalg.lstsq(np.c_[np.ones(m.sum()), np.abs(S['vel'][m])], S['current'][m], rcond=None)[0]
+    gains = {'ff_friction_pos': FF_FRACTION * max(0.0, c[True][0] - i_ff),
+             'ff_friction_neg': FF_FRACTION * max(0.0, i_ff - c[False][0]),
+             'ff_viscous_pos': FF_FRACTION * c[True][1] / rad_per_m,
+             'ff_viscous_neg': -FF_FRACTION * c[False][1] / rad_per_m,
+             'ff_vel_smooth': FF_VEL_SMOOTH_MPS * rad_per_m}
+    print(f"\nTotal current at constant velocity: positive {c[True][0]:.2f} A {c[True][1]:+.2f} A per m/s, "
+          f"negative {c[False][0]:.2f} A {c[False][1]:+.2f} A per m/s. Feedforward at rest is {i_ff:.2f} A.")
+    print(f"Friction feedforward gains at {FF_FRACTION*100:.0f}% of this (firmware P9 and up), for hello-motor-{joint_name} gains:")
+    for k, v in gains.items():
+        print(f"  {k}: {v:.4f}")
+
 def fit_model(tags, bin_m=0.01):
     """
     Fit current predictors to --model_sweep data and report residuals on held-out data
@@ -1192,8 +1479,11 @@ def fit_model(tags, bin_m=0.01):
         if current_signal not in S:
             print(f"{joint_name}: '{current_signal}' was not logged in every run of {tags}. Rerun --model_sweep to log it.")
             return
-        print(f"{joint_name}: fitting on '{current_signal}'")
-        cur, pos, absv = S[current_signal], S['pos'], np.abs(S['vel'])
+        print(f"{joint_name}: fitting on '{current_signal}'"
+              + (f", low pass filtered at {args.signal_filter_hz} Hz" if args.signal_filter_hz > 0 else ''))
+        # Filter each run (and each part of a run: timestamps restart) as the sentry would see it
+        cur = gcm.SignalFilter(args.signal_filter_hz).filter_series(S[current_signal], S['ts'] + 1e6 * run_idx)
+        pos, absv = S['pos'], np.abs(S['vel'])
         is_pos = S['dir'].astype(bool)
         moving = S['mg_moving'].astype(bool)
         cycle = S['sweep'] // 2
@@ -1262,7 +1552,7 @@ def fit_model(tags, bin_m=0.01):
         names = ['firmware-style', 'poly3(pos)', 'base', 'base+poly5(pos)', 'base+table(pos)', 'fstate+table']
         pred = {n: np.zeros(len(cur)) for n in names}
         model = {'joint_name': joint_name, 'model_type': gcm.FrictionStateTableModel.MODEL_TYPE, 'tags_used': tags,
-                 'current_signal': current_signal,
+                 'current_signal': current_signal, 'signal_filter_hz': args.signal_filter_hz,
                  'max_vel_fit_mps': float(S['v_des'][prof].max()), 'bin_centers_m': centers.tolist(), 'directions': {}}
         for d, d_name in [(True, 'pos'), (False, 'neg')]:
             tr = train & (is_pos == d)
@@ -1304,7 +1594,9 @@ def fit_model(tags, bin_m=0.01):
         for d, d_name in [(True, 'pos'), (False, 'neg')]:
             tr = ~holdout & prof & ((w > 0.5) == d)
             sigma = bin_stat(pos[tr], (cur - pred['fstate+table'])[tr], np.std, min_n=5)
+            cruise = tr & moving & ~S['mg_accel'].astype(bool)
             model['directions'][d_name] = {'coeff_const_A': dirs[d_name]['coeff'][0], 'coeff_vel_A_per_mps': dirs[d_name]['coeff'][1],
+                                           'total_const_A': float(np.mean(S['current'][cruise])),
                                            'table_A': dirs[d_name]['table'].tolist(), 'sigma_A': sigma.tolist()}
 
         print(f"\n=== {joint_name}: held-out residuals (A), {int(test.sum())} test / {int(train.sum())} train samples ===")
@@ -1383,7 +1675,7 @@ def fit_model(tags, bin_m=0.01):
         drive = sentry_params.get('drive', {}).get(joint_name, {'force_per_amp_N': 1.0, 'efficiency': 1.0})
         n_per_A = {}
         for d, d_name in [(1, 'pos'), (-1, 'neg')]:
-            n_per_A[d] = gcm.contact_force_per_amp(model['directions'][d_name]['coeff_const_A'], d,
+            n_per_A[d] = gcm.contact_force_per_amp(model['directions'][d_name]['total_const_A'], d,
                                                    drive['force_per_amp_N'], drive['efficiency'])
         def threshold_A(d, sens, noise_A):
             return noise_margin * noise_A + sens * span_N / n_per_A[d]
@@ -1396,6 +1688,8 @@ def fit_model(tags, bin_m=0.01):
                 a0, a1 = threshold_A(d, sens, noise[d_name][0]), threshold_A(d, sens, noise[d_name][-1])
                 print(f"{sens:<12} | {d_name:<3} | {a0:6.2f} A = {a0*n_per_A[d]:6.1f} N   | {a1:6.2f} A = {a1*n_per_A[d]:6.1f} N")
 
+        print_friction_feedforward_gains(joint_name, S, ~holdout & prof & moving & ~S['mg_accel'].astype(bool), is_pos)
+
         model_dir = os.path.join(hu.get_fleet_path(), 'log', f'sweep_{joint_name}', 'model', "_".join(tags))
         os.makedirs(model_dir, exist_ok=True)
         model_path = os.path.join(model_dir, f"{joint_name}_current_model.json")
@@ -1404,7 +1698,7 @@ def fit_model(tags, bin_m=0.01):
         print(f"Saved fstate+table model to {model_path}")
 
         fig, axs = plt.subplots(2, 3, figsize=(19, 9))
-        fig.suptitle(f"Current predictors: {joint_name}, tags {', '.join(tags)}, fit on {current_signal}")
+        fig.suptitle(f"Current predictors: {joint_name}, tags {', '.join(tags)}, fit on {current_signal}" + (f" ({args.signal_filter_hz} Hz)" if args.signal_filter_hz > 0 else ""))
         for row, (d, d_name) in enumerate([(True, 'pos'), (False, 'neg')]):
             dn = 1 if d else -1
             m = test & (is_pos == d)
@@ -1502,7 +1796,8 @@ def run_contact_trial(device, predictor, d, thresh_A, max_travel_m=0.15, v_des=0
         m = device.motor.status
         moving = bool(m['is_mg_moving'])
         current = m.get(predictor.current_signal, m['current'])  # Same signal the model was fit on
-        if monitor.step(device.status['pos'], device.status['vel'], current, thresh_A, moving and ts_trip is None):
+        if monitor.step(device.status['pos'], device.status['vel'], current, thresh_A, moving and ts_trip is None,
+                        ts=m['timestamp']):
             device.motor.enable_safety()
             device.push_command()
             ts_trip = time.time()
@@ -1652,7 +1947,7 @@ def calibrate_force(device, joint_name):
     for d in (1, -1):
         v = np.array([r['n_per_A'] for r in trials[d]])
         n_per_A[d] = float(np.mean(v))
-        motoring[d] = float(np.median([r['predicted_A'] for r in trials[d]])) * d > 0
+        motoring[d] = predictor.total_current(d) * d > 0
         print(f"Moving {words[d]:<4}: {n_per_A[d]:6.1f} N/A (spread {np.std(v)/np.mean(v)*100:.0f}%), "
               f"motor {'drives the load' if motoring[d] else 'is driven by the load'}")
 
@@ -1674,8 +1969,7 @@ def calibrate_force(device, joint_name):
 
     force_per_amp = k_gauge
     if joint_name == 'lift':
-        dirs = predictor.model['directions']
-        i_up, i_down = dirs['pos']['coeff_const_A'], dirs['neg']['coeff_const_A']
+        i_up, i_down = predictor.total_current(1), predictor.total_current(-1)
         weight = args.moving_mass_kg * 9.81
         # Hold currents: up i_up = W/(k*eta) + c, down i_down = W*eta/k - c, for gravity W and constant friction c
         k_gravity = weight * (efficiency + 1.0 / efficiency) / (i_up + i_down)
@@ -1746,6 +2040,11 @@ elif args.calibrate_force:
     joint_name = 'arm' if args.arm else 'lift'
     device = arm if args.arm else lift
     calibrate_force(device, joint_name)
+    device.stop()
+elif args.tune:
+    joint_name = 'arm' if args.arm else 'lift'
+    device = arm if args.arm else lift
+    tune_gains(device, joint_name, args.tune)
     device.stop()
 elif args.model_sweep:
     joint_name = 'arm' if args.arm else 'lift'
