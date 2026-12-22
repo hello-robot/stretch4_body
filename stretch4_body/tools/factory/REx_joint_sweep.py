@@ -6,7 +6,7 @@ import numpy as np
 from scipy.optimize import curve_fit
 import stretch4_body.core.hello_utils as hu
 import stretch4_body.core.guarded_contact_model as gcm
-from stretch4_body.core.stepper_tuning import STROKE_LOG_KEYS, JOG_LOG_KEYS, run_strokes, run_jog
+from stretch4_body.core.stepper_tuning import STROKE_LOG_KEYS, JOG_LOG_KEYS, run_strokes, run_jog, run_path, reversal_targets
 hu.print_stretch_re_use()
 
 parser=argparse.ArgumentParser(description='Run sweeps to characterize friction and other disturbances ')
@@ -27,6 +27,9 @@ parser.add_argument("--calib_trials", help="Gauge trials per direction for --cal
 parser.add_argument("--calib_thresh_A", help="Current error that ends each --calibrate_force trial (A)", type=float, default=0.4)
 parser.add_argument("--moving_mass_kg", help="Mass moved by the lift for --calibrate_force (URDF: lift carriage to wrist 4.56 kg + SG4 gripper 0.34 kg)", type=float, default=4.9)
 parser.add_argument("--jog_moves", help="Short jog moves at the end of --model_sweep, to calibrate the start-of-motion noise", type=int, default=60)
+parser.add_argument("--reversals", help="Reversal positions for the path phase at the end of --model_sweep: partial strokes from "
+                    "fully in and from fully out, and nested loops, to show how the current depends on the path taken "
+                    "(telescoping arm). Default 10 for the arm, 0 (skip) for the lift", type=int, default=None)
 parser.add_argument("--rate_hz", help="Logging rate for --model_sweep", type=float, default=100.0)
 parser.add_argument("--fit_signal", help="Current signal --fit_model fits: 'current' (total, firmware low pass filtered), "
                     "'current_unfiltered' (total, no filter lag, noisier) or 'current_feedback' (the PID part only: "
@@ -941,6 +944,10 @@ MODEL_SWEEP_PROFILES = {
     'lift': [(0.05, 0.2), (0.1, 0.5), (0.2, 0.3), (0.3, 0.5)],
 }
 
+# Path phase of --model_sweep (see reversal_targets): one speed profile, and how many reversal positions by default
+PATH_PROFILE = (0.1, 0.4)
+DEFAULT_REVERSALS = {'arm': 10, 'lift': 0}
+
 # Jog phase of --model_sweep: short moves like teleoperation makes, to measure the current error at the start of motion.
 # Breakaway after a dwell and restarts after a guarded contact (safety mode) are not in the full-range strokes.
 def model_sweep_path(joint_name, tag):
@@ -953,6 +960,7 @@ def collect_model_sweep(device, joint_name):
     then args.jog_moves short jog moves (see run_jog).
     Returns a dict with the settings and 'samples': per-sample lists (STROKE_LOG_KEYS plus
     'profile', 'v_des', 'a_des'). Stroke index 'sweep' restarts at 0 for each profile.
+    Path samples (see reversal_targets) have profile -2, and 'sweep' is the index of the move in data['path'].
     Jog samples have profile -1, and 'sweep' is the jog move index.
     """
     profiles = MODEL_SWEEP_PROFILES[joint_name]
@@ -970,6 +978,17 @@ def collect_model_sweep(device, joint_name):
         data['samples']['profile'].extend([i]*n)
         data['samples']['v_des'].extend([v_des]*n)
         data['samples']['a_des'].extend([a_des]*n)
+    n_rev = args.reversals if args.reversals is not None else DEFAULT_REVERSALS[joint_name]
+    if n_rev > 0:
+        v_des, a_des = PATH_PROFILE
+        targets, kinds = reversal_targets((xbottom, xtop), n_rev)
+        print(f'--- Path: {len(targets)} moves (partial strokes from each end, then nested loops) at v={v_des} m/s ---')
+        log = run_path(device, targets, v_des, a_des, args.rate_hz)
+        n = len(log['ts'])
+        for k in JOG_LOG_KEYS:
+            data['samples'][k].extend(log[k])
+        data['samples']['profile'].extend([-2] * n)
+        data['path'] = {'targets': targets, 'kinds': kinds, 'v_des': v_des, 'a_des': a_des}
     if args.jog_moves > 0:
         print(f'--- Jog: {args.jog_moves} short moves with dwells and restarts from safety mode ---')
         log = run_jog(device, args.jog_moves, args.rate_hz, (xbottom, xtop))
@@ -1003,10 +1022,13 @@ def print_friction_feedforward_gains(joint_name, S, cruise, is_pos):
     from stretch4_body.core.robot_params import RobotParams
     params = RobotParams.get_params()[1]
     jp = params.get(joint_name, {})
-    if joint_name != 'lift' or 'pinion_t' not in jp or 'belt_pitch_m' not in jp:
-        return  # Only the lift transmission is handled here so far
-    rad_per_m = 2 * np.pi / (jp['pinion_t'] * jp['belt_pitch_m'])
-    i_ff = jp['i_feedforward']
+    if joint_name == 'lift' and 'pinion_t' in jp and 'belt_pitch_m' in jp:
+        rad_per_m = 2 * np.pi / (jp['pinion_t'] * jp['belt_pitch_m'])  # As Lift.translate_to_motor_rad
+    elif joint_name == 'arm' and {'chain_pitch', 'chain_sprocket_teeth', 'gr_spur'} <= set(jp):
+        rad_per_m = 2 * np.pi * jp['gr_spur'] / (jp['chain_pitch'] * jp['chain_sprocket_teeth'])  # As Arm.translate_to_motor_rad
+    else:
+        return
+    i_ff = jp.get('i_feedforward', 0.0)
     if 'current_feedforward' in S:  # As logged with the joint at rest: includes the payload feedforward
         i_ff = float(np.median(S['current_feedforward'][~S['mg_moving'].astype(bool)]))
     c = {}
@@ -1023,6 +1045,82 @@ def print_friction_feedforward_gains(joint_name, S, cruise, is_pos):
     print(f"Friction feedforward gains at {FF_FRACTION*100:.0f}% of this (firmware P9 and up), for hello-motor-{joint_name} gains:")
     for k, v in gains.items():
         print(f"  {k}: {v:.4f}")
+
+def report_path_dependence(joint_name, tags, runs, S, run_idx, cur, pred, dirs, w, path, prof, holdout, moving, centers):
+    """
+    How well a model fit on full-range strokes predicts the path phase (partial strokes and nested loops, see
+    reversal_targets). On a joint whose current depends only on position, direction and speed, the path follows
+    the full-stroke curves. On a telescoping joint the sliding link depends on where every link is, so a stroke
+    that starts part way may follow a different curve until the links are back in the order a full stroke has.
+    Prints the residual per part of the path and plots, per direction:
+      the position part of the current (measured less the fit's constant and speed terms) on full strokes and on
+      each path move, coloured by where that move started; and the path residual against the distance since the
+      move started, which shows how far the path effect carries.
+    """
+    import os
+    import matplotlib.pyplot as plt
+    cruise = moving & ~S['mg_accel'].astype(bool)
+    resid = cur - pred
+    # Each path move: its kind, and where it started
+    kind = np.full(len(cur), '', dtype=object)
+    start = np.full(len(cur), np.nan)
+    dist = np.full(len(cur), np.nan)
+    for ri in np.unique(run_idx[path]):
+        kinds = runs[ri].get('path', {}).get('kinds', [])
+        for si in np.unique(S['sweep'][path & (run_idx == ri)]):
+            idx = np.where(path & (run_idx == ri) & (S['sweep'] == si))[0]
+            kind[idx] = kinds[si] if si < len(kinds) else '?'
+            start[idx] = S['pos'][idx[0]]
+            dist[idx] = np.abs(S['pos'][idx] - S['pos'][idx[0]])
+    print(f"\n=== {joint_name}: the fstate+table model (fit on full strokes) on the path phase, moving samples (A) ===")
+    print(f"{'Part':<10} | {'Dir':<3} | {'Samples':>7} | {'Mean':>7} | {'RMS':>7} | {'99.9%':>7} | {'Max':>7}")
+    print('-' * 64)
+    rows = [('full', prof & holdout)] + [(k, path & (kind == k)) for k in ('outward', 'inward', 'nested', 'to_top', 'to_bottom')]
+    for name, sel in rows:
+        for d, d_name in [(True, 'pos'), (False, 'neg')]:
+            m = sel & moving & (S['dir'].astype(bool) == d)
+            if m.sum() < 10:
+                continue
+            e = resid[m]
+            print(f"{name:<10} | {d_name:<3} | {int(m.sum()):7d} | {e.mean():+7.3f} | {np.sqrt(np.mean(e**2)):7.3f} | "
+                  f"{np.percentile(np.abs(e), 99.9):7.3f} | {np.abs(e).max():7.3f}")
+    print("('full' is the held-out full-range cycle. A path part much worse than it depends on the path taken.)")
+
+    fig, axs = plt.subplots(2, 2, figsize=(17, 9))
+    fig.suptitle(f"Path dependence: {joint_name}. Model fit on full-range strokes; path moves coloured by start position")
+    cmap = plt.get_cmap('viridis')
+    lo, hi = np.nanmin(start), np.nanmax(start)
+    for row, (d, d_name) in enumerate([(True, 'pos'), (False, 'neg')]):
+        dir_sel = S['dir'].astype(bool) == d
+        coeff = dirs[d_name]['coeff']
+        part = cur - coeff[0] - coeff[1] * np.abs(S['vel'])  # Position part: what the table should explain
+        ax = axs[row, 0]
+        m = prof & cruise & dir_sel & ((w > 0.99) if d else (w < 0.01))
+        ax.plot(S['pos'][m], part[m], '.', color='0.6', markersize=1, label='Full-range strokes')
+        for si_start in np.unique(start[path & dir_sel & cruise]):
+            m = path & dir_sel & cruise & (start == si_start)
+            ax.plot(S['pos'][m], part[m], '.', color=cmap((si_start - lo) / max(hi - lo, 1e-6)), markersize=1.5)
+        ax.plot(centers, dirs[d_name]['table'], 'k-', linewidth=1.5, label='Fitted table')
+        ax.set_title(f"Position part of the current, dir={d_name} (cruise only)")
+        ax.set_xlabel("Position (m)")
+        ax.set_ylabel("Current less constant and speed terms (A)")
+        ax.grid(True)
+        ax.legend(fontsize=8)
+        ax = axs[row, 1]
+        m = path & dir_sel & moving
+        sc = ax.scatter(dist[m] * 1000.0, resid[m], c=start[m], cmap=cmap, vmin=lo, vmax=hi, s=2)
+        ax.set_title(f"Path residual against distance since the move started, dir={d_name}")
+        ax.set_xlabel("Distance since move start (mm)")
+        ax.set_ylabel("Measured - predicted (A)")
+        ax.grid(True)
+        fig.colorbar(sc, ax=ax, label='Move start position (m)')
+    plt.tight_layout()
+    model_dir = os.path.join(hu.get_fleet_path(), 'log', f'sweep_{joint_name}', 'model', "_".join(tags))
+    os.makedirs(model_dir, exist_ok=True)
+    img_path = os.path.join(model_dir, f"{joint_name}_path_dependence.png")
+    fig.savefig(img_path)
+    print(f"Saved plot to {img_path}")
+
 
 def fit_model(tags, bin_m=0.01):
     """
@@ -1089,8 +1187,9 @@ def fit_model(tags, bin_m=0.01):
         is_pos = S['dir'].astype(bool)
         moving = S['mg_moving'].astype(bool)
         cycle = S['sweep'] // 2
-        prof = S['profile'] >= 0  # Full-range strokes. Jog moves (profile -1) are only used for the noise
-        jog = ~prof
+        prof = S['profile'] >= 0  # Full-range strokes: the model is fit on these
+        jog = S['profile'] == -1  # Jog moves and the path (profile -2) are only used for the noise and to check the fit
+        path = S['profile'] == -2
         a_ref = np.zeros(len(cur))
         holdout = np.zeros(len(cur), dtype=bool)
         for ri in np.unique(run_idx):
@@ -1221,6 +1320,8 @@ def fit_model(tags, bin_m=0.01):
         e = np.abs(cur - pred['fstate+table'])[holdout]
         print(f"fstate+table over every held-out sample, including holds: RMS {np.sqrt(np.mean(e**2)):.4f}, max {e.max():.4f}, friction length {length_m*1000:.2f} mm")
         model['holdout_metrics'] = metrics
+        if path.any():
+            report_path_dependence(joint_name, tags, runs, S, run_idx, cur, pred['fstate+table'], dirs, w, path, prof, holdout, moving, centers)
 
         # ---- Noise: largest sustained error by distance since the start of a motion ----
         residual = cur - pred['fstate+table']
@@ -1235,8 +1336,9 @@ def fit_model(tags, bin_m=0.01):
         jog_move = np.where(jog, S['sweep'], -1)
         n_jog = int(jog_move.max()) if jog.any() else 0
         jog_train = jog & (jog_move <= int(2 * n_jog / 3))
-        noise_sel = (prof & ~holdout) | jog_train
-        val_sel = (prof & holdout) | (jog & ~jog_train)
+        path_train = path & ((S['sweep'] // 2) % 2 == 0)  # Alternate out-and-back pairs of the path
+        noise_sel = (prof & ~holdout) | jog_train | path_train
+        val_sel = (prof & holdout) | (jog & ~jog_train) | (path & ~path_train)
         noise_check = gcm.noise_envelope(np.where(noise_sel, sustained, np.nan), travel_dir, dist)
 
         def count_false_trips(noise, sel):
@@ -1259,12 +1361,13 @@ def fit_model(tags, bin_m=0.01):
 
         n_motions = int(np.sum(val_sel & moving & ~np.r_[False, moving[:-1]]))
         trips = count_false_trips(noise_check, val_sel)
-        print(f"\nNoise check: built from training cycles + jog moves 1-{int(2*n_jog/3)}, tested on the held-out cycle + "
-              f"jog moves {int(2*n_jog/3)+1}-{n_jog} ({n_motions} motions): {len(trips)} false trips at very_low_strength "
-              f"(noise margin {noise_margin})")
+        print(f"\nNoise check: built from training cycles + jog moves 1-{int(2*n_jog/3)}"
+              f"{' + half the path' if path.any() else ''}, tested on the held-out cycle + "
+              f"jog moves {int(2*n_jog/3)+1}-{n_jog}{' + the other half' if path.any() else ''} ({n_motions} motions): "
+              f"{len(trips)} false trips at very_low_strength (noise margin {noise_margin})")
         for i in trips[:10]:
             print(f"  at {pos[i]:.3f} m, {dist[i]*1000:.1f} mm into a {'positive' if travel_dir[i] > 0 else 'negative'} motion, "
-                  f"error {residual[i]:+.2f} A{' (jog)' if jog[i] else ''}")
+                  f"error {residual[i]:+.2f} A{' (jog)' if jog[i] else ''}{' (path)' if path[i] else ''}")
         if not jog.any():
             print("  This sweep has no jog moves, so starts after a dwell or a contact are not covered. "
                   "Record a new sweep to include them.")
@@ -1321,6 +1424,8 @@ def fit_model(tags, bin_m=0.01):
             x_mm = np.maximum(dist * 1000.0, 0.05)
             ax.plot(x_mm[sel & prof], sustained[sel & prof], '.', color='b', markersize=2, alpha=0.4, label='Full-range strokes')
             ax.plot(x_mm[sel & jog], sustained[sel & jog], '.', color='m', markersize=3, alpha=0.6, label='Jog moves')
+            if path.any():
+                ax.plot(x_mm[sel & path], sustained[sel & path], '.', color='g', markersize=2, alpha=0.4, label='Path (partial strokes)')
             e_mm = np.maximum(np.array(gcm.NOISE_DIST_EDGES_M) * 1000.0, 0.05)
             x_step = np.r_[e_mm, 200.0]
             ax.step(x_step, np.r_[noise[d_name], noise[d_name][-1]], where='post', color='k', linewidth=1.5, label='Noise (largest seen)')

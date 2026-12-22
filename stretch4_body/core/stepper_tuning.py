@@ -112,6 +112,27 @@ JOG_DWELL_S = [0.1, 0.5, 1.0, 2.0]
 JOG_SAFETY_EVERY = 4  # Every Nth move starts from safety mode, as after a guarded contact
 JOG_LOG_KEYS = STROKE_LOG_KEYS + ['v_des', 'a_des']
 
+def _append_status(device, log, ts_start, dir_pos, index, v_des, a_des):
+    """Pull the joint's status and append one sample to a JOG_LOG_KEYS log."""
+    device.pull_status()
+    m = device.motor.status
+    log['ts'].append(time.time() - ts_start)
+    log['pos'].append(device.status['pos'])
+    log['vel'].append(device.status['vel'])
+    log['current'].append(m['current'])
+    log['current_unfiltered'].append(m['current_unfiltered'])
+    log['current_feedforward'].append(m['current_feedforward'])
+    log['current_feedback'].append(m['current_feedback'])
+    log['err'].append(m['err'])
+    log['voltage'].append(m['voltage'])
+    log['temperature'].append(m['temperature'])
+    log['mg_moving'].append(bool(m['is_mg_moving']))
+    log['mg_accel'].append(bool(m['is_mg_accelerating']))
+    log['dir'].append(dir_pos)
+    log['sweep'].append(index)
+    log['v_des'].append(v_des)
+    log['a_des'].append(a_des)
+
 def run_jog(device, n_moves, rate_hz, x_range, seed=0, on_sample=None):
     """
     Log n_moves short moves with random length, direction, speed profile and dwell, in the middle 70% of travel.
@@ -129,24 +150,7 @@ def run_jog(device, n_moves, rate_hz, x_range, seed=0, on_sample=None):
     move = {'i': 0, 'dir': True, 'v': 0.0, 'a': 0.0}
 
     def sample():
-        device.pull_status()
-        m = device.motor.status
-        log['ts'].append(time.time() - ts_start)
-        log['pos'].append(device.status['pos'])
-        log['vel'].append(device.status['vel'])
-        log['current'].append(m['current'])
-        log['current_unfiltered'].append(m['current_unfiltered'])
-        log['current_feedforward'].append(m['current_feedforward'])
-        log['current_feedback'].append(m['current_feedback'])
-        log['err'].append(m['err'])
-        log['voltage'].append(m['voltage'])
-        log['temperature'].append(m['temperature'])
-        log['mg_moving'].append(bool(m['is_mg_moving']))
-        log['mg_accel'].append(bool(m['is_mg_accelerating']))
-        log['dir'].append(move['dir'])
-        log['sweep'].append(move['i'])
-        log['v_des'].append(move['v'])
-        log['a_des'].append(move['a'])
+        _append_status(device, log, ts_start, move['dir'], move['i'], move['v'], move['a'])
         if on_sample is not None:
             on_sample(log)
         t_next[0] += period
@@ -189,6 +193,74 @@ def run_jog(device, n_moves, rate_hz, x_range, seed=0, on_sample=None):
         run_move(x + d * length, p['vel_m'], p['accel_m'])
         if (i + 1) % 10 == 0:
             print(f'Jog move {i+1}/{n_moves}')
+    return log
+
+
+def reversal_targets(x_range, n_points):
+    """
+    Targets for run_path that show how a telescoping joint's current depends on the path it took, not only its
+    position: which link slides depends on where every link is, and that is only known at either end of travel.
+      outward ladder: from fully in, out to each of n_points reversal positions and back fully in
+      inward ladder:  from fully out, in to each reversal position and back fully out
+      nested loops:   strokes between interior positions, where the link positions come from the motion before
+    Returns (targets, kinds): kinds[i] names the part of the path that the move to targets[i] belongs to.
+    Starts from fully in (the caller moves there first).
+    """
+    xbottom, xtop = x_range
+    span = xtop - xbottom
+    r = [xbottom + span * (k + 1) / (n_points + 1) for k in range(n_points)]
+    targets, kinds = [], []
+    for x in r:
+        targets += [x, xbottom]
+        kinds += ['outward', 'outward']
+    targets.append(xtop)
+    kinds.append('to_top')
+    for x in reversed(r):
+        targets += [x, xtop]
+        kinds += ['inward', 'inward']
+    # Nested loops, entered from fully out: shrinking, then growing, around the middle
+    mid = 0.5 * (xbottom + xtop)
+    for h in (0.3, 0.15, 0.05, 0.15, 0.3):
+        targets += [mid - h * span, mid + h * span]
+        kinds += ['nested', 'nested']
+    targets.append(xbottom)
+    kinds.append('to_bottom')
+    return targets, kinds
+
+
+def run_path(device, targets, v_des, a_des, rate_hz, dwell_s=0.3, on_sample=None):
+    """
+    Move through targets in order at one speed profile, logging every sample (JOG_LOG_KEYS), with a short dwell
+    at each target. 'sweep' is the index of the move (the target it heads for) and 'dir' its direction.
+    """
+    log = {k: [] for k in JOG_LOG_KEYS}
+    period = 1.0 / rate_hz
+    ts_start = time.time()
+    t_next = ts_start
+    for i, x in enumerate(targets):
+        device.pull_status()
+        dir_pos = x > device.status['pos']
+        device.move_to(x, v_m=v_des, a_m=a_des)
+        device.push_command()
+        t0 = time.time()
+        t_done = None  # When the trajectory finished; dwell_s after it, the next move starts
+        while t_done is None or time.time() - t_done < dwell_s:
+            _append_status(device, log, ts_start, dir_pos, i, v_des, a_des)
+            if on_sample is not None:
+                on_sample(log)
+            t_next += period
+            dt = t_next - time.time()
+            if dt > 0:
+                time.sleep(dt)
+            else:
+                t_next = time.time()
+            if t_done is None and time.time() - t0 > 0.2 and not device.motor.status['is_mg_moving']:
+                t_done = time.time()
+            if t_done is None and time.time() - t0 > 30.0:
+                print(f'Warning: move {i} to {x:.3f} m did not finish')
+                t_done = time.time()
+        if (i + 1) % 10 == 0:
+            print(f'Path move {i+1}/{len(targets)}')
     return log
 
 
