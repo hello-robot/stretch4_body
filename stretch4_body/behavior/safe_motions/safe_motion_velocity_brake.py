@@ -30,7 +30,8 @@ class SafeMotionVelocityBrake(SafeMotion):
                 v_curr = joint.status['vel']
                 v_allowed = joint.get_safe_velocity(v_curr, v_deadband=.0005)
                 if v_curr != v_allowed:
-                    joint.set_velocity(v_allowed)  # Override
+                    # Override. Brake with the acceleration of the last command: v_allowed counts on it, and the default can be weaker
+                    joint.set_velocity(v_allowed, a_m=joint.motor_rad_to_translate_m(joint.accel_r_last))
                     self.status[name]['in_vel_brake_zone'] = True
                     safe_motion_triggered = True
 
