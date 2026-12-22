@@ -78,7 +78,7 @@ class PrismaticJoint(Device):
             self.motor.set_motion_limits(self.translate_m_to_motor_rad(self.soft_motion_limits['current'][0]),
                                          self.translate_m_to_motor_rad(self.soft_motion_limits['current'][1]))
             if int(str(self.motor.board_info['protocol_version'])[1:]) >= 8:
-                self.set_guarded_contact_sensitivity('medium_strength')
+                self.set_guarded_contact_sensitivity(self.guarded_contact.default_level)
         else:
             self.logger.error('Failed to start %s'%self.name.capitalize())
         return success

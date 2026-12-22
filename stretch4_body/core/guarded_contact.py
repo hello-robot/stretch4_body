@@ -48,6 +48,7 @@ class GuardedContact:
         self.software_models = [m for m in models if m != 'model_0']  # Run only under stretch_body_server
         self.enabled = False
         self.level = DEFAULT_GUARDED_CONTACT_SENSITIVITY
+        self.default_level = self._default_level()
         self.firmware_level = self.level
         self.software = {}  # The software models that loaded, by name
         self.software_running = False
@@ -58,6 +59,14 @@ class GuardedContact:
         self.update_status()
 
     # ---- levels and the switch ---------------------------------------------------------------------
+
+    def _default_level(self):
+        """The level to start at: the default_strength param ('off', a level, or a deprecated name), else medium_strength."""
+        name = resolve_guarded_contact_name(self.params.get('default_strength'), self.logger)
+        if name != 'off' and name not in self.get_levels():
+            self._log('warning', f"{self.name}: unknown guarded_contact.default_strength {name}, using {DEFAULT_GUARDED_CONTACT_SENSITIVITY}")
+            return DEFAULT_GUARDED_CONTACT_SENSITIVITY
+        return name
 
     def get_levels(self):
         """The strength levels model_0 has (every model needs the same ones)."""

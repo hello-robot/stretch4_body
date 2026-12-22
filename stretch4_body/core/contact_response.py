@@ -37,7 +37,7 @@ from stretch4_body.core.stepper import Stepper
 RESPONSE_TYPES = ('float', 'stop', 'yield')
 
 DEFAULT_PARAMS = {
-    'type': 'float',
+    'type': 'yield',
     'stop_method': 'hold_mode',  # How stop and yield stop the joint: 'hold_mode' or 'release'
     'release_s': 0.02,       # release: time limp before holding, so the firmware's motion generator stops with the joint
     'yield_delay_s': 0.0,    # yield: time held at full stiffness before relaxing
@@ -68,8 +68,8 @@ class ContactResponse:
         self.p.update(params or {})
         if self.p['type'] not in RESPONSE_TYPES:
             joint.logger.warning(f"{joint.name}: unknown guarded_contact.response.type {self.p['type']}, "
-                                 f"using float. Choose from {', '.join(RESPONSE_TYPES)}")
-            self.p['type'] = 'float'
+                                 f"using {DEFAULT_PARAMS['type']}. Choose from {', '.join(RESPONSE_TYPES)}")
+            self.p['type'] = DEFAULT_PARAMS['type']
         if self.p['stop_method'] not in ('hold_mode', 'release'):
             joint.logger.warning(f"{joint.name}: unknown guarded_contact.response.stop_method {self.p['stop_method']}, using hold_mode")
             self.p['stop_method'] = 'hold_mode'
@@ -288,8 +288,9 @@ def trace_dir():
 def _save_json(path, data):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'w') as f:
+        with open(path + '.part', 'w') as f:
             json.dump(data, f)
+        os.replace(path + '.part', path)  # Readers never see a part written file
     except OSError:
         pass
 

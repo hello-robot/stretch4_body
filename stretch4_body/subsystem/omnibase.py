@@ -61,7 +61,7 @@ class OmniBase(Device):
                 and int(str(self.wheels[0].board_info['protocol_version'])[1:]) >= 8 
                 and int(str(self.wheels[1].board_info['protocol_version'])[1:]) >= 8 
                 and int(str(self.wheels[2].board_info['protocol_version'])[1:]) >= 8):
-                    self.set_guarded_contact_sensitivity('medium_strength')
+                    self.set_guarded_contact_sensitivity(self.guarded_contact.default_level)
         else:
             self.logger.error('Failed to start Omnibase')
         return success

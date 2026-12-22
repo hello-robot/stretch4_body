@@ -518,3 +518,24 @@ def test_models_param_lists_model_0_and_leaving_it_out_warns():
     g = GuardedContact('lift', [fake_motor()], {'models': ['model_1']}, logger)
     assert g.software_models == ['model_1'] and logger.warning.called
     assert GuardedContact('lift', [fake_motor()], {}, logger).software_models == []
+
+
+def test_default_strength_param_sets_the_starting_level():
+    from stretch4_body.core.guarded_contact import GuardedContact
+    logger = MagicMock()
+    assert GuardedContact('lift', [fake_motor()], {}, logger).default_level == 'medium_strength'
+    assert GuardedContact('lift', [fake_motor()], {'default_strength': 'low_strength'}, logger).default_level == 'low_strength'
+    assert GuardedContact('lift', [fake_motor()], {'default_strength': 'off'}, logger).default_level == 'off'
+    assert GuardedContact('lift', [fake_motor()], {'default_strength': 'sensitivity_low'}, logger).default_level == 'high_strength'
+    assert not logger.error.called
+    g = GuardedContact('lift', [fake_motor()], {'default_strength': 'bogus'}, logger)
+    assert g.default_level == 'medium_strength' and logger.warning.called
+
+
+def test_unused_sentry_params_in_yaml_are_reported():
+    from stretch4_body.core.guarded_contact_names import unused_param_warnings
+    msgs = unused_param_warnings({'sentry_guarded_contact_model': {'enabled': 1, 'sensitivity': {'lift': 0.5},
+                                                                   'drive': {'lift': {}}}}, 'user.yaml')
+    assert len(msgs) == 2 and 'default_strength' in msgs[0] and 'model_1.drive' in msgs[1]
+    assert unused_param_warnings({'sentry_guarded_contact_model': {'enabled': 0}}) == []
+    assert unused_param_warnings({}) == []

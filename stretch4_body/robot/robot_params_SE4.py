@@ -1004,7 +1004,9 @@ nominal_params={
         'wheel_diameter_m': 0.200, #Per quentin/cad
         'base_radius_m': 0.174,  # Per quentin/cad, to centerline of wheel
         # Flag to enable/disable collision detection (stops movement on unexpected effort)
-        'enable_guarded_mode': 1},
+        'enable_guarded_mode': 1,
+        'guarded_contact': {
+            'default_strength': 'medium_strength'}},  # Guarded contact strength level at startup (if enable_guarded_mode)
     'arm':{
         'usb_name': '/dev/hello-motor-arm',
         'use_vel_traj': 1,
@@ -1040,11 +1042,14 @@ nominal_params={
             # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --arm --model_sweep / --fit_model
             'models': ['model_0'],
+            # Strength level at startup: 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
+            # set_guarded_contact_sensitivity() changes it at run time
+            'default_strength': 'medium_strength',
             # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
             #   type: 'float' (go limp), 'stop' (stop where it is and hold),
             #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
             'response': {
-                'type': 'float',
+                'type': 'yield',
                 # How stop and yield stop the joint: 'hold_mode' (switch straight to the firmware's MODE_HOLD, which holds
                 # where the joint is) or 'release' (limp for release_s, then hold where the joint is in MODE_POS_TRAJ)
                 'stop_method': 'hold_mode',
@@ -1463,11 +1468,14 @@ nominal_params={
             # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --lift --model_sweep / --fit_model
             'models': ['model_0'],
+            # Strength level at startup: 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
+            # set_guarded_contact_sensitivity() changes it at run time
+            'default_strength': 'medium_strength',
             # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
             #   type: 'float' (go limp), 'stop' (stop where it is and hold),
             #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
             'response': {
-                'type': 'float',
+                'type': 'yield',
                 # How stop and yield stop the joint: 'hold_mode' (switch straight to the firmware's MODE_HOLD, which holds
                 # where the joint is) or 'release' (limp for release_s, then hold where the joint is in MODE_POS_TRAJ)
                 'stop_method': 'hold_mode',

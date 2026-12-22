@@ -66,6 +66,23 @@ def resolve_contact_strength(strength_pos, strength_neg, sensitivity_pos=None, s
     return strength_pos, strength_neg
 
 
+def unused_param_warnings(params, source=''):
+    """Messages for guarded contact params in a YAML that are no longer read, saying what to use instead."""
+    out = []
+    old = params.get('sentry_guarded_contact_model', {})
+    if isinstance(old, dict):
+        instead = {
+            'sensitivity': "the strength level a joint starts at is <joint>.guarded_contact.default_strength "
+                           "(low_strength, medium_strength or high_strength)",
+            'drive': "the drive calibration is <joint>.guarded_contact.model_1.drive (REx_joint_sweep --calibrate_force writes it there)",
+        }
+        for k in old:
+            if k != 'enabled':
+                out.append(f"{source}: sentry_guarded_contact_model.{k} is no longer used: "
+                           + instead.get(k, "model_1's settings are in <joint>.guarded_contact.model_1"))
+    return out
+
+
 def migrate_deprecated_param_names(params, source=''):
     """
     BACKWARD COMPATIBILITY: rename deprecated sensitivity keys in a params dict loaded from YAML (eg a level

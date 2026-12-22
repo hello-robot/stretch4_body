@@ -233,11 +233,12 @@ def test_contacts_are_traced_to_a_file(lift, tmp_path, monkeypatch):
     trip(lift)
     run(lift, 0.4)
     import time
-    for _ in range(100):
-        if os.listdir(tmp_path):
+    for _ in range(200):
+        if cr.latest_traces('lift'):  # Only whole files: they are written as .part, then renamed
             break
         time.sleep(0.01)
-    [name] = os.listdir(tmp_path)
+    [path] = cr.latest_traces('lift')
+    name = os.path.basename(path)
     assert name.startswith('lift_contact_')
     with open(tmp_path / name) as f:
         tr = json.load(f)
@@ -247,9 +248,15 @@ def test_contacts_are_traced_to_a_file(lift, tmp_path, monkeypatch):
     assert cr.latest_traces('lift') == [str(tmp_path / name)]
 
 
-def test_unknown_response_type_falls_back_to_float():
+def test_unknown_response_type_falls_back_to_the_default():
     from types import SimpleNamespace as NS
     from unittest.mock import MagicMock
     j = NS(name='lift', logger=MagicMock())
     r = cr.ContactResponse(j, {'type': 'bounce', 'trace': 0})
-    assert r.type == 'float' and j.logger.warning.called
+    assert r.type == 'yield' and j.logger.warning.called
+
+
+def test_yield_is_the_default_response():
+    from types import SimpleNamespace as NS
+    from unittest.mock import MagicMock
+    assert cr.ContactResponse(NS(name='lift', logger=MagicMock()), {'trace': 0}).type == 'yield'
