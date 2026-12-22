@@ -1047,9 +1047,9 @@ def fit_model(tags, bin_m=0.01):
 
     Noise: the jog moves are not used to fit the model. With the model's error over all the data, the largest
     error sustained over model_1's persistence window is found per direction and per distance since the motion
-    started (gcm.noise_envelope). It sets the guarded contact model_1 threshold at low_strength (no added force).
+    started (gcm.noise_envelope). It sets the guarded contact model_1 threshold at very_low_strength (no added force).
     It is checked first by building it from the training cycles and the first 2/3 of the jog moves, and counting
-    false trips at low_strength on the held-out cycle and the last 1/3 of the jog moves. The saved noise uses all the data.
+    false trips at very_low_strength on the held-out cycle and the last 1/3 of the jog moves. The saved noise uses all the data.
 
     On request, also saves the model as a new guarded contact calibration, which the joint's guarded contact
     model_1 loads at the next start of the Stretch Body Server (if model_1 is in its guarded_contact.models).
@@ -1245,7 +1245,7 @@ def fit_model(tags, bin_m=0.01):
         noise_check = gcm.noise_envelope(np.where(noise_sel, sustained, np.nan), travel_dir, dist)
 
         def count_false_trips(noise, sel):
-            # Trips at low_strength (no added force): in amps the force conversion cancels. One trip at most per motion.
+            # Trips at very_low_strength (no added force): in amps the force conversion cancels. One trip at most per motion.
             edges_n = np.array(gcm.NOISE_DIST_EDGES_M)
             b = np.clip(np.searchsorted(edges_n, dist, side='right') - 1, 0, len(edges_n) - 1)
             thr = noise_margin * np.where(travel_dir > 0, np.array(noise['pos'])[b], np.array(noise['neg'])[b])
@@ -1265,7 +1265,7 @@ def fit_model(tags, bin_m=0.01):
         n_motions = int(np.sum(val_sel & moving & ~np.r_[False, moving[:-1]]))
         trips = count_false_trips(noise_check, val_sel)
         print(f"\nNoise check: built from training cycles + jog moves 1-{int(2*n_jog/3)}, tested on the held-out cycle + "
-              f"jog moves {int(2*n_jog/3)+1}-{n_jog} ({n_motions} motions): {len(trips)} false trips at low_strength "
+              f"jog moves {int(2*n_jog/3)+1}-{n_jog} ({n_motions} motions): {len(trips)} false trips at very_low_strength "
               f"(noise margin {noise_margin})")
         for i in trips[:10]:
             print(f"  at {pos[i]:.3f} m, {dist[i]*1000:.1f} mm into a {'positive' if travel_dir[i] > 0 else 'negative'} motion, "
@@ -1286,7 +1286,7 @@ def fit_model(tags, bin_m=0.01):
                                                    drive['force_per_amp_N'], drive['efficiency'])
         def threshold_A(d, level, noise_A):
             return noise_margin * noise_A + m1_params.get(level, {}).get('extra_N', 0.0) / n_per_A[d]
-        sensitivities = [('low_strength', 'g', '-'), ('medium_strength', 'orange', '--'), ('high_strength', 'r', ':')]
+        sensitivities = [('very_low_strength', 'b', '-'), ('low_strength', 'g', '-'), ('medium_strength', 'orange', '--'), ('high_strength', 'r', ':')]
         added = ', '.join(f"{lv} {m1_params.get(lv, {}).get('extra_N', 0.0):g} N" for lv, _, _ in sensitivities)
         print(f"\nGuarded contact model_1 thresholds with this model (drive {drive['force_per_amp_N']} N/A, "
               f"efficiency {drive['efficiency']}, margin {noise_margin}, added force {added}):")

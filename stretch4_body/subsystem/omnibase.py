@@ -193,7 +193,7 @@ class OmniBase(Device):
 
     def set_guarded_contact_sensitivity(self, mode_name=None):
         """
-        Set the guarded contact strength level ('low_strength', 'medium_strength', 'high_strength'), which also
+        Set the guarded contact strength level ('very_low_strength', 'low_strength', 'medium_strength', 'high_strength'), which also
         turns guarded contact on (unless the enable_guarded_mode param forbids it), or 'off' to turn it off.
         None means medium_strength. The deprecated sensitivity names are still accepted.
         Returns False if nothing was turned on: an unknown name, or turning on is forbidden.

@@ -8,6 +8,7 @@ class GuardedContactSensitivity(Enum):
     Name of the sensitivity mode as defined in robot_params_SE4.
     """
 
+    very_low_strength = auto()  # Very Low Strength (not in the gamepad cycle: it has no sound file yet)
     low_strength = auto()  # Low Strength
     medium_strength = auto() # Medium Strength (default in Stretch Body)
     high_strength = auto() # High Strength

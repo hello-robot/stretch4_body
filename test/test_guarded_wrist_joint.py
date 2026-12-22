@@ -141,8 +141,10 @@ def test_robot_profiles_name_wrist_sensitivities():
     from stretch4_body.core.robot_params import RobotParams
     params = RobotParams.get_params()[1]
     sensitivities = params['wrist_pitch']['guarded_contact']
+    from stretch4_body.core.guarded_contact_names import level_with_fallback
     for mode, profile in params['robot']['guarded_contact'].items():
-        assert profile['end_of_arm'] in sensitivities, mode
+        # A level the wrist has no params for runs at its next stronger one
+        assert profile['end_of_arm'] in sensitivities or level_with_fallback(profile['end_of_arm'], sensitivities), mode
 
 
 def test_reads_current_every_cycle_in_direct_mode(wrist):

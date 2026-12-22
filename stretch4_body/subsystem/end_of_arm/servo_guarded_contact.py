@@ -78,11 +78,16 @@ class ServoGuardedContact:
 
     def get_modes(self):
         """The names GuardedWristJoint.set_guarded_contact_sensitivity() takes ('off' and the strength levels)."""
-        return ['off'] + list(self.sensitivities) if self.available else []
+        from stretch4_body.core.guarded_contact_names import available_levels
+        return ['off'] + available_levels(self.sensitivities) if self.available else []
 
     def set_sensitivity(self, name):
-        """Select a sensitivity profile by name. Returns False, leaving the current one, if it is unknown."""
-        s = self.sensitivities.get(name)
+        """
+        Select a sensitivity profile by name. A level without params uses the next stronger one (eg very_low_strength
+        runs as low_strength). Returns False, leaving the current one, if it is unknown.
+        """
+        from stretch4_body.core.guarded_contact_names import level_with_fallback
+        s = self.sensitivities.get(level_with_fallback(name, self.sensitivities))
         if s is None:
             return False
         self.sensitivity = name

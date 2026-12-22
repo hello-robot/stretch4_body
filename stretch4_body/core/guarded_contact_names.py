@@ -1,11 +1,34 @@
 """
 Names of the guarded contact sensitivities, and the DEPRECATED names they replaced.
 
-New code should use 'low_strength', 'medium_strength', 'high_strength' or 'off'. The old names are only
-accepted so that other repos (eg the stretch4_ros2 'sensitivity' parameter) and user code keep working.
+New code should use 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength' or 'off'. The old names
+are only accepted so that other repos (eg the stretch4_ros2 'sensitivity' parameter) and user code keep working.
 """
 
 DEFAULT_GUARDED_CONTACT_SENSITIVITY = 'medium_strength'
+
+# The strength levels, from the one that stops on the least force. A model (or joint) that has no params for a level
+# uses its next stronger level: eg the firmware (model_0) has nothing more sensitive than low_strength, so
+# very_low_strength runs it at low_strength, while model_1 has a very_low_strength of its own.
+STRENGTH_LEVELS = ['very_low_strength', 'low_strength', 'medium_strength', 'high_strength']
+
+
+def level_with_fallback(name, present):
+    """The level in present (names a model has params for) to use for name: name, else the next stronger one. None if none."""
+    if name in present:
+        return name
+    if name in STRENGTH_LEVELS:
+        for n in STRENGTH_LEVELS[STRENGTH_LEVELS.index(name) + 1:]:
+            if n in present:
+                return n
+    return None
+
+
+def available_levels(present):
+    """The levels a model with params for present can run: those it has, and the weaker ones that fall back to them."""
+    present = list(present)
+    return ([n for n in STRENGTH_LEVELS if level_with_fallback(n, present) is not None]
+            + [n for n in present if n not in STRENGTH_LEVELS])
 
 # BACKWARD COMPATIBILITY: deprecated name -> current name. Do not add new names here.
 DEPRECATED_ROBOT_SENSITIVITY_NAMES = {  # Robot-level profiles
@@ -73,7 +96,7 @@ def unused_param_warnings(params, source=''):
     if isinstance(old, dict):
         instead = {
             'sensitivity': "the strength level a joint starts at is <joint>.guarded_contact.default_strength "
-                           "(low_strength, medium_strength or high_strength)",
+                           "(very_low_strength, low_strength, medium_strength or high_strength)",
             'drive': "the drive calibration is <joint>.guarded_contact.model_1.drive (REx_joint_sweep --calibrate_force writes it there)",
         }
         for k in old:

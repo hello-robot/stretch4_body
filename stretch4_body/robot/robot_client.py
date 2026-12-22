@@ -286,7 +286,7 @@ class RobotClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            Name of the sensitivity mode ('off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength').
             None will reset to medium_strength.
             The old names are deprecated but still accepted, see guarded_contact_names.py.
         """
@@ -770,7 +770,7 @@ class OmniBaseClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            Name of the sensitivity mode ('off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength').
             None will reset to medium_strength.
         """
         self._queue_command("omnibase", "set_guarded_contact_sensitivity",mode_name)
@@ -987,7 +987,7 @@ class PrismaticJointClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            Name of the sensitivity mode ('off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength').
             None will reset to medium_strength.
         """
         self._queue_command(self.name, "set_guarded_contact_sensitivity",mode_name)

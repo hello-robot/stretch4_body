@@ -296,7 +296,7 @@ class Robot(RobotCore):
 
     def set_guarded_contact_sensitivity(self, mode_name=None):
         """
-        Set the guarded contact sensitivity: 'off', 'low_strength', 'medium_strength' or 'high_strength'.
+        Set the guarded contact sensitivity: 'off', 'very_low_strength', 'low_strength', 'medium_strength' or 'high_strength'.
         None resets to medium_strength. The old names are deprecated but still accepted, see guarded_contact_names.py.
         """
         mode_name = resolve_guarded_contact_name(mode_name, self.logger)

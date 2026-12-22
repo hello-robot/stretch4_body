@@ -326,7 +326,7 @@ class PrismaticJoint(Device):
 
     def set_guarded_contact_sensitivity(self, mode_name=None):
         """
-        Set the guarded contact strength level ('low_strength', 'medium_strength', 'high_strength'), which also
+        Set the guarded contact strength level ('very_low_strength', 'low_strength', 'medium_strength', 'high_strength'), which also
         turns guarded contact on, or 'off' to turn it off. None means medium_strength. The level goes to every
         model the joint runs. The deprecated sensitivity names are still accepted.
         Returns False, changing nothing, for an unknown name.

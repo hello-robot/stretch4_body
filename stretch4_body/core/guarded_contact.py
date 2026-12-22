@@ -11,14 +11,16 @@ Models:
   The wrist joints have no current-reporting firmware, so they use ServoGuardedContact instead
   (subsystem/end_of_arm/servo_guarded_contact.py), with the same names, levels and status keys.
 
-Strength levels ('low_strength', 'medium_strength', 'high_strength', or 'off') are the API: each model maps a
-level to its own thresholds. low_strength stops on the least force. The deprecated sensitivity names are still
-accepted, see guarded_contact_names.py.
+Strength levels ('very_low_strength', 'low_strength', 'medium_strength', 'high_strength', or 'off') are the API: each
+model maps a level to its own thresholds. very_low_strength stops on the least force. A model without params for a
+level uses its next stronger one (guarded_contact_names.STRENGTH_LEVELS): model_0 runs very_low_strength as
+low_strength. The deprecated sensitivity names are still accepted, see guarded_contact_names.py.
 
 While a software model is running, model_0 is the backstop: it is set to BACKSTOP_LEVEL, as the software model
 is the more sensitive one. Otherwise model_0 uses the level that was set.
 """
-from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name, DEFAULT_GUARDED_CONTACT_SENSITIVITY
+from stretch4_body.core.guarded_contact_names import (resolve_guarded_contact_name, DEFAULT_GUARDED_CONTACT_SENSITIVITY,
+                                                      available_levels, level_with_fallback)
 
 BACKSTOP_LEVEL = 'high_strength'
 
@@ -68,9 +70,12 @@ class GuardedContact:
             return DEFAULT_GUARDED_CONTACT_SENSITIVITY
         return name
 
-    def get_levels(self):
-        """The strength levels model_0 has (every model needs the same ones)."""
+    def _model_0_levels(self):
         return [k for k, v in self.motors[0].params['guarded_contact'].items() if k.endswith('_strength') and isinstance(v, dict)]
+
+    def get_levels(self):
+        """The strength levels: those model_0 has, and the weaker ones that fall back to them."""
+        return available_levels(self._model_0_levels())
 
     def get_modes(self):
         """The names set_sensitivity() takes."""
@@ -160,6 +165,7 @@ class GuardedContact:
         level = self.level
         if self.software_running and BACKSTOP_LEVEL in self.get_levels():
             level = BACKSTOP_LEVEL
+        level = level_with_fallback(level, self._model_0_levels())  # The model_0 params this level runs with
         self.firmware_level = level
         for i, motor in enumerate(self.motors):
             if not self.enabled:

@@ -1042,9 +1042,9 @@ nominal_params={
             # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --arm --model_sweep / --fit_model
             'models': ['model_0'],
-            # Strength level at startup: 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
-            # set_guarded_contact_sensitivity() changes it at run time
-            'default_strength': 'medium_strength',
+            # Strength level at startup: 'very_low_strength', 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
+            # set_guarded_contact_sensitivity() changes it at run time. The firmware (model_0) runs very_low_strength as low_strength
+            'default_strength': 'low_strength',
             # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
             #   type: 'float' (go limp), 'stop' (stop where it is and hold),
             #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
@@ -1066,8 +1066,9 @@ nominal_params={
                 'trace_post_s': 2.0},
             'model_1': {
                 # Force (N) added to the threshold at each strength level. The threshold starts just above the largest error
-                # normal motion produced in calibration, so low_strength should not trip without a contact.
-                'low_strength': {'extra_N': 0.0},
+                # normal motion produced in calibration, so very_low_strength should just not trip without a contact.
+                'very_low_strength': {'extra_N': 0.0},
+                'low_strength': {'extra_N': 5.0},
                 'medium_strength': {'extra_N': 10.0},
                 'high_strength': {'extra_N': 20.0},
                 # Multiplier on the calibrated noise, to allow for variation not seen in calibration
@@ -1078,7 +1079,8 @@ nominal_params={
                 'persistence_samples': 5,
                 # Loosen the threshold by this much per m/s of speed above the fastest motion the model was fit to
                 'overspeed_thresh_N_per_mps': 50.0,
-                # Drive calibration, to convert current error to contact force. Calibrate with REx_joint_sweep --arm --calibrate_force
+                # Drive calibration, to convert current error to contact force. REx_joint_sweep --arm --calibrate_force
+                # measures it with a force gauge and writes the result to stretch_configuration_params.yaml, which overrides this.
                 # force_per_amp_N: motor force at the joint per amp with no losses (N/A)
                 # efficiency: fraction of motor force that reaches the joint when the motor drives the load (0-1]
                 # Nominal: scaled from the lift by drive ratio (0.11 vs 0.061 m per motor rev), assuming the same motor. Efficiency 1.0 is uncalibrated.
@@ -1468,9 +1470,9 @@ nominal_params={
             # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --lift --model_sweep / --fit_model
             'models': ['model_0'],
-            # Strength level at startup: 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
-            # set_guarded_contact_sensitivity() changes it at run time
-            'default_strength': 'medium_strength',
+            # Strength level at startup: 'very_low_strength', 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
+            # set_guarded_contact_sensitivity() changes it at run time. The firmware (model_0) runs very_low_strength as low_strength
+            'default_strength': 'low_strength',
             # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
             #   type: 'float' (go limp), 'stop' (stop where it is and hold),
             #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
@@ -1492,8 +1494,9 @@ nominal_params={
                 'trace_post_s': 2.0},
             'model_1': {
                 # Force (N) added to the threshold at each strength level. The threshold starts just above the largest error
-                # normal motion produced in calibration, so low_strength should not trip without a contact.
-                'low_strength': {'extra_N': 0.0},
+                # normal motion produced in calibration, so very_low_strength should just not trip without a contact.
+                'very_low_strength': {'extra_N': 0.0},
+                'low_strength': {'extra_N': 5.0},
                 'medium_strength': {'extra_N': 10.0},
                 'high_strength': {'extra_N': 20.0},
                 # Multiplier on the calibrated noise, to allow for variation not seen in calibration
@@ -1504,11 +1507,12 @@ nominal_params={
                 'persistence_samples': 5,
                 # Loosen the threshold by this much per m/s of speed above the fastest motion the model was fit to
                 'overspeed_thresh_N_per_mps': 50.0,
-                # Drive calibration, to convert current error to contact force. Calibrate with REx_joint_sweep --lift --calibrate_force
+                # Drive calibration, to convert current error to contact force. REx_joint_sweep --lift --calibrate_force
+                # measures it with a force gauge and writes the result to stretch_configuration_params.yaml, which overrides this.
                 # force_per_amp_N: motor force at the joint per amp with no losses (N/A)
                 # efficiency: fraction of motor force that reaches the joint when the motor drives the load (0-1]
-                # Nominal: from its moving mass (URDF ~4.6kg + tool) over its gravity current (~1.9A). Efficiency 1.0 is uncalibrated.
-                'drive': {'force_per_amp_N': 25.0, 'efficiency': 1.0}}},
+                # Nominal: as measured on an SE4 lift with the SG4 gripper (Dec 2026)
+                'drive': {'force_per_amp_N': 25.7, 'efficiency': 0.784}}},
           'pinion_t': 22},
     'imu':{
         'config': {
@@ -1756,12 +1760,19 @@ nominal_params={
         'enable_rate_log':1,
         'max_rate_log_samples':10000,
         'guarded_contact':{
-            # Profiles defining how sensitive the robot should be to unexpected forces (collisions) during different activities
+            # Profiles defining how sensitive the robot should be to unexpected forces (collisions) during different activities.
+            # A joint without a level uses its next stronger one (eg the base and wrist run very_low_strength as low_strength)
             'off':{
                     'lift':'off',
                     'arm':'off',
                     'omnibase':'off',
                     'end_of_arm':'off'
+            },
+            'very_low_strength':{
+                    'lift':'very_low_strength',
+                    'arm':'very_low_strength',
+                    'omnibase':'very_low_strength',
+                    'end_of_arm':'very_low_strength'
             },
             'low_strength':{
                     'lift':'low_strength',

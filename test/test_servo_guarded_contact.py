@@ -263,3 +263,13 @@ def test_cannot_enable_without_sensitivities():
     g = ServoGuardedContact()
     assert not g.enable()
     assert not g.enabled
+
+
+def test_very_low_strength_runs_the_wrist_at_low_strength():
+    from stretch4_body.subsystem.end_of_arm.servo_guarded_contact import ServoGuardedContact
+    g = ServoGuardedContact({'enable_guarded_mode': 1,
+                             'medium_strength': {'contact_mA_pos': 150.0, 'contact_mA_neg': 150.0, 'contact_s': 0.25},
+                             'low_strength': {'contact_mA_pos': 65.0, 'contact_mA_neg': 95.0, 'contact_s': 0.1}})
+    assert g.set_sensitivity('very_low_strength') and g.sensitivity == 'very_low_strength'
+    assert (g.contact_mA_pos, g.contact_mA_neg, g.contact_s) == (65.0, 95.0, 0.1)
+    assert not g.set_sensitivity('high_strength')  # Nothing stronger to fall back to
