@@ -318,6 +318,8 @@ class GuardedContactMonitor:
         self.fallback_noise_A = fallback_noise_A
         self.n_over = 0
         self.x_start = None
+        self.onset_pos = None  # Position at the first sample of the latest run over the threshold: where the contact began
+        self.onset_dir = 0  # Travel direction then
         self.signal_filter = SignalFilter(predictor.signal_filter_hz)
         self.status = {'in_guarded_event': False, 'guarded_events': 0, 'monitoring': False,
                        'current_predicted': 0.0, 'current_residual': 0.0, 'contact_force_N': 0.0,
@@ -370,6 +372,8 @@ class GuardedContactMonitor:
             self.n_over = 0
             return False
         self.n_over += 1
+        if self.n_over == 1:
+            self.onset_pos, self.onset_dir = pos, travel_dir
         return self.n_over == self.persistence_samples
 
 
@@ -380,13 +384,14 @@ class ModelGuardedContact:
 
     It runs in software, so only where something steps it every control cycle at the rate it was calibrated
     for: under stretch_body_server, SentryGuardedContactModel calls PrismaticJoint.step_software_guarded_contact().
-    It does no I/O. The joint acts on a contact (it goes limp, see PrismaticJoint.enable_float).
+    It does no I/O. The joint acts on a contact (see core/contact_response.py).
 
     params: the joint's guarded_contact.model_1 params
         low_strength / medium_strength / high_strength: {'extra_N': force added to the noise threshold (N)}
         noise_margin, fallback_noise_A, persistence_samples, overspeed_thresh_N_per_mps, drive: see robot_params_SE4.py
 
-    A contact holds (in_event) until the next motion command for the joint arrives.
+    A contact holds (in_event), and nothing more is checked, until the joint clears it (clear_event()) when it is
+    given a new motion command.
     """
     name = 'model_1'
 
@@ -394,7 +399,6 @@ class ModelGuardedContact:
         from stretch4_body.core.stepper import Stepper
         self.motion_modes = (Stepper.MODE_POS_TRAJ, Stepper.MODE_POS_TRAJ_INCR, Stepper.MODE_VEL_TRAJ,
                              Stepper.MODE_POS_TRAJ_WAYPOINT, Stepper.MODE_POS_PID, Stepper.MODE_VEL_PID)
-        self.mode_safety = Stepper.MODE_SAFETY
         self.joint_name = joint_name
         self.params = params or {}
         self.logger = logger
@@ -470,8 +474,6 @@ class ModelGuardedContact:
         if self.monitor is None:
             return False
         ms = motor.status
-        if self.in_event and motor._command['mode'] != self.mode_safety and motor._command['stiffness'] > 0:
-            self.in_event = False  # A new motion command has arrived
         check = (enabled and motor.hw_valid and ms['pos_calibrated'] and not ms['runstop_on']
                  and not ms['in_guarded_event'] and not self.in_event
                  and ms['mode'] in self.motion_modes and ms['is_mg_moving'])
@@ -482,6 +484,16 @@ class ModelGuardedContact:
             self.monitor.status['last_current_A'] = current
             return True
         return False
+
+    def clear_event(self):
+        """End the contact, so the next motion is checked."""
+        self.in_event = False
+
+    def contact_info(self):
+        """Where the latest contact began, for the joint's contact response (ContactResponse.on_contact)."""
+        m = self.monitor
+        return {'pos': m.onset_pos, 'direction': m.onset_dir, 'force_per_amp_N': m.drive['force_per_amp_N'],
+                'force_N': m.status['contact_force_N'], 'threshold_N': m.status['threshold_N'], 'model': self.name}
 
     def describe_contact(self):
         m = self.monitor.status

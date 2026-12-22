@@ -35,6 +35,8 @@ parser.add_argument("--fit_signal", help="Current signal --fit_model fits: 'curr
 parser.add_argument("--signal_filter_hz", help="Low pass filter (Hz) on the --fit_signal before fitting; guarded contact model_1 applies the same. "
                     "0 for none. Useful on 'current_feedback', which is unfiltered", type=float, default=0.0)
 parser.add_argument("--tag", help="Tag to prefix saved data run", type=str, default="default_sweep")
+parser.add_argument("--contacts", help="With --arm/--lift: plot the joint's latest guarded contact traces (this many, default 1), "
+                    "as logged under stretch_body_server. Does not start the joint", nargs='?', type=int, const=1)
 parser.add_argument("--tune", nargs="*", help=argparse.SUPPRESS)  # Moved to REx_stepper_ctrl_tuning --compare
 parser.add_argument("--ncycle", "--nsweep", dest="ncycle", help="Number of full cycles (up then down / extend then retract)", type=int, default=3)
 
@@ -43,6 +45,18 @@ if args.tune is not None:
     joint = 'arm' if args.arm else 'lift'
     raise SystemExit(f"Gain tuning has moved: REx_stepper_ctrl_tuning --{joint} (a live view with sliders), or "
                      f"REx_stepper_ctrl_tuning --{joint} --compare <gain sets> for the side-by-side comparison.")
+
+if args.contacts is not None:
+    import stretch4_body.core.contact_response as cr
+    joint = 'arm' if args.arm else 'lift'
+    paths = cr.latest_traces(joint, args.contacts)
+    if not paths:
+        raise SystemExit(f"No {joint} contact traces in {cr.trace_dir()}. They are logged under stretch_body_server "
+                         f"while {joint}.guarded_contact.response.trace is 1 and model_1 is running.")
+    for path in paths:
+        print(path)
+    cr.plot_traces(paths)
+    raise SystemExit(0)
 
 
 if args.arm:

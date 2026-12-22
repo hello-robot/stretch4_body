@@ -1040,6 +1040,30 @@ nominal_params={
             # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --arm --model_sweep / --fit_model
             'models': ['model_0'],
+            # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
+            #   type: 'float' (go limp), 'stop' (back off to where the contact began and hold),
+            #         'yield' (as stop, then go limp if pushed on, and hold again once left still)
+            'response': {
+                'type': 'stop',
+                'backoff_m': 0.002,  # Hold this far short of where the contact began (m)
+                'backoff_vel_m': 0.02,  # Speed (m/s) and acceleration (m/s^2) of the move back
+                'backoff_accel_m': 0.2,
+                'release_s': 0.02,  # Time limp before holding, so the firmware motion generator restarts from the joint
+                'settle_s': 0.3,  # yield: time held still before the holding current is taken as the baseline
+                'baseline_s': 0.1,  # yield: time the baseline current is averaged over
+                'yield_force_N': 15.0,  # yield: a push this far over the baseline (N)...
+                'yield_persist_s': 0.2,  # ...for this long makes the joint go limp
+                'yield_idle_s': 1.0,  # yield: hold again once the joint has been still this long...
+                'yield_idle_vel_m': 0.005,  # ...under this speed (m/s)
+                'current_signal': 'current',  # Motor status current for the push measure
+                # After a contact, commands that drive further into it are refused until they stop arriving for this
+                # long (s), or the joint is stopped or reversed. 0: off
+                'latch_release_s': 0.5,
+                # Log each contact (model_1 or model_0) to <fleet>/log/guarded_contact/, from trace_pre_s before it to
+                # trace_post_s after. Plot with REx_joint_sweep --contacts
+                'trace': 1,
+                'trace_pre_s': 1.0,
+                'trace_post_s': 2.0},
             'model_1': {
                 # Force (N) added to the threshold at each strength level. The threshold starts just above the largest error
                 # normal motion produced in calibration, so low_strength should not trip without a contact.
@@ -1444,6 +1468,30 @@ nominal_params={
             # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --lift --model_sweep / --fit_model
             'models': ['model_0'],
+            # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
+            #   type: 'float' (go limp), 'stop' (back off to where the contact began and hold),
+            #         'yield' (as stop, then go limp if pushed on, and hold again once left still)
+            'response': {
+                'type': 'stop',
+                'backoff_m': 0.002,  # Hold this far short of where the contact began (m)
+                'backoff_vel_m': 0.02,  # Speed (m/s) and acceleration (m/s^2) of the move back
+                'backoff_accel_m': 0.2,
+                'release_s': 0.02,  # Time limp before holding, so the firmware motion generator restarts from the joint
+                'settle_s': 0.3,  # yield: time held still before the holding current is taken as the baseline
+                'baseline_s': 0.1,  # yield: time the baseline current is averaged over
+                'yield_force_N': 15.0,  # yield: a push this far over the baseline (N)...
+                'yield_persist_s': 0.2,  # ...for this long makes the joint go limp
+                'yield_idle_s': 1.0,  # yield: hold again once the joint has been still this long...
+                'yield_idle_vel_m': 0.005,  # ...under this speed (m/s)
+                'current_signal': 'current',  # Motor status current for the push measure
+                # After a contact, commands that drive further into it are refused until they stop arriving for this
+                # long (s), or the joint is stopped or reversed. 0: off
+                'latch_release_s': 0.5,
+                # Log each contact (model_1 or model_0) to <fleet>/log/guarded_contact/, from trace_pre_s before it to
+                # trace_post_s after. Plot with REx_joint_sweep --contacts
+                'trace': 1,
+                'trace_pre_s': 1.0,
+                'trace_post_s': 2.0},
             'model_1': {
                 # Force (N) added to the threshold at each strength level. The threshold starts just above the largest error
                 # normal motion produced in calibration, so low_strength should not trip without a contact.

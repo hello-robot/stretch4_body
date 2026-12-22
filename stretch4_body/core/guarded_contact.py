@@ -138,6 +138,12 @@ class GuardedContact:
         self.update_status()
         return tripped
 
+    def clear_software_events(self):
+        """End the software models' contacts (the joint has a new motion command), so they watch the next motion."""
+        for m in self.software.values():
+            m.clear_event()
+        self.update_status()
+
     # ---- model_0 -----------------------------------------------------------------------------------
 
     def _apply(self):

@@ -422,12 +422,18 @@ def test_base_guarded_contact_respects_its_enable_param():
 
 def test_joint_goes_limp_on_a_software_contact():
     from stretch4_body.core.prismatic_joint import PrismaticJoint
+    from stretch4_body.core.contact_response import ContactResponse
     g, motor = make_guarded_contact(software=True)
     g.set_sensitivity('medium_strength')
     g.set_software_running(True)
+    motor.status.update({'runstop_on': 0, 'is_mg_moving': 0, 'current': 0.0})
+    motor._command = {'mode': 5, 'x_des': 0.0, 'v_des': 0.0, 'a_des': 0.0, 'stiffness': 1.0, 'incr_trigger': 0}
     j = NS(guarded_contact=g, motor=motor, status={'pos': 0.4, 'vel': 0.1, 'in_guarded_event': False},
            enable_float=MagicMock(), logger=MagicMock(), name='lift')
+    j.contact_response = ContactResponse(j, {'type': 'float', 'trace': 0})
     g.software['model_1'].describe_contact = lambda: ''
+    g.software['model_1'].contact_info = lambda: {'pos': 0.4, 'direction': 1, 'force_per_amp_N': 25.0}
+    g.software['model_1'].clear_event = lambda: None
     PrismaticJoint.step_software_guarded_contact(j)
     j.enable_float.assert_not_called()
     g.software['model_1'].trip = True
@@ -458,7 +464,7 @@ def test_model_1_without_a_model_file_does_not_load(tmp_path):
     assert m.step(True, MagicMock(), 0.0, 0.0) is False
 
 
-def test_model_1_trips_and_clears_on_the_next_motion_command(tmp_path):
+def test_model_1_trips_reports_where_the_contact_began_and_clears_when_told(tmp_path):
     from stretch4_body.core.stepper import Stepper
     write_model(str(tmp_path), 'lift_fstate_table_20260101-000000.json')
     m = gcm.ModelGuardedContact('lift', model_1_params(), MagicMock())
@@ -476,10 +482,12 @@ def test_model_1_trips_and_clears_on_the_next_motion_command(tmp_path):
         if tripped:
             break
     assert tripped and m.in_event and k >= 100
-    motor._command['stiffness'] = 0.0  # The joint goes limp (enable_float)
-    assert m.step(True, motor, x, 0.0) is False and m.in_event  # Holds while the joint is floating...
-    motor._command['stiffness'] = 1.0  # ...and clears on the next motion command
-    m.step(True, motor, x, 0.0)
+    info = m.contact_info()
+    onset_k = 100  # The first sample over the threshold (persistence_samples is 3)
+    assert info['direction'] == 1 and info['pos'] == pytest.approx(0.001 * (onset_k + 1)) and info['force_per_amp_N'] == 1.0
+    motor._command['stiffness'] = 1.0  # A command alone no longer clears it: the joint's contact response decides
+    assert m.step(True, motor, x, 0.0) is False and m.in_event
+    m.clear_event()
     assert not m.in_event
 
 

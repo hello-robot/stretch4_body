@@ -5,6 +5,7 @@ from stretch4_body.core.stepper import Stepper, StepperStatus
 from stretch4_body.core.device import Device
 from stretch4_body.core.guarded_contact_names import resolve_contact_strength
 from stretch4_body.core.guarded_contact import GuardedContact
+from stretch4_body.core.contact_response import ContactResponse
 
 import stretch4_body.core.hello_utils as hu
 import time
@@ -41,6 +42,7 @@ class PrismaticJoint(Device):
                                    'user': [None, None]}
 
         self.guarded_contact = GuardedContact(self.name, [self.motor], self.params.get('guarded_contact'), self.logger)
+        self.contact_response = ContactResponse(self, (self.params.get('guarded_contact') or {}).get('response'))
         self.status: "PrismaticJointStatus" = {'timestamp_pc': 0, 
                                                'pos': 0.0, 
                                                'vel': 0.0, 
@@ -51,7 +53,8 @@ class PrismaticJoint(Device):
                                                'soft_motion_limits': self.get_soft_motion_limits(),
                                                'at_limit':{'pos': False, 'neg': False},
                                                'in_guarded_event': False,
-                                               'guarded_contact': self.guarded_contact.status}
+                                               'guarded_contact': self.guarded_contact.status,
+                                               'contact_response': self.contact_response.status}
 
         self.in_vel_brake_zone = False
         self.in_vel_mode = False 
@@ -220,17 +223,41 @@ class PrismaticJoint(Device):
         return True
 
     def step_software_guarded_contact(self):
-        """Called every control cycle by SentryGuardedContactModel. On a contact the joint goes limp."""
-        name = self.guarded_contact.step_software(self.motor, self.status['pos'], self.status['vel'])
+        """
+        Called every control cycle by SentryGuardedContactModel. On a contact the joint responds as its
+        guarded_contact.response params say (float, stop or yield, see core/contact_response.py) until it is given
+        a new motion command.
+        """
+        gc, response = self.guarded_contact, self.contact_response
+        if response.check_takeover():
+            gc.clear_software_events()  # A new motion command: watch it
+        if not gc.enabled and response.state != 'idle':
+            response.reset()
+        name = gc.step_software(self.motor, self.status['pos'], self.status['vel'])
         if name is not None:
-            self.enable_float()  # A new motion command re-engages the joint
+            response.on_contact(gc.software[name].contact_info())
             self.logger.info(f"{self.name.capitalize()}: guarded contact ({name}) at {self.status['pos']:.3f} m, "
-                             f"{self.guarded_contact.software[name].describe_contact()}")
-        self.status['in_guarded_event'] = self.guarded_contact.status['in_guarded_event']
+                             f"{gc.software[name].describe_contact()}. Response: {response.type}")
+        response.step()
+        self.status['in_guarded_event'] = gc.status['in_guarded_event']
+
+    def set_contact_response(self, name):
+        """What the joint does on a software guarded contact: 'float', 'stop' or 'yield'. Returns False for an unknown name."""
+        return self.contact_response.set_type(name)
+
+    def _contact_latch_allows(self, direction, what):
+        """False, with a message, if a motion command in direction (+1/-1/0) drives into a guarded contact just made."""
+        if self.contact_response.allow(direction):
+            return True
+        self.logger.info(f"{self.name.capitalize()}: {what} toward the guarded contact ignored, until such commands stop for "
+                         f"{self.contact_response.p['latch_release_s']} s or the joint is stopped or reversed",
+                         extra={'throttle_s': 1.0})
+        return False
 
     def pause_software_guarded_contact(self):
         """Stop running the software models (eg while a routine moves the joint). model_0 returns to the set level."""
         self.guarded_contact.set_software_running(False)
+        self.contact_response.reset()
 
     def resume_software_guarded_contact(self):
         self.guarded_contact.set_software_running(True)
@@ -342,6 +369,11 @@ class PrismaticJoint(Device):
                 extra={'throttle_s': 1.0}
             )
             return
+
+        if not self._contact_latch_allows((v_m > 0) - (v_m < 0), 'set_velocity'):
+            return
+        if v_m == 0 and self.contact_response.absorbs_stop():
+            return  # Teleop sends zero velocity while idle: leave the contact response (hold, or limp) running
 
         v_m=min(self.params['motion']['max']['vel_m'],v_m) if v_m>=0 else max(-1*self.params['motion']['max']['vel_m'],v_m)
         v_r = self.translate_m_to_motor_rad(v_m)
@@ -499,6 +531,10 @@ class PrismaticJoint(Device):
             )
             return
 
+        dx = x_m - self.status['pos']
+        if not self._contact_latch_allows((dx > 0.0005) - (dx < -0.0005), 'move_to'):
+            return
+
         if stiffness is not None:
             stiffness = max(0.0, min(1.0, stiffness))
         else:
@@ -576,6 +612,9 @@ class PrismaticJoint(Device):
                 'In collision. Motion disabled in direction %s for %s. Not executing move_by' % ('neg', self.name),
                 extra={'throttle_s': 1.0}
             )
+            return
+
+        if not self._contact_latch_allows((x_m > 0) - (x_m < 0), 'move_by'):
             return
 
         if stiffness is not None:
@@ -1078,4 +1117,5 @@ class PrismaticJointStatus(TypedDict):
     in_collision_stop: PrismaticJointCollisionStatus
     in_guarded_event: bool  # A contact from any guarded contact model (motor.in_guarded_event is the firmware's alone)
     guarded_contact: dict  # See core/guarded_contact.GuardedContact.update_status
+    contact_response: dict  # See core/contact_response.ContactResponse.status
     braking_distance: float 
