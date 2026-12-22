@@ -1044,10 +1044,13 @@ nominal_params={
             #   type: 'float' (go limp), 'stop' (stop where it is and hold),
             #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
             'response': {
-                'type': 'stop',
-                'release_s': 0.02,  # Time limp before holding, so the firmware motion generator stops with the joint
+                'type': 'float',
+                # How stop and yield stop the joint: 'hold_mode' (switch straight to the firmware's MODE_HOLD, which holds
+                # where the joint is) or 'release' (limp for release_s, then hold where the joint is in MODE_POS_TRAJ)
+                'stop_method': 'hold_mode',
+                'release_s': 0.02,
                 'yield_delay_s': 0.0,  # yield: time held at full stiffness before relaxing
-                'yield_ramp_s': 2.0,  # yield: time to relax from full stiffness to limp
+                'yield_ramp_s': 1.0,  # yield: time to relax from full stiffness to limp
                 # After a contact, commands that drive further into it are refused until they stop arriving for this
                 # long (s), or the joint is stopped or reversed. 0: off
                 'latch_release_s': 0.5,
@@ -1464,10 +1467,13 @@ nominal_params={
             #   type: 'float' (go limp), 'stop' (stop where it is and hold),
             #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
             'response': {
-                'type': 'stop',
-                'release_s': 0.02,  # Time limp before holding, so the firmware motion generator stops with the joint
+                'type': 'float',
+                # How stop and yield stop the joint: 'hold_mode' (switch straight to the firmware's MODE_HOLD, which holds
+                # where the joint is) or 'release' (limp for release_s, then hold where the joint is in MODE_POS_TRAJ)
+                'stop_method': 'hold_mode',
+                'release_s': 0.02,
                 'yield_delay_s': 0.0,  # yield: time held at full stiffness before relaxing
-                'yield_ramp_s': 2.0,  # yield: time to relax from full stiffness to limp
+                'yield_ramp_s': 1.0,  # yield: time to relax from full stiffness to limp
                 # After a contact, commands that drive further into it are refused until they stop arriving for this
                 # long (s), or the joint is stopped or reversed. 0: off
                 'latch_release_s': 0.5,

@@ -7,8 +7,12 @@ Response types (the joint's guarded_contact.response.type param):
   yield  Stop where the joint is, then after yield_delay_s relax the stiffness smoothly to 0 over yield_ramp_s,
          ending limp. While stiffness is part way down the joint acts as a softening spring about where it stopped.
 
-To stop where it is, the joint first goes limp for release_s, so that the firmware's motion generator follows the
-joint instead of carrying on into the contact, then holds at the position it has then.
+How stop and yield stop the joint (stop_method):
+  hold_mode  Switch straight to the firmware's MODE_HOLD, which holds the position the joint has at the switch, with
+             no motion generator to carry on into the contact. Stiffness 0 in MODE_HOLD is limp (feedforward only).
+             The PID integrator is not cleared, so the hold may keep some of the force built up against the contact.
+  release    Go limp for release_s, so the firmware's motion generator follows the joint, then hold where the joint is
+             with MODE_POS_TRAJ. Clears the integrator, but the joint may move a little while limp.
 
 The response runs until the joint is given a motion command (any change to its motor command other than the
 response's own; a zero velocity command does not count, see absorbs_stop), or until the runstop or the firmware
@@ -33,10 +37,11 @@ from stretch4_body.core.stepper import Stepper
 RESPONSE_TYPES = ('float', 'stop', 'yield')
 
 DEFAULT_PARAMS = {
-    'type': 'stop',
-    'release_s': 0.02,       # Time limp before holding, so the firmware's motion generator stops with the joint
+    'type': 'float',
+    'stop_method': 'hold_mode',  # How stop and yield stop the joint: 'hold_mode' or 'release'
+    'release_s': 0.02,       # release: time limp before holding, so the firmware's motion generator stops with the joint
     'yield_delay_s': 0.0,    # yield: time held at full stiffness before relaxing
-    'yield_ramp_s': 2.0,     # yield: time to relax from full stiffness to limp
+    'yield_ramp_s': 1.0,     # yield: time to relax from full stiffness to limp
     'latch_release_s': 0.5,  # 0 turns the latch off
     'trace': 1,
     'trace_pre_s': 1.0,
@@ -63,8 +68,11 @@ class ContactResponse:
         self.p.update(params or {})
         if self.p['type'] not in RESPONSE_TYPES:
             joint.logger.warning(f"{joint.name}: unknown guarded_contact.response.type {self.p['type']}, "
-                                 f"using stop. Choose from {', '.join(RESPONSE_TYPES)}")
-            self.p['type'] = 'stop'
+                                 f"using float. Choose from {', '.join(RESPONSE_TYPES)}")
+            self.p['type'] = 'float'
+        if self.p['stop_method'] not in ('hold_mode', 'release'):
+            joint.logger.warning(f"{joint.name}: unknown guarded_contact.response.stop_method {self.p['stop_method']}, using hold_mode")
+            self.p['stop_method'] = 'hold_mode'
         self.clock = clock
         self.state = IDLE
         self.t_state = 0.0
@@ -109,9 +117,12 @@ class ContactResponse:
         now = self.clock()
         self.latch_dir, self.latch_ts = (1 if info.get('direction', 0) >= 0 else -1), now
         self.status['contacts'] += 1
-        self.joint.enable_float()
-        self._sent_now()
-        self._set_state(FLOATING if self.p['type'] == 'float' else RELEASING, now)
+        if self.p['type'] != 'float' and self.p['stop_method'] == 'hold_mode':
+            self._start_hold(self.joint.status['pos'], now)  # The firmware holds where the joint is at the switch
+        else:
+            self.joint.enable_float()
+            self._sent_now()
+            self._set_state(FLOATING if self.p['type'] == 'float' else RELEASING, now)
         if self.trace is not None:
             self.trace.trigger(dict(info, source='software', response=self.p['type']))
 
@@ -127,11 +138,7 @@ class ContactResponse:
         if self.state in ACTIVE and (ms['runstop_on'] or firmware_event):
             self._set_state(PASSIVE)  # The firmware has the joint in safety mode; a motion command takes it back
         elif self.state == RELEASING and now - self.t_state >= self.p['release_s']:
-            # Limp, the motion generator has followed the joint: hold where it is, with no motion
-            self.hold_target = self._clip(j.status['pos'])
-            self._command_hold(1.0)
-            self.status['hold_pos_m'] = self.hold_target
-            self._set_state(HOLDING, now)
+            self._start_hold(j.status['pos'], now)  # Limp, the motion generator has followed the joint: no motion
         elif self.state == HOLDING and self.p['type'] == 'yield' and now - self.t_state >= self.p['yield_delay_s']:
             self._set_state(YIELDING, now)
         if self.state == YIELDING:
@@ -140,8 +147,11 @@ class ContactResponse:
             if stiffness > 0.0:
                 self._command_hold(stiffness)
             else:
-                j.enable_float()  # Limp, with the motion generator following the joint, as for float
-                self._sent_now()
+                if self.p['stop_method'] == 'hold_mode':
+                    self._command_hold(0.0)  # Limp in MODE_HOLD (enable_float would leave MODE_HOLD for safety mode)
+                else:
+                    j.enable_float()  # Limp, with the motion generator following the joint, as for float
+                    self._sent_now()
                 self._set_state(FLOATING, now)
 
         self.status['state'] = self.state
@@ -198,13 +208,25 @@ class ContactResponse:
         lo, hi = self.joint.get_soft_motion_limits()
         return min(max(x, lo), hi)
 
+    def _start_hold(self, pos, now):
+        self.hold_target = self._clip(pos)
+        self._command_hold(1.0)
+        self.status['hold_pos_m'] = self.hold_target
+        self._set_state(HOLDING, now)
+
     def _command_hold(self, stiffness):
-        """Hold at hold_target with this stiffness."""
+        """
+        Hold with this stiffness: in MODE_HOLD (the firmware holds the position the joint had when the mode was
+        entered), or with release at hold_target in MODE_POS_TRAJ.
+        """
         j = self.joint
         c = j.motor._command
-        j.motor.set_command(mode=Stepper.MODE_POS_TRAJ, x_des=j.translate_m_to_motor_rad(self.hold_target),
-                            v_des=j.vel_r, a_des=j.accel_r, stiffness=stiffness, i_feedforward=j.get_i_feedforward(),
-                            coeff_sensitivity_pos=c.get('coeff_sensitivity_pos'), coeff_sensitivity_neg=c.get('coeff_sensitivity_neg'))
+        coeffs = dict(coeff_sensitivity_pos=c.get('coeff_sensitivity_pos'), coeff_sensitivity_neg=c.get('coeff_sensitivity_neg'))
+        if self.p['stop_method'] == 'hold_mode':
+            j.motor.set_command(mode=Stepper.MODE_HOLD, stiffness=stiffness, i_feedforward=j.get_i_feedforward(), **coeffs)
+        else:
+            j.motor.set_command(mode=Stepper.MODE_POS_TRAJ, x_des=j.translate_m_to_motor_rad(self.hold_target),
+                                v_des=j.vel_r, a_des=j.accel_r, stiffness=stiffness, i_feedforward=j.get_i_feedforward(), **coeffs)
         self._sent_now()
 
     def _sample(self, now, ms):

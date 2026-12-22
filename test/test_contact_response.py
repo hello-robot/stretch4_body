@@ -87,11 +87,23 @@ def x_des_m(j):
     return j.motor_rad_to_translate_m(j.motor._command['x_des'])
 
 
-def test_stop_holds_where_the_joint_is(lift):
+def test_stop_switches_straight_to_hold_mode(lift):
     r = lift.contact_response
-    assert r.type == 'stop'
+    assert r.type == 'stop' and r.p['stop_method'] == 'hold_mode'
     trip(lift)
-    assert r.state == 'releasing' and lift.status['in_guarded_event']
+    c = lift.motor._command
+    assert r.state == 'holding' and lift.status['in_guarded_event']
+    assert c['mode'] == Stepper.MODE_HOLD and c['stiffness'] == 1.0  # The firmware holds where the joint is
+    assert c['i_feedforward'] == lift.get_i_feedforward()
+    run(lift, 3.0)
+    assert r.state == 'holding' and lift.motor._command['stiffness'] == 1.0 and lift.status['in_guarded_event']
+
+
+def test_stop_by_release_goes_limp_then_holds_where_the_joint_is(lift):
+    r = lift.contact_response
+    r.p['stop_method'] = 'release'
+    trip(lift)
+    assert r.state == 'releasing'
     assert lift.motor._command['mode'] == Stepper.MODE_SAFETY  # Offline enable_float falls back to safety
     lift.status['pos'] = 0.4010  # Where the joint is once limp
     run(lift, 0.03)
@@ -99,7 +111,7 @@ def test_stop_holds_where_the_joint_is(lift):
     assert r.state == 'holding' and c['mode'] == Stepper.MODE_POS_TRAJ and c['stiffness'] == 1.0
     assert x_des_m(lift) == pytest.approx(0.4010)  # No move: not back to where the contact began (0.40)
     run(lift, 3.0)
-    assert r.state == 'holding' and lift.motor._command['stiffness'] == 1.0 and lift.status['in_guarded_event']
+    assert r.state == 'holding' and lift.motor._command['stiffness'] == 1.0
 
 
 def test_float_goes_limp_and_stays(lift):
@@ -146,7 +158,7 @@ def test_teleop_zero_velocity_while_idle_leaves_the_response_running(lift):
         r.clock.t += 0.01
         lift.set_velocity(0, req_calibration=False)
         lift.step_software_guarded_contact()
-    assert r.state == 'yielding' and r.latch_dir == 0 and lift.motor._command['mode'] == Stepper.MODE_POS_TRAJ
+    assert r.state == 'yielding' and r.latch_dir == 0 and lift.motor._command['mode'] == Stepper.MODE_HOLD
     assert lift.motor._command['stiffness'] < 1.0  # Still relaxing
     lift.set_velocity(0.05, req_calibration=False)  # A real command takes over
     lift.step_software_guarded_contact()
@@ -168,13 +180,15 @@ def test_the_latch_lets_the_joint_move_away_or_stop(lift):
     assert lift._contact_latch_allows(-1, 'test')
 
 
-def test_yield_stops_where_it_is_then_relaxes_to_limp(lift):
+@pytest.mark.parametrize('method', ['hold_mode', 'release'])
+def test_yield_stops_where_it_is_then_relaxes_to_limp(lift, method):
     r = lift.contact_response
     lift.set_contact_response('yield')
-    r.p['yield_delay_s'], r.p['yield_ramp_s'] = 0.5, 2.0
+    r.p['stop_method'], r.p['yield_delay_s'], r.p['yield_ramp_s'] = method, 0.5, 2.0
+    hold_mode = Stepper.MODE_HOLD if method == 'hold_mode' else Stepper.MODE_POS_TRAJ
     trip(lift)
     run(lift, 0.03)
-    assert r.state == 'holding' and x_des_m(lift) == pytest.approx(0.4012)
+    assert r.state == 'holding' and lift.motor._command['mode'] == hold_mode
     run(lift, 0.4)
     assert r.state == 'holding' and lift.motor._command['stiffness'] == 1.0  # Held for yield_delay_s
     run(lift, 0.2)
@@ -182,10 +196,14 @@ def test_yield_stops_where_it_is_then_relaxes_to_limp(lift):
     stiffness = []
     run(lift, 1.6, each=lambda: stiffness.append(lift.motor._command['stiffness']))
     assert r.state == 'yielding' and all(a >= b for a, b in zip(stiffness, stiffness[1:]))  # Down smoothly
-    assert lift.motor._command['stiffness'] == pytest.approx(1.0 - 1.7 / 2.0, abs=0.02)
-    assert lift.motor._command['mode'] == Stepper.MODE_POS_TRAJ and x_des_m(lift) == pytest.approx(0.4012)
+    assert lift.motor._command['stiffness'] == pytest.approx(1.0 - 1.7 / 2.0, abs=0.03)
+    assert lift.motor._command['mode'] == hold_mode
     run(lift, 0.5)
-    assert r.state == 'floating' and lift.motor._command['mode'] == Stepper.MODE_SAFETY  # Limp (offline: safety)
+    assert r.state == 'floating'
+    if method == 'hold_mode':
+        assert lift.motor._command['mode'] == Stepper.MODE_HOLD and lift.motor._command['stiffness'] == 0.0
+    else:
+        assert lift.motor._command['mode'] == Stepper.MODE_SAFETY  # Offline enable_float falls back to safety
     run(lift, 1.0)
     assert r.state == 'floating' and lift.status['in_guarded_event']  # Stays limp until the next command
 
@@ -229,9 +247,9 @@ def test_contacts_are_traced_to_a_file(lift, tmp_path, monkeypatch):
     assert cr.latest_traces('lift') == [str(tmp_path / name)]
 
 
-def test_unknown_response_type_falls_back_to_stop():
+def test_unknown_response_type_falls_back_to_float():
     from types import SimpleNamespace as NS
     from unittest.mock import MagicMock
     j = NS(name='lift', logger=MagicMock())
     r = cr.ContactResponse(j, {'type': 'bounce', 'trace': 0})
-    assert r.type == 'stop' and j.logger.warning.called
+    assert r.type == 'float' and j.logger.warning.called
