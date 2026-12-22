@@ -1636,6 +1636,7 @@ nominal_params={
         'sentry_limit_vel_on_pose',
         'sentry_omnibase_guarded_contact', 
         'sentry_guarded_contact_model',
+        'sentry_guarded_contact_sound',
         'sentry_cpu_temp',
         'sentry_eye_animations',
         'sentry_tool_swap']},
@@ -1663,6 +1664,15 @@ nominal_params={
         'py_class_name': 'SentrySelfCollision',
         'urdf_joints_to_sentry':['lift_joint','arm_l1_joint','arm_l2_joint','arm_l3_joint','arm_l4_joint','wrist_yaw_joint','wrist_pitch_joint','wrist_roll_joint'],
         'required_subsystems': ['arm', 'lift','end_of_arm'],
+        'enabled': 1,
+    },
+    'sentry_guarded_contact_sound': {
+        # Plays a sound when a guarded contact starts on any joint (lift, arm, base, wrist; any model)
+        'py_module_name': 'stretch4_body.behavior.sentries.sentry_guarded_contact_sound',
+        'py_class_name': 'SentryGuardedContactSound',
+        'required_subsystems': [],
+        'sound': 'water_drop.wav',  # In stretch4_body/media. The same as for a self collision
+        'min_interval_s': 0.5,  # Contacts this soon after a sound share it
         'enabled': 1,
     },
     'sentry_omnibase_guarded_contact': {
