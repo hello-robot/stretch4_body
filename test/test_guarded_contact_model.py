@@ -400,7 +400,7 @@ def test_off_turns_off_every_model_and_unknown_names_change_nothing():
     m.trip = True
     assert g.step_software(motor, 0.0, 0.1) is None  # Off means off for software models too
     assert g.set_sensitivity('bogus') is False and not g.enabled
-    assert g.set_sensitivity('sensitivity_high') and g.level == 'low_strength'  # Deprecated name still accepted
+    assert g.set_sensitivity('sensitivity_high') and g.level == 'very_low_strength'  # Deprecated name still accepted
 
 
 def test_firmware_contact_is_reported_with_its_source():
@@ -507,7 +507,7 @@ def test_wrist_reports_the_common_guarded_contact_status():
     s = g.get_status()
     assert s['enabled'] is True and s['sensitivity'] == 'medium_strength' and s['models'] == ['servo_current']
     assert s['in_guarded_event'] is False and s['source'] is None
-    assert g.get_modes() == ['off', 'very_low_strength', 'low_strength', 'medium_strength']  # The weaker ones fall back to medium
+    assert g.get_modes() == ['off', 'medium_strength']
 
 
 def test_models_param_lists_model_0_and_leaving_it_out_warns():
@@ -541,22 +541,34 @@ def test_unused_sentry_params_in_yaml_are_reported():
     assert unused_param_warnings({}) == []
 
 
-def test_a_level_a_model_lacks_runs_at_its_next_stronger_one():
-    from stretch4_body.core.guarded_contact_names import level_with_fallback, available_levels
-    assert level_with_fallback('very_low_strength', ['low_strength', 'high_strength']) == 'low_strength'
-    assert level_with_fallback('low_strength', ['medium_strength', 'high_strength']) == 'medium_strength'
-    assert level_with_fallback('high_strength', ['low_strength']) is None
-    assert level_with_fallback('custom', ['custom']) == 'custom' and level_with_fallback('bogus', ['low_strength']) is None
-    assert available_levels(['low_strength', 'high_strength']) == ['very_low_strength', 'low_strength', 'medium_strength', 'high_strength']
+def test_every_joint_has_params_for_every_level():
+    from stretch4_body.core.robot_params import RobotParams
+    from stretch4_body.core.guarded_contact_names import STRENGTH_LEVELS, missing_levels
+    p = RobotParams.get_params()[1]
+    for name in ('hello-motor-lift', 'hello-motor-arm', 'hello-motor-omni-0', 'hello-motor-omni-1', 'hello-motor-omni-2',
+                 'wrist_yaw', 'wrist_pitch', 'wrist_roll'):
+        assert missing_levels(p[name]['guarded_contact']) == [], name
+    for joint in ('lift', 'arm'):
+        assert missing_levels(p[joint]['guarded_contact']['model_1']) == [], joint
+    coeffs = [p['hello-motor-lift']['guarded_contact'][n]['coeff_sensitivity_pos'] for n in STRENGTH_LEVELS]
+    assert coeffs == [0.0, 0.2, 0.5, 1.0]
+    assert 'guarded_contact' not in p['robot']  # No robot-level profiles
 
 
-def test_very_low_strength_runs_the_firmware_at_low_strength():
+def test_missing_level_params_are_reported():
+    from stretch4_body.core.guarded_contact import GuardedContact
+    params = dict(lift_motor_params())
+    params['guarded_contact'] = {k: v for k, v in params['guarded_contact'].items() if k != 'very_low_strength'}
+    logger = MagicMock()
+    GuardedContact('lift', [MagicMock(hw_valid=True, params=params, status={'in_guarded_event': 0})], {}, logger)
+    assert logger.error.called and 'very_low_strength' in logger.error.call_args[0][0]
+
+def test_each_level_sets_its_own_firmware_coefficient():
     g, motor = make_guarded_contact()
-    assert 'very_low_strength' in g.get_levels() and 'very_low_strength' in g.get_modes()
-    assert g.set_sensitivity('very_low_strength') and g.level == 'very_low_strength'
-    assert last_coeffs(motor) == (0.0, 0.0)  # low_strength's coefficients
-    assert g.status['sensitivity'] == 'very_low_strength' and g.status['model_0']['level'] == 'low_strength'
-
+    assert g.get_modes() == ['off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength']
+    for name, coeff in (('very_low_strength', 0.0), ('low_strength', 0.2), ('medium_strength', 0.5), ('high_strength', 1.0)):
+        assert g.set_sensitivity(name) and last_coeffs(motor) == (coeff, coeff)
+        assert g.status['sensitivity'] == name and g.status['model_0']['level'] == name
 
 def test_model_1_levels_include_very_low_strength(tmp_path):
     write_model(str(tmp_path), 'lift_fstate_table_20260101-000000.json')
@@ -564,8 +576,6 @@ def test_model_1_levels_include_very_low_strength(tmp_path):
                                                          'medium_strength': 10.0, 'high_strength': 20.0}), MagicMock())
     assert m.set_level('very_low_strength') and m.extra_N == 0.0
     assert m.set_level('low_strength') and m.extra_N == 5.0
-    m = gcm.ModelGuardedContact('lift', model_1_params({'low_strength': 3.0, 'high_strength': 20.0}), MagicMock())
-    assert m.set_level('very_low_strength') and m.extra_N == 3.0  # Older params without it: next stronger level
 
 
 def test_se4_lift_defaults():

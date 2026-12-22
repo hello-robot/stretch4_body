@@ -702,9 +702,6 @@ def build_model(tags):
         c_acc_neg = gains.get('coeff_acc_neg', 0.0)
         c_int_neg = gains.get('coeff_intercept_neg', 0.0)
         
-        sens_def = guarded.get('medium_strength', {})
-        sens_hi = guarded.get('low_strength', {})
-        sens_lo = guarded.get('high_strength', {})
         
         def eff_to_amps(e):
             mA_per_tick = (3300.0 / 4096.0) / 0.424
@@ -713,11 +710,9 @@ def build_model(tags):
         x_horiz = [range_m[0], range_m[1]]
         
         # Extending threshold
-        for sens_name, sens_dict, color, style in [
-            ('Default', sens_def, 'g', '--'),
-            ('High', sens_hi, 'm', ':'),
-            ('Low', sens_lo, 'c', '-.')
-        ]:
+        for sens_name, color, style in [('very_low_strength', 'b', '-'), ('low_strength', 'm', ':'),
+                                        ('medium_strength', 'g', '--'), ('high_strength', 'c', '-.')]:
+            sens_dict = guarded.get(sens_name, {})
             c_sens_p = sens_dict.get('coeff_sensitivity_pos', 0.0)
             eff_pos = c_acc_pos * root_a_des + c_int_pos + c_sens_p * 1500.0
             amp_pos = eff_to_amps(eff_pos)

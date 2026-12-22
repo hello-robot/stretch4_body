@@ -388,7 +388,6 @@ class ModelGuardedContact:
 
     params: the joint's guarded_contact.model_1 params
         very_low_strength / low_strength / medium_strength / high_strength: {'extra_N': force added to the noise threshold (N)}
-            A level without params uses the next stronger one
         noise_margin, fallback_noise_A, persistence_samples, overspeed_thresh_N_per_mps, drive: see robot_params_SE4.py
 
     A contact holds (in_event), and nothing more is checked, until the joint clears it (clear_event()) when it is
@@ -445,8 +444,7 @@ class ModelGuardedContact:
 
     def set_level(self, name):
         """Select a strength level. Returns False, leaving the present one, if this model has no such level."""
-        from stretch4_body.core.guarded_contact_names import level_with_fallback
-        lv = self.levels.get(level_with_fallback(name, self.levels))
+        lv = self.levels.get(name)
         if lv is None:
             return False
         self.level = name

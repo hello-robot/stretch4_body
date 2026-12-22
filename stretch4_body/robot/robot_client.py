@@ -13,6 +13,7 @@ from stretch4_body.core.feetech.feetech_SM_hello import FeetechSMHelloStatus
 from stretch4_body.core.guarded_contact_names import (
     DEPRECATED_JOINT_SENSITIVITY_NAMES,
     DEPRECATED_ROBOT_SENSITIVITY_NAMES,
+    GUARDED_CONTACT_MODES,
     resolve_contact_strength,
     resolve_guarded_contact_name,
     with_deprecated_names,
@@ -294,15 +295,15 @@ class RobotClient(SubsystemClient):
         if mode_name not in self.get_guarded_contact_modes():
             self.logger.error(f"set_guarded_contact_sensitivity: Invalid mode name: {mode_name}")
             return
-        for s in self.subsystems:
-            if hasattr(self.subsystems[s], 'set_guarded_contact_sensitivity') and s in self.params['guarded_contact'][mode_name]:
-                self.subsystems[s].set_guarded_contact_sensitivity(self.params['guarded_contact'][mode_name][s])
+        for s in self.subsystems.values():  # Every joint takes the same levels
+            if hasattr(s, 'set_guarded_contact_sensitivity'):
+                s.set_guarded_contact_sensitivity(mode_name)
 
     def get_guarded_contact_modes(self):
         """
         Get the guarded contact modes, including the deprecated names that are still accepted.
         """
-        return with_deprecated_names(self.robot_params['robot']['guarded_contact'], DEPRECATED_ROBOT_SENSITIVITY_NAMES)  # Todo: move to server RPC for this, hack for now
+        return with_deprecated_names(GUARDED_CONTACT_MODES, DEPRECATED_ROBOT_SENSITIVITY_NAMES)
 
     def pause_sentry(self, sentry_name):
         """
@@ -793,7 +794,7 @@ class OmniBaseClient(SubsystemClient):
         """
         Get the guarded contact modes, including the deprecated names that are still accepted.
         """
-        return with_deprecated_names(self.robot_params['hello-motor-omni-0']['guarded_contact'], DEPRECATED_JOINT_SENSITIVITY_NAMES) #Todo: move to server RPC for this, hack for now
+        return with_deprecated_names(GUARDED_CONTACT_MODES, DEPRECATED_JOINT_SENSITIVITY_NAMES)
 
     def stop(self):
         """

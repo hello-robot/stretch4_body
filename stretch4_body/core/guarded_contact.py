@@ -11,16 +11,15 @@ Models:
   The wrist joints have no current-reporting firmware, so they use ServoGuardedContact instead
   (subsystem/end_of_arm/servo_guarded_contact.py), with the same names, levels and status keys.
 
-Strength levels ('very_low_strength', 'low_strength', 'medium_strength', 'high_strength', or 'off') are the API: each
-model maps a level to its own thresholds. very_low_strength stops on the least force. A model without params for a
-level uses its next stronger one (guarded_contact_names.STRENGTH_LEVELS): model_0 runs very_low_strength as
-low_strength. The deprecated sensitivity names are still accepted, see guarded_contact_names.py.
+Strength levels ('very_low_strength', 'low_strength', 'medium_strength', 'high_strength', or 'off') are the API, the
+same for every joint: each model has params mapping each level to its own thresholds. very_low_strength stops on the
+least force. The deprecated sensitivity names are still accepted, see guarded_contact_names.py.
 
 While a software model is running, model_0 is the backstop: it is set to BACKSTOP_LEVEL, as the software model
 is the more sensitive one. Otherwise model_0 uses the level that was set.
 """
 from stretch4_body.core.guarded_contact_names import (resolve_guarded_contact_name, DEFAULT_GUARDED_CONTACT_SENSITIVITY,
-                                                      available_levels, level_with_fallback)
+                                                      STRENGTH_LEVELS, GUARDED_CONTACT_MODES, missing_levels)
 
 BACKSTOP_LEVEL = 'high_strength'
 
@@ -55,6 +54,10 @@ class GuardedContact:
         self.software = {}  # The software models that loaded, by name
         self.software_running = False
         gc0 = self.motors[0].params['guarded_contact']
+        for motor in self.motors:
+            missing = missing_levels(motor.params['guarded_contact'])
+            if missing:
+                self._log('error', f"{name}: {motor.name} guarded_contact params have no {', '.join(missing)}")
         self.coeff_pos = gc0[self.level]['coeff_sensitivity_pos']
         self.coeff_neg = gc0[self.level]['coeff_sensitivity_neg']
         self.status = {}
@@ -65,17 +68,14 @@ class GuardedContact:
     def _default_level(self):
         """The level to start at: the default_strength param ('off', a level, or a deprecated name), else medium_strength."""
         name = resolve_guarded_contact_name(self.params.get('default_strength'), self.logger)
-        if name != 'off' and name not in self.get_levels():
+        if name not in GUARDED_CONTACT_MODES:
             self._log('warning', f"{self.name}: unknown guarded_contact.default_strength {name}, using {DEFAULT_GUARDED_CONTACT_SENSITIVITY}")
             return DEFAULT_GUARDED_CONTACT_SENSITIVITY
         return name
 
-    def _model_0_levels(self):
-        return [k for k, v in self.motors[0].params['guarded_contact'].items() if k.endswith('_strength') and isinstance(v, dict)]
-
     def get_levels(self):
-        """The strength levels: those model_0 has, and the weaker ones that fall back to them."""
-        return available_levels(self._model_0_levels())
+        """The strength levels, weakest first."""
+        return list(STRENGTH_LEVELS)
 
     def get_modes(self):
         """The names set_sensitivity() takes."""
@@ -162,10 +162,7 @@ class GuardedContact:
 
     def _apply(self):
         """Push the switch and level to model_0 (as firmware commands) and to the software models."""
-        level = self.level
-        if self.software_running and BACKSTOP_LEVEL in self.get_levels():
-            level = BACKSTOP_LEVEL
-        level = level_with_fallback(level, self._model_0_levels())  # The model_0 params this level runs with
+        level = BACKSTOP_LEVEL if self.software_running else self.level
         self.firmware_level = level
         for i, motor in enumerate(self.motors):
             if not self.enabled:
@@ -173,9 +170,7 @@ class GuardedContact:
                 continue
             motor.enable_guarded_mode()
             lv = motor.params['guarded_contact'][level]
-            # A None coefficient keeps the present one
-            p = self.coeff_pos if lv['coeff_sensitivity_pos'] is None else lv['coeff_sensitivity_pos']
-            n = self.coeff_neg if lv['coeff_sensitivity_neg'] is None else lv['coeff_sensitivity_neg']
+            p, n = lv['coeff_sensitivity_pos'], lv['coeff_sensitivity_neg']
             motor.set_guarded_contact_sensitivity(p, n)
             if i == 0:
                 self.coeff_pos, self.coeff_neg = p, n

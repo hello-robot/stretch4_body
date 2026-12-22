@@ -8,7 +8,7 @@ import traceback
 from serial import SerialException
 import time
 from stretch4_body.robot.robot_core import RobotCore
-from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
+from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name, GUARDED_CONTACT_MODES
 import stretch4_body.core.hello_utils as hello_utils
 
 class Robot(RobotCore):
@@ -300,12 +300,12 @@ class Robot(RobotCore):
         None resets to medium_strength. The old names are deprecated but still accepted, see guarded_contact_names.py.
         """
         mode_name = resolve_guarded_contact_name(mode_name, self.logger)
-        if mode_name not in self.params['guarded_contact']:
+        if mode_name not in GUARDED_CONTACT_MODES:
             self.logger.error(f"set_guarded_contact_sensitivity: Invalid mode name: {mode_name}")
             return
-        for s in self.subsystems:
-            if hasattr(self.subsystems[s], 'set_guarded_contact_sensitivity') and s in self.params['guarded_contact'][mode_name]:
-                self.subsystems[s].set_guarded_contact_sensitivity(self.params['guarded_contact'][mode_name][s])
+        for s in self.subsystems.values():  # Every joint takes the same levels
+            if hasattr(s, 'set_guarded_contact_sensitivity'):
+                s.set_guarded_contact_sensitivity(mode_name)
 
 class EndOfArmStatusThread(threading.Thread):
     """

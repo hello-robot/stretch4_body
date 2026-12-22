@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from stretch4_body.core.gamepad_enums import GuardedContactSensitivity
-from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
+from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name, STRENGTH_LEVELS
 from stretch4_body.core.prismatic_joint import PrismaticJoint
 from stretch4_body.core.guarded_contact import GuardedContact
 from stretch4_body.core.robot_params import RobotParams
@@ -18,8 +18,8 @@ SUBSYSTEMS = ('lift', 'arm', 'omnibase', 'end_of_arm')
 ROBOT_NAMES = {  # name -> what lift, arm, omnibase and end_of_arm are set to
     None: ('medium_strength',) * 4,
     'default': ('medium_strength',) * 4,
-    'high_sensitivity_manipulation': ('low_strength',) * 4,
-    'strong_manipulation': ('high_strength', 'high_strength', 'medium_strength', 'high_strength'),
+    'high_sensitivity_manipulation': ('very_low_strength',) * 4,  # The old high sensitivity: firmware coefficient 0.0
+    'strong_manipulation': ('high_strength',) * 4,  # Every joint takes the same level (no robot profiles)
 }
 JOINT_NAMES = {None: 0.5, 'sensitivity_default': 0.5, 'sensitivity_high': 0.0, 'sensitivity_low': 1.0}
 
@@ -82,7 +82,7 @@ def test_stepper_joints_accept_deprecated_names(name):
 
 def test_wrist_accepts_deprecated_names():
     wrist = WristPitch()
-    for old, new in (('sensitivity_high', 'low_strength'), ('sensitivity_low', 'high_strength'),
+    for old, new in (('sensitivity_high', 'very_low_strength'), ('sensitivity_low', 'high_strength'),
                      ('sensitivity_default', 'medium_strength')):
         wrist.set_guarded_contact_sensitivity(old)
         assert wrist.status['guarded_contact']['sensitivity'] == new
@@ -99,7 +99,7 @@ def test_only_deprecated_names_warn():
 
 def test_gamepad_enum_deprecated_members():
     G = GuardedContactSensitivity
-    assert G.HIGH_SENSITIVITY_MANIPULATION is G.low_strength
+    assert G.HIGH_SENSITIVITY_MANIPULATION is G.very_low_strength
     assert G.MEDIUM is G.medium_strength
     assert G.STRONG_MANIPULATION is G.high_strength
 
@@ -116,12 +116,12 @@ def test_deprecated_level_keys_in_yaml_still_apply():
     lift = user['hello-motor-lift']['guarded_contact']
     assert lift == {'medium_strength': {'coeff_sensitivity_pos': 0.7}, 'high_strength': {'coeff_sensitivity_neg': 0.8}}  # Current name wins
     assert user['robot']['guarded_contact'] == {'high_strength': {'lift': 'sensitivity_low'}}
-    assert user['eoa_tool']['devices']['wrist_yaw']['guarded_contact'] == {'low_strength': {'contact_mA_pos': 80.0}}
+    assert user['eoa_tool']['devices']['wrist_yaw']['guarded_contact'] == {'very_low_strength': {'contact_mA_pos': 80.0}}
 
 
 def test_every_old_robot_profile_name_still_works():
     from stretch4_body.core.gamepad_enums import GuardedContactSensitivity as G
     for old in ('default', 'high_sensitivity_manipulation', 'strong_manipulation', 'high_sensitivity_nav'):
-        assert resolve_guarded_contact_name(old) in ('low_strength', 'medium_strength', 'high_strength')
+        assert resolve_guarded_contact_name(old) in STRENGTH_LEVELS
     for member in ('MEDIUM', 'HIGH_SENSITIVITY_MANIPULATION', 'STRONG_MANIPULATION', 'HIGH_SENSITIVITY_NAV'):
-        assert getattr(G, member).get_name() in ('low_strength', 'medium_strength', 'high_strength')
+        assert getattr(G, member).get_name() in STRENGTH_LEVELS
