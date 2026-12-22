@@ -585,3 +585,16 @@ def test_se4_lift_defaults():
     assert {k: v['extra_N'] for k, v in gc['model_1'].items() if k.endswith('_strength')} == \
         {'very_low_strength': 0.0, 'low_strength': 5.0, 'medium_strength': 10.0, 'high_strength': 20.0}
     assert gc['model_1']['drive'] == {'force_per_amp_N': 25.7, 'efficiency': 0.784}
+
+
+def test_a_listed_model_without_a_model_file_leaves_model_0_alone_with_a_warning(tmp_path):
+    from stretch4_body.core.guarded_contact import GuardedContact
+    logger = MagicMock()
+    motor = fake_motor()
+    g = GuardedContact('lift', [motor], {'models': ['model_0', 'model_1'], 'model_1': model_1_params()}, logger)
+    g.set_sensitivity('low_strength')
+    assert g.load_software_models(calibration_dir=str(tmp_path)) == []  # No model file
+    assert any('Using model_0' in c[0][0] for c in logger.warning.call_args_list)
+    g.set_software_running(True)
+    assert not g.software_running and g.status['models'] == ['model_0']
+    assert g.status['model_0']['level'] == 'low_strength' and last_coeffs(motor) == (0.2, 0.2)  # No backstop

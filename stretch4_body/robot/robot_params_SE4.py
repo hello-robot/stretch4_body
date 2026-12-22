@@ -1061,7 +1061,7 @@ nominal_params={
             # 'model_1': the calibrated current model, from REx_joint_sweep --arm --model_sweep / --fit_model
             'models': ['model_0'],
             # Strength level at startup: 'very_low_strength', 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
-            # set_guarded_contact_sensitivity() changes it at run time. The firmware (model_0) runs very_low_strength as low_strength
+            # set_guarded_contact_sensitivity() changes it at run time
             'default_strength': 'low_strength',
             # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
             #   type: 'float' (go limp), 'stop' (stop where it is and hold),
@@ -1446,16 +1446,17 @@ nominal_params={
         'guarded_contact': {
             # The models this joint runs. model_0 always runs. Models after it run under stretch_body_server only, and while one
             # runs, model_0 is a backstop at high_strength.
-            # 'model_1': the calibrated current model, from REx_joint_sweep --lift --model_sweep / --fit_model
-            'models': ['model_0'],
+            # 'model_1': the calibrated current model, from REx_joint_sweep --lift --model_sweep / --fit_model. Without a model
+            # file it does not run (with a warning), leaving model_0 at the set level
+            'models': ['model_0', 'model_1'],
             # Strength level at startup: 'very_low_strength', 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
-            # set_guarded_contact_sensitivity() changes it at run time. The firmware (model_0) runs very_low_strength as low_strength
+            # set_guarded_contact_sensitivity() changes it at run time
             'default_strength': 'low_strength',
             # What the joint does on a software model contact (see core/contact_response.py). model_0 always holds.
             #   type: 'float' (go limp), 'stop' (stop where it is and hold),
             #         'yield' (stop where it is, then relax the stiffness smoothly to limp)
             'response': {
-                'type': 'yield',
+                'type': 'float',
                 # How stop and yield stop the joint: 'hold_mode' (switch straight to the firmware's MODE_HOLD, which holds
                 # where the joint is) or 'release' (limp for release_s, then hold where the joint is in MODE_POS_TRAJ)
                 'stop_method': 'hold_mode',

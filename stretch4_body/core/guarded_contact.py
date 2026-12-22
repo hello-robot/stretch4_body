@@ -128,6 +128,10 @@ class GuardedContact:
                 continue
             if m.load(calibration_dir):
                 self.software[name] = m
+        not_running = [n for n in self.software_models if n not in self.software]
+        if not_running:
+            self._log('warning', f"{self.name}: guarded contact {', '.join(not_running)} not running (see above). "
+                                 f"Using model_0 (the firmware's guarded contact) at the set level only.")
         return list(self.software)
 
     def set_software_running(self, running):
