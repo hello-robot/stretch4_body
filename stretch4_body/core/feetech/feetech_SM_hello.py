@@ -59,7 +59,7 @@ class FeetechSMHello(Device):
     Abstract the Feetech SM-Series to handle calibration, radians, etc
     """
 
-    SAFE_VEL_DELAY_S = 0.14  # Default of the safe_vel_delay_s param. The longest measured on the yaw from a new speed to the servo slowing down: 0.08 to 0.14 s, mostly 0.10
+    SAFE_VEL_SPEED_PAD_S = 0.14  # Default of the safe_vel_speed_pad_s param (see get_safe_velocity_cap). Set to the longest delay measured on the yaw from a new speed to the servo slowing down: 0.08 to 0.14 s, mostly 0.10
 
     def __init__(self, name, chain=None, usb=None, params=None,is_direct=False, cancel_homing_event: threading.Event|None=None):
         Device.__init__(self, name)
@@ -302,6 +302,10 @@ class FeetechSMHello(Device):
             return
         lim_neg = self.params['range_deg'][0]
         lim_pos = self.params['range_deg'][1]
+        # range_deg[0] also sets the zero at homing, with homing_offset_bias_t on top, so limits made from range_deg
+        # miss the bias and can sit inside or past the real hardstops. 
+        if self.params.get('hardstop_deg') is not None:
+            lim_neg, lim_pos = self.params['hardstop_deg']
         self.total_range = deg_to_rad(lim_pos-lim_neg)
         wr_max = deg_to_rad(lim_pos)
         wr_min = deg_to_rad(lim_neg)
@@ -969,7 +973,7 @@ class FeetechSMHello(Device):
 
     # #############Safe Velocity Control ########################
 
-    def get_safe_velocity(self, v_des, v_deadband=0.001, pad_rad=deg_to_rad(1.0)):
+    def get_safe_velocity(self, v_des, v_deadband=0.001, pad_rad=deg_to_rad(0.5)):
         """
         Return v_des, capped so the joint can still stop before its range limit (see get_safe_velocity_cap).
         It slows down smoothly as it gets close, and reaches 0 at the pad.
@@ -988,8 +992,8 @@ class FeetechSMHello(Device):
         x_curr = self.status['pos']
         d = (lim_upper - x_curr if v_des > 0 else x_curr - lim_lower) - pad_rad
         a = self.a_des or self.params['motion']['max']['accel']
-        return get_safe_velocity_cap(v_des, d, a, self.params.get('safe_vel_delay_s', self.SAFE_VEL_DELAY_S),
-                                     self.params['motion']['vel_is_moving_thresh'])
+        return get_safe_velocity_cap(v_des, d, a, self.params.get('safe_vel_speed_pad_s', self.SAFE_VEL_SPEED_PAD_S),
+                                     self.params['motion']['vel_is_moving_thresh'], v_meas=self.status['vel'])
 
     def set_velocity(self, v_des: float, a_des: float | None = None) -> None:
         """
