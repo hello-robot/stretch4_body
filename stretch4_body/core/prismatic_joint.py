@@ -51,6 +51,7 @@ class PrismaticJoint(Device):
                                                'at_limit':{'pos': False, 'neg': False}}
 
         self.in_vel_mode = False
+        self.v_requested = 0.0  # Last velocity asked for (m/s).
         self._prev_collision_update_ts = None
         self.watchdog_enabled = False
         self.ts_collision_stop = {'pos': 0, 'neg': 0}
@@ -244,6 +245,7 @@ class PrismaticJoint(Device):
             a_r = self.accel_r
 
         self.accel_r_last = a_r
+        self.v_requested = v_m
         v_m = self.get_safe_velocity(v_m)  # After accel_r_last, so the cap uses the acceleration of this command
         v_r = self.translate_m_to_motor_rad(v_m)
 

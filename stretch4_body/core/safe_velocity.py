@@ -33,3 +33,16 @@ def get_safe_velocity_cap(v_des, d, accel, speed_pad_s, v_min, v_meas=0.0):
             return 0.0
     return math.copysign(min(abs(v_des), v_cap), v_des)
 
+
+def get_brake_velocity(v_curr, v_allowed, v_requested):
+    """
+    Return the velocity the brake should send for a joint moving at v_curr, or None to leave its last command alone.
+    v_allowed: v_curr, capped by the joint's get_safe_velocity()
+    v_requested: the last velocity asked for, before any cap
+
+    A joint still slowing down after a stop or a reverse is also over the cap. Sending v_allowed then would undo that
+    command and keep the joint moving toward the limit. So the brake only lowers what was asked for.
+    """
+    if v_curr == v_allowed or v_requested * v_curr <= 0:
+        return None
+    return math.copysign(min(abs(v_allowed), abs(v_requested)), v_curr)
