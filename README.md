@@ -68,6 +68,7 @@ For an in-depth understanding of how specific parts of the system are designed, 
 | [Line Sensors](./docs/primer_line_sensor.md) | Details the operation and background processing for the downward-facing Pixart line sensors. |
 | [Server Behaviors](./docs/primer_behaviors.md) | Explains the plugin architecture for Sentries, Safe Motions, and Routines within the 100Hz server loop. |
 | [Self-Collision](./docs/primer_self_collision.md) | Details the MuJoCo-based collision checking system, its background loop, and configuration parameters. |
+| [Guarded Contact](./docs/primer_guarded_contact.md) | How joints detect contact (firmware model_0, learned model_1), strength levels, contact responses, tuning model_1 on your robot, and the API. |
 | [Gamepad Teleop](./docs/primer_gamepad_teleop.md) | Explains how different control schemes can be mapped onto a standard gamepad controller + how to extend it. |
 | [Cameras](./docs/primer_cameras.md) | A guide to the cameras on Stretch 4's head and wrist, with an overview of the CLIs and API. |
 

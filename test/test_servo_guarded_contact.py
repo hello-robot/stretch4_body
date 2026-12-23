@@ -263,3 +263,15 @@ def test_cannot_enable_without_sensitivities():
     g = ServoGuardedContact()
     assert not g.enable()
     assert not g.enabled
+
+
+def test_se4_wrists_have_every_level_with_very_low_as_low():
+    from stretch4_body.core.robot_params import RobotParams
+    from stretch4_body.subsystem.end_of_arm.servo_guarded_contact import ServoGuardedContact
+    p = RobotParams.get_params()[1]
+    for joint in ('wrist_yaw', 'wrist_pitch', 'wrist_roll'):
+        gc = p[joint]['guarded_contact']
+        assert gc['very_low_strength'] == gc['low_strength']  # Until a more sensitive setting is measured
+        g = ServoGuardedContact(gc)
+        assert g.get_modes() == ['off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength']
+        assert g.set_sensitivity('very_low_strength') and g.sensitivity == 'very_low_strength'

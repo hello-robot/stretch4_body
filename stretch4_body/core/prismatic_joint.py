@@ -3,7 +3,9 @@ from typing import TypedDict
 
 from stretch4_body.core.stepper import Stepper, StepperStatus
 from stretch4_body.core.device import Device
-from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
+from stretch4_body.core.guarded_contact_names import resolve_contact_strength
+from stretch4_body.core.guarded_contact import GuardedContact
+from stretch4_body.core.contact_response import ContactResponse
 
 import stretch4_body.core.hello_utils as hu
 import time
@@ -39,6 +41,8 @@ class PrismaticJoint(Device):
                                    'current': [self.params['range_m'][0], self.params['range_m'][1]],
                                    'user': [None, None]}
 
+        self.guarded_contact = GuardedContact(self.name, [self.motor], self.params.get('guarded_contact'), self.logger)
+        self.contact_response = ContactResponse(self, (self.params.get('guarded_contact') or {}).get('response'))
         self.status: "PrismaticJointStatus" = {'timestamp_pc': 0, 
                                                'pos': 0.0, 
                                                'vel': 0.0, 
@@ -47,7 +51,10 @@ class PrismaticJoint(Device):
                                                'in_collision_stop':{'pos': False, 'neg': False},
                                                'braking_distance':0,
                                                'soft_motion_limits': self.get_soft_motion_limits(),
-                                               'at_limit':{'pos': False, 'neg': False}}
+                                               'at_limit':{'pos': False, 'neg': False},
+                                               'in_guarded_event': False,
+                                               'guarded_contact': self.guarded_contact.status,
+                                               'contact_response': self.contact_response.status}
 
         self.in_vel_brake_zone = False
         self.in_vel_mode = False 
@@ -58,8 +65,6 @@ class PrismaticJoint(Device):
         self.watchdog_enabled = False
         self.total_range = abs(self.params['range_m'][1] - self.params['range_m'][0])
         self.ts_collision_stop = {'pos': 0, 'neg': 0}
-        self.contact_sensitivity_pos = self.motor.params['guarded_contact']['medium_strength']['coeff_sensitivity_pos']
-        self.contact_sensitivity_neg = self.motor.params['guarded_contact']['medium_strength']['coeff_sensitivity_neg']
 
     # ###########  Device Methods #############
     def startup(self):
@@ -69,10 +74,11 @@ class PrismaticJoint(Device):
         if success:
             Device.startup(self)
             self.__update_status()
+            self._sync_safety_feedforward()
             self.motor.set_motion_limits(self.translate_m_to_motor_rad(self.soft_motion_limits['current'][0]),
                                          self.translate_m_to_motor_rad(self.soft_motion_limits['current'][1]))
             if int(str(self.motor.board_info['protocol_version'])[1:]) >= 8:
-                self.set_guarded_contact_sensitivity('medium_strength')
+                self.set_guarded_contact_sensitivity(self.guarded_contact.default_level)
         else:
             self.logger.error('Failed to start %s'%self.name.capitalize())
         return success
@@ -98,9 +104,27 @@ class PrismaticJoint(Device):
         self.status['braking_distance']=self.get_braking_distance()
         self.status['soft_motion_limits'] = self.get_soft_motion_limits()
         self.status['at_limit'] = self.get_at_limit(self.status['pos'])
+        self.status['in_guarded_event'] = self.guarded_contact.update_status()['in_guarded_event']
 
     def push_command(self,blocking=True):
+        self._sync_safety_feedforward()
         return self.motor.push_command(blocking)
+
+    def get_i_feedforward(self):
+        """Feedforward current (A) sent with every motion command: the joint's own term plus the payload term."""
+        return self.i_feedforward+self.i_feedforward_payload
+
+    def _sync_safety_feedforward(self):
+        """
+        Keep the motor's safety-mode feedforward equal to the motion feedforward, so the current does not
+        step when the motor enters or leaves safety mode. Checked on every push, so a change to
+        i_feedforward or i_feedforward_payload (by method or by attribute) reaches the motor with the
+        next command. The value in the motor's flash is only the fallback when this class is not running.
+        """
+        ff=self.get_i_feedforward()
+        if abs(self.motor.gains['i_safety_feedforward']-ff)>1e-6:
+            self.motor.gains['i_safety_feedforward']=ff
+            self.motor.set_gains()
 
 
     def pretty_print(self):
@@ -122,11 +146,121 @@ class PrismaticJoint(Device):
     def enable_safety(self):
         self.motor.enable_safety()
 
+    def enable_float(self):
+        """
+        Let the joint go limp without leaving its control mode: stiffness drops to 0, so the motor only
+        applies the feedforward current. The firmware fades the PID out over a few control cycles and makes
+        its motion generator follow the joint, so the next motion command starts cleanly from where the joint is.
+        Needs firmware protocol P9 for the trajectory modes handled here; otherwise this falls back to safety mode.
+        """
+        m = self.motor
+        c = m._command
+        keep = dict(stiffness=0.0, i_feedforward=self.get_i_feedforward(), a_des=c['a_des'],
+                    coeff_sensitivity_pos=c['coeff_sensitivity_pos'], coeff_sensitivity_neg=c['coeff_sensitivity_neg'])
+        p9 = m.hw_valid and int(str(m.board_info['protocol_version'])[1:]) >= 9
+        if p9 and c['mode'] == Stepper.MODE_POS_TRAJ:
+            m.set_command(mode=c['mode'], x_des=m.status['pos'], v_des=c['v_des'], **keep)  # Retarget to here
+        elif p9 and c['mode'] == Stepper.MODE_POS_TRAJ_INCR:
+            m.set_command(mode=c['mode'], x_des=0.0, v_des=c['v_des'], **keep)  # An increment of zero
+        elif p9 and c['mode'] == Stepper.MODE_VEL_TRAJ:
+            m.set_command(mode=c['mode'], v_des=0.0, **keep)
+        else:
+            m.enable_safety()
+
+    # ###########  Guarded contact #############
+    # See core/guarded_contact.py. The motor's own enable/disable_guarded_mode() reach the firmware (model_0) only.
+
+    @property
+    def contact_strength_pos(self):
+        """The firmware (model_0) contact strength coefficient now in use, positive direction."""
+        return self.guarded_contact.coeff_pos
+
+    @contact_strength_pos.setter
+    def contact_strength_pos(self, value):
+        self.guarded_contact.coeff_pos = value
+
+    @property
+    def contact_strength_neg(self):
+        """The firmware (model_0) contact strength coefficient now in use, negative direction."""
+        return self.guarded_contact.coeff_neg
+
+    @contact_strength_neg.setter
+    def contact_strength_neg(self, value):
+        self.guarded_contact.coeff_neg = value
+
+    # DEPRECATED names, kept for existing code
+    contact_sensitivity_pos = contact_strength_pos
+    contact_sensitivity_neg = contact_strength_neg
+
     def disable_guarded_mode(self):
-        self.motor.disable_guarded_mode()
+        """Turn guarded contact off, for every model. Same as disable_guarded_contact()."""
+        self.guarded_contact.disable()
 
     def enable_guarded_mode(self):
-        self.motor.enable_guarded_mode()
+        """Turn guarded contact back on, at the level it had."""
+        self.guarded_contact.enable()
+
+    def enable_guarded_contact(self, mode_name=None):
+        """Turn on guarded contact at a strength level ('low_strength', ...). None means medium_strength."""
+        return self.set_guarded_contact_sensitivity(mode_name)
+
+    def disable_guarded_contact(self):
+        """Turn off guarded contact, for every model."""
+        return self.set_guarded_contact_sensitivity('off')
+
+    def get_guarded_contact_modes(self):
+        """The names set_guarded_contact_sensitivity() takes."""
+        return self.guarded_contact.get_modes()
+
+    def start_software_guarded_contact(self):
+        """
+        Load the joint's software guarded contact models (those after model_0 in guarded_contact.models) and start running them.
+        Called by SentryGuardedContactModel when stretch_body_server starts. Returns True if any loaded.
+        """
+        if not self.guarded_contact.load_software_models():
+            return False
+        self.guarded_contact.set_software_running(True)
+        return True
+
+    def step_software_guarded_contact(self):
+        """
+        Called every control cycle by SentryGuardedContactModel. On a contact the joint responds as its
+        guarded_contact.response params say (float, stop or yield, see core/contact_response.py) until it is given
+        a new motion command.
+        """
+        gc, response = self.guarded_contact, self.contact_response
+        if response.check_takeover():
+            gc.clear_software_events()  # A new motion command: watch it
+        if not gc.enabled and response.state != 'idle':
+            response.reset()
+        name = gc.step_software(self.motor, self.status['pos'], self.status['vel'])
+        if name is not None:
+            response.on_contact(gc.software[name].contact_info())
+            self.logger.info(f"{self.name.capitalize()}: guarded contact ({name}) at {self.status['pos']:.3f} m, "
+                             f"{gc.software[name].describe_contact()}. Response: {response.type}")
+        response.step()
+        self.status['in_guarded_event'] = gc.status['in_guarded_event']
+
+    def set_contact_response(self, name):
+        """What the joint does on a software guarded contact: 'float', 'stop' or 'yield'. Returns False for an unknown name."""
+        return self.contact_response.set_type(name)
+
+    def _contact_latch_allows(self, direction, what):
+        """False, with a message, if a motion command in direction (+1/-1/0) drives into a guarded contact just made."""
+        if self.contact_response.allow(direction):
+            return True
+        self.logger.info(f"{self.name.capitalize()}: {what} toward the guarded contact ignored, until such commands stop for "
+                         f"{self.contact_response.p['latch_release_s']} s or the joint is stopped or reversed",
+                         extra={'throttle_s': 1.0})
+        return False
+
+    def pause_software_guarded_contact(self):
+        """Stop running the software models (eg while a routine moves the joint). model_0 returns to the set level."""
+        self.guarded_contact.set_software_running(False)
+        self.contact_response.reset()
+
+    def resume_software_guarded_contact(self):
+        self.guarded_contact.set_software_running(True)
 
     def disable_sync_mode(self):
         self.motor.disable_sync_mode()
@@ -191,29 +325,31 @@ class PrismaticJoint(Device):
 
 
     def set_guarded_contact_sensitivity(self, mode_name=None):
+        """
+        Set the guarded contact strength level ('very_low_strength', 'low_strength', 'medium_strength', 'high_strength'), which also
+        turns guarded contact on, or 'off' to turn it off. None means medium_strength. The level goes to every
+        model the joint runs. The deprecated sensitivity names are still accepted.
+        Returns False, changing nothing, for an unknown name.
+        """
         if self.motor.hw_valid and int(str(self.motor.board_info['protocol_version'])[1:]) < 8:
             raise NotImplementedError('This method not supported for firmware on protocol {0}.'.format(self.motor.board_info['protocol_version']))
-        mode_name = resolve_guarded_contact_name(mode_name, self.logger)
-        if mode_name == 'off':
-            self.disable_guarded_mode()
-            return
-        self.enable_guarded_mode()
-        c_sens_p = self.contact_sensitivity_pos if self.motor.params['guarded_contact'][mode_name]['coeff_sensitivity_pos'] is None else self.motor.params['guarded_contact'][mode_name]['coeff_sensitivity_pos']
-        c_sens_n = self.contact_sensitivity_neg if self.motor.params['guarded_contact'][mode_name]['coeff_sensitivity_neg'] is None else self.motor.params['guarded_contact'][mode_name]['coeff_sensitivity_neg']
-        self.contact_sensitivity_pos = c_sens_p
-        self.contact_sensitivity_neg = c_sens_n
-        self.motor.set_guarded_contact_sensitivity(c_sens_p, c_sens_n)
+        return self.guarded_contact.set_sensitivity(mode_name)
 
     def set_velocity(self, v_m, a_m=None,stiffness=None, req_calibration=True,
-                     contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+                     contact_sensitivity_pos=None, contact_sensitivity_neg=None,
+                contact_strength_pos=None, contact_strength_neg=None):
         """
         v_m: commanded joint velocity (m/s)
         a_m: acceleration for trapezoidal motion profile (m/s^2)
         stiffness: stiffness of motion. Range 0.0 (min) to 1.0 (max)
         req_calibration: Disallow motion prior to homing
-        contact_sensitivity_pos: postive contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
-        contact_sensitivity_neg: negative contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
+        contact_strength_pos: guarded contact strength for this motion, positive direction (firmware model_0 coefficient,
+                              0.0 stops on the least force, 1.0 needs the most). None: the joint's present level
+        contact_strength_neg: as contact_strength_pos, negative direction
+        contact_sensitivity_pos, contact_sensitivity_neg: DEPRECATED names for contact_strength_pos/neg (same values)
         """
+        contact_strength_pos, contact_strength_neg = resolve_contact_strength(
+            contact_strength_pos, contact_strength_neg, contact_sensitivity_pos, contact_sensitivity_neg, self.logger, f'{self.name}.set_velocity')
 
    
         if req_calibration:
@@ -234,6 +370,11 @@ class PrismaticJoint(Device):
             )
             return
 
+        if not self._contact_latch_allows((v_m > 0) - (v_m < 0), 'set_velocity'):
+            return
+        if v_m == 0 and self.contact_response.absorbs_stop():
+            return  # Teleop sends zero velocity while idle: leave the contact response (hold, or limp) running
+
         v_m=min(self.params['motion']['max']['vel_m'],v_m) if v_m>=0 else max(-1*self.params['motion']['max']['vel_m'],v_m)
         v_r = self.translate_m_to_motor_rad(v_m)
 
@@ -248,19 +389,19 @@ class PrismaticJoint(Device):
             a_r = self.accel_r
 
 
-        if contact_sensitivity_pos is None:
-            contact_sensitivity_pos = self.contact_sensitivity_pos
+        if contact_strength_pos is None:
+            contact_strength_pos = self.contact_strength_pos
 
-        if contact_sensitivity_neg is None:
-            contact_sensitivity_neg = self.contact_sensitivity_neg
+        if contact_strength_neg is None:
+            contact_strength_neg = self.contact_strength_neg
 
         if self.params['set_safe_velocity']==1 and self.in_vel_brake_zone: # only when sentry is active
             self._step_vel_braking(v_des=v_m,
                                 a_des=a_r,
                                 stiffness=stiffness,
-                                i_feedforward=self.i_feedforward+self.i_feedforward_payload,
-                                contact_sensitivity_pos=contact_sensitivity_pos,
-                                contact_sensitivity_neg=contact_sensitivity_neg)
+                                i_feedforward=self.get_i_feedforward(),
+                                contact_strength_pos=contact_strength_pos,
+                                contact_strength_neg=contact_strength_neg)
         else:
             if self.params['use_vel_traj']:
                 ctrl_mode = Stepper.MODE_VEL_TRAJ
@@ -271,12 +412,12 @@ class PrismaticJoint(Device):
                                 v_des=v_r,
                                 a_des=a_r,
                                 stiffness=stiffness,
-                                i_feedforward=self.i_feedforward+self.i_feedforward_payload,
-                                coeff_sensitivity_pos=contact_sensitivity_pos,
-                                coeff_sensitivity_neg=contact_sensitivity_neg)
+                                i_feedforward=self.get_i_feedforward(),
+                                coeff_sensitivity_pos=contact_strength_pos,
+                                coeff_sensitivity_neg=contact_strength_neg)
             self._prev_set_vel_ts = time.time()
 
-    def _step_vel_braking(self, v_des, a_des, stiffness, i_feedforward, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def _step_vel_braking(self, v_des, a_des, stiffness, i_feedforward, contact_strength_pos=None, contact_strength_neg=None):
         """
         In velocity mode while using set_velocity() command, when the joint is in a braking zone,
         the input velocities are tapered till the joint limits  to zero and smoothly braked at the limits to 
@@ -325,18 +466,18 @@ class PrismaticJoint(Device):
             else:
                 ctrl_mode = Stepper.MODE_VEL_PID
 
-            if contact_sensitivity_pos is None:
-                contact_sensitivity_pos = self.contact_sensitivity_pos
-            if contact_sensitivity_neg is None:
-                contact_sensitivity_neg = self.contact_sensitivity_neg
+            if contact_strength_pos is None:
+                contact_strength_pos = self.contact_strength_pos
+            if contact_strength_neg is None:
+                contact_strength_neg = self.contact_strength_neg
 
             self.motor.set_command(mode=ctrl_mode,
                             v_des=v_r,
                             a_des=a_des,
                             stiffness=stiffness,
                             i_feedforward=i_feedforward,
-                            coeff_sensitivity_pos=contact_sensitivity_pos,
-                            coeff_sensitivity_neg=contact_sensitivity_neg)
+                            coeff_sensitivity_pos=contact_strength_pos,
+                            coeff_sensitivity_neg=contact_strength_neg)
             self._prev_set_vel_ts = time.time()
 
     def bound_value(self, value, lower_bound, upper_bound):
@@ -351,16 +492,21 @@ class PrismaticJoint(Device):
         return self.motor.is_sync_required(ts_last_motor_sync)
 
     def move_to(self,x_m,v_m=None, a_m=None, stiffness=None,
-                req_calibration=True,contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+                req_calibration=True,contact_sensitivity_pos=None, contact_sensitivity_neg=None,
+                contact_strength_pos=None, contact_strength_neg=None):
         """
         x_m: commanded absolute position (meters). x_m=0 is down. x_m=~1.1 is up
         v_m: velocity for trapezoidal motion profile (m/s)
         a_m: acceleration for trapezoidal motion profile (m/s^2)
         stiffness: stiffness of motion. Range 0.0 (min) to 1.0 (max)
         req_calibration: Disallow motion prior to homing
-        contact_sensitivity_pos: postive contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
-        contact_sensitivity_neg: negative contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
+        contact_strength_pos: guarded contact strength for this motion, positive direction (firmware model_0 coefficient,
+                              0.0 stops on the least force, 1.0 needs the most). None: the joint's present level
+        contact_strength_neg: as contact_strength_pos, negative direction
+        contact_sensitivity_pos, contact_sensitivity_neg: DEPRECATED names for contact_strength_pos/neg (same values)
         """
+        contact_strength_pos, contact_strength_neg = resolve_contact_strength(
+            contact_strength_pos, contact_strength_neg, contact_sensitivity_pos, contact_sensitivity_neg, self.logger, f'{self.name}.move_to')
 
         if req_calibration:
             if not self.motor.status['pos_calibrated']:
@@ -385,6 +531,10 @@ class PrismaticJoint(Device):
             )
             return
 
+        dx = x_m - self.status['pos']
+        if not self._contact_latch_allows((dx > 0.0005) - (dx < -0.0005), 'move_to'):
+            return
+
         if stiffness is not None:
             stiffness = max(0.0, min(1.0, stiffness))
         else:
@@ -401,33 +551,38 @@ class PrismaticJoint(Device):
             a_r = self.accel_r
 
 
-        if contact_sensitivity_pos is None:
-            contact_sensitivity_pos = self.contact_sensitivity_pos
-        if contact_sensitivity_neg is None:
-            contact_sensitivity_neg = self.contact_sensitivity_neg
+        if contact_strength_pos is None:
+            contact_strength_pos = self.contact_strength_pos
+        if contact_strength_neg is None:
+            contact_strength_neg = self.contact_strength_neg
 
         self.motor.set_command(mode = Stepper.MODE_POS_TRAJ,
                                 x_des=self.translate_m_to_motor_rad(x_m),
                                 v_des=v_r,
                                 a_des=a_r,
                                 stiffness=stiffness,
-                                i_feedforward=self.i_feedforward+self.i_feedforward_payload,
-                                coeff_sensitivity_pos=contact_sensitivity_pos,
-                                coeff_sensitivity_neg=contact_sensitivity_neg)
+                                i_feedforward=self.get_i_feedforward(),
+                                coeff_sensitivity_pos=contact_strength_pos,
+                                coeff_sensitivity_neg=contact_strength_neg)
 
 
 
     def move_by(self,x_m,v_m=None, a_m=None, stiffness=None,  req_calibration=True,
-                contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+                contact_sensitivity_pos=None, contact_sensitivity_neg=None,
+                contact_strength_pos=None, contact_strength_neg=None):
         """
         x_m: commanded incremental motion (meters).
         v_m: velocity for trapezoidal motion profile (m/s)
         a_m: acceleration for trapezoidal motion profile (m/s^2)
         stiffness: stiffness of motion. Range 0.0 (min) to 1.0 (max)
         req_calibration: Disallow motion prior to homing
-        contact_sensitivity_pos: postive contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
-        contact_sensitivity_neg: negative contact sensitivity factor (Range: 0.0 (max) to 1.0 (min))
+        contact_strength_pos: guarded contact strength for this motion, positive direction (firmware model_0 coefficient,
+                              0.0 stops on the least force, 1.0 needs the most). None: the joint's present level
+        contact_strength_neg: as contact_strength_pos, negative direction
+        contact_sensitivity_pos, contact_sensitivity_neg: DEPRECATED names for contact_strength_pos/neg (same values)
         """
+        contact_strength_pos, contact_strength_neg = resolve_contact_strength(
+            contact_strength_pos, contact_strength_neg, contact_sensitivity_pos, contact_sensitivity_neg, self.logger, f'{self.name}.move_by')
 
         if req_calibration:
             if not self.motor.status['pos_calibrated']:
@@ -459,6 +614,9 @@ class PrismaticJoint(Device):
             )
             return
 
+        if not self._contact_latch_allows((x_m > 0) - (x_m < 0), 'move_by'):
+            return
+
         if stiffness is not None:
             stiffness = max(0.0, min(1.0, stiffness))
         else:
@@ -475,18 +633,18 @@ class PrismaticJoint(Device):
             a_r = self.accel_r
 
 
-        if contact_sensitivity_pos is None:
-            contact_sensitivity_pos = self.contact_sensitivity_pos
-        if contact_sensitivity_neg is None:
-            contact_sensitivity_neg = self.contact_sensitivity_neg
+        if contact_strength_pos is None:
+            contact_strength_pos = self.contact_strength_pos
+        if contact_strength_neg is None:
+            contact_strength_neg = self.contact_strength_neg
         self.motor.set_command(mode = Stepper.MODE_POS_TRAJ_INCR,
                                 x_des=self.translate_m_to_motor_rad(x_m),
                                 v_des=v_r,
                                 a_des=a_r,
                                 stiffness=stiffness,
-                                i_feedforward=self.i_feedforward+self.i_feedforward_payload,
-                                coeff_sensitivity_pos=contact_sensitivity_pos,
-                                coeff_sensitivity_neg=contact_sensitivity_neg)
+                                i_feedforward=self.get_i_feedforward(),
+                                coeff_sensitivity_pos=contact_strength_pos,
+                                coeff_sensitivity_neg=contact_strength_neg)
 
 
     # ######### Utility ##############################
@@ -800,8 +958,8 @@ class PrismaticJoint(Device):
         else:
             x_goal_1 = -5.0
         self.move_by(x_m=x_goal_1, v_m=v_m, a_m=a_m,
-                     contact_sensitivity_pos=self.params['homing']['contact_sensitivity'],
-                     contact_sensitivity_neg=self.params['homing']['contact_sensitivity'], req_calibration=False)
+                     contact_strength_pos=self.params['homing']['contact_sensitivity'],
+                     contact_strength_neg=self.params['homing']['contact_sensitivity'], req_calibration=False)
         self.push_command()
         if to_positive_stop:
             x = self.translate_m_to_motor_rad(self.params['range_m'][1])
@@ -898,8 +1056,8 @@ class PrismaticJoint(Device):
         # Move to stop
 
         self.move_by(x_m=x_goal_1, v_m=v_m, a_m=a_m,
-                     contact_sensitivity_pos=self.params['homing']['contact_sensitivity'],
-                     contact_sensitivity_neg=self.params['homing']['contact_sensitivity'], req_calibration=False)
+                     contact_strength_pos=self.params['homing']['contact_sensitivity'],
+                     contact_strength_neg=self.params['homing']['contact_sensitivity'], req_calibration=False)
         self.push_command()
 
         # self.motor.pretty_print()
@@ -957,4 +1115,7 @@ class PrismaticJointStatus(TypedDict):
     force: float 
     motor: StepperStatus
     in_collision_stop: PrismaticJointCollisionStatus
+    in_guarded_event: bool  # A contact from any guarded contact model (motor.in_guarded_event is the firmware's alone)
+    guarded_contact: dict  # See core/guarded_contact.GuardedContact.update_status
+    contact_response: dict  # See core/contact_response.ContactResponse.status
     braking_distance: float 

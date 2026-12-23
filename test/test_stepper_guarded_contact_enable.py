@@ -24,8 +24,13 @@ def test_omnibase():
     assert all(base.status[f'wheel_{i}']['enable_guarded_mode'] == 0 for i in range(3))
 
 
-def test_robot_off_profile_names_off_for_every_subsystem():
-    from stretch4_body.core.robot_params import RobotParams
-    profiles = RobotParams.get_params()[1]['robot']['guarded_contact']
-    assert profiles['off'] and set(profiles['off'].values()) == {'off'}
-    assert set(profiles['off']) == set(profiles['medium_strength'])
+def test_robot_off_turns_off_every_subsystem():
+    from unittest.mock import MagicMock
+    from stretch4_body.robot.robot import Robot
+    r = Robot.__new__(Robot)
+    r.logger = MagicMock()
+    r.subsystems = {s: MagicMock() for s in ('lift', 'arm', 'omnibase', 'end_of_arm')}
+    r.subsystems['power_periph'] = object()  # No guarded contact
+    r.set_guarded_contact_sensitivity('off')
+    for s in ('lift', 'arm', 'omnibase', 'end_of_arm'):
+        r.subsystems[s].set_guarded_contact_sensitivity.assert_called_once_with('off')

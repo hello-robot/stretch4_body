@@ -348,8 +348,8 @@ class RoutinePrismaticJointHome(RoutineHome):
 
         # Move to stop
         self.joint.move_by(x_m=x_goal_1, v_m=v_m, a_m=a_m,
-                     contact_sensitivity_pos=self.joint.params['homing']['contact_sensitivity'],
-                     contact_sensitivity_neg=self.joint.params['homing']['contact_sensitivity'], req_calibration=False)
+                     contact_strength_pos=self.joint.params['homing']['contact_sensitivity'],
+                     contact_strength_neg=self.joint.params['homing']['contact_sensitivity'], req_calibration=False)
         #self.wait_duration(t=1.0)
 
         if to_positive_stop:

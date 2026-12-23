@@ -137,13 +137,12 @@ def test_set_sensitivity(wrist):
     assert wrist.status['guarded_contact']['sensitivity'] == 'medium_strength'
 
 
-def test_robot_profiles_name_wrist_sensitivities():
+def test_wrists_take_every_robot_level():
     from stretch4_body.core.robot_params import RobotParams
+    from stretch4_body.core.guarded_contact_names import GUARDED_CONTACT_MODES
     params = RobotParams.get_params()[1]
-    sensitivities = params['wrist_pitch']['guarded_contact']
-    for mode, profile in params['robot']['guarded_contact'].items():
-        assert profile['end_of_arm'] in sensitivities, mode
-
+    for joint in ('wrist_yaw', 'wrist_pitch', 'wrist_roll'):
+        assert set(GUARDED_CONTACT_MODES) <= set(params[joint]['guarded_contact']), joint
 
 def test_reads_current_every_cycle_in_direct_mode(wrist):
     """The base class reads current every 3rd cycle; the guard needs it every cycle."""
@@ -240,7 +239,7 @@ def test_robot_client_lists_per_joint_modes():
         c = WristJointClient.__new__(WristJointClient)
         c.joint_name = joint
         c.robot_params = params
-        assert c.get_guarded_contact_modes() == ['off', 'medium_strength', 'low_strength', 'high_strength']
+        assert c.get_guarded_contact_modes() == ['off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength']
     c = PrismaticJointClient.__new__(PrismaticJointClient)
     c.name = 'lift'
     c.robot_params = params

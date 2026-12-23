@@ -13,6 +13,8 @@ from stretch4_body.core.feetech.feetech_SM_hello import FeetechSMHelloStatus
 from stretch4_body.core.guarded_contact_names import (
     DEPRECATED_JOINT_SENSITIVITY_NAMES,
     DEPRECATED_ROBOT_SENSITIVITY_NAMES,
+    GUARDED_CONTACT_MODES,
+    resolve_contact_strength,
     resolve_guarded_contact_name,
     with_deprecated_names,
 )
@@ -285,7 +287,7 @@ class RobotClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            Name of the sensitivity mode ('off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength').
             None will reset to medium_strength.
             The old names are deprecated but still accepted, see guarded_contact_names.py.
         """
@@ -293,15 +295,15 @@ class RobotClient(SubsystemClient):
         if mode_name not in self.get_guarded_contact_modes():
             self.logger.error(f"set_guarded_contact_sensitivity: Invalid mode name: {mode_name}")
             return
-        for s in self.subsystems:
-            if hasattr(self.subsystems[s], 'set_guarded_contact_sensitivity') and s in self.params['guarded_contact'][mode_name]:
-                self.subsystems[s].set_guarded_contact_sensitivity(self.params['guarded_contact'][mode_name][s])
+        for s in self.subsystems.values():  # Every joint takes the same levels
+            if hasattr(s, 'set_guarded_contact_sensitivity'):
+                s.set_guarded_contact_sensitivity(mode_name)
 
     def get_guarded_contact_modes(self):
         """
         Get the guarded contact modes, including the deprecated names that are still accepted.
         """
-        return with_deprecated_names(self.robot_params['robot']['guarded_contact'], DEPRECATED_ROBOT_SENSITIVITY_NAMES)  # Todo: move to server RPC for this, hack for now
+        return with_deprecated_names(GUARDED_CONTACT_MODES, DEPRECATED_ROBOT_SENSITIVITY_NAMES)
 
     def pause_sentry(self, sentry_name):
         """
@@ -769,7 +771,7 @@ class OmniBaseClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            Name of the sensitivity mode ('off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength').
             None will reset to medium_strength.
         """
         self._queue_command("omnibase", "set_guarded_contact_sensitivity",mode_name)
@@ -792,7 +794,7 @@ class OmniBaseClient(SubsystemClient):
         """
         Get the guarded contact modes, including the deprecated names that are still accepted.
         """
-        return with_deprecated_names(self.robot_params['hello-motor-omni-0']['guarded_contact'], DEPRECATED_JOINT_SENSITIVITY_NAMES) #Todo: move to server RPC for this, hack for now
+        return with_deprecated_names(GUARDED_CONTACT_MODES, DEPRECATED_JOINT_SENSITIVITY_NAMES)
 
     def stop(self):
         """
@@ -986,7 +988,7 @@ class PrismaticJointClient(SubsystemClient):
         Parameters
         ----------
         mode_name : str, optional
-            Name of the sensitivity mode ('off', 'low_strength', 'medium_strength', 'high_strength').
+            Name of the sensitivity mode ('off', 'very_low_strength', 'low_strength', 'medium_strength', 'high_strength').
             None will reset to medium_strength.
         """
         self._queue_command(self.name, "set_guarded_contact_sensitivity",mode_name)
@@ -1057,7 +1059,15 @@ class PrismaticJointClient(SubsystemClient):
 
     # ####################### Motion ##########################
 
-    def move_by(self, x_m, v_m=None, a_m=None, stiffness=None, req_calibration=True, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def _contact_strength_kwargs(self, strength_pos, strength_neg, sensitivity_pos, sensitivity_neg, method):
+        """The contact strength arguments to send to the server, translating (and warning about) the deprecated names.
+        Only those given are sent, so that a server from before contact_strength_* still takes the command."""
+        pos, neg = resolve_contact_strength(strength_pos, strength_neg, sensitivity_pos, sensitivity_neg,
+                                            self.logger, f'{self.name}.{method}')
+        return {k: v for k, v in (('contact_strength_pos', pos), ('contact_strength_neg', neg)) if v is not None}
+
+    def move_by(self, x_m, v_m=None, a_m=None, stiffness=None, req_calibration=True, contact_sensitivity_pos=None, contact_sensitivity_neg=None,
+                contact_strength_pos=None, contact_strength_neg=None):
         """
         Move the joint by a relative amount.
         
@@ -1073,18 +1083,24 @@ class PrismaticJointClient(SubsystemClient):
             Stiffness setting (0.0 to 1.0) or None to leave unchanged.
         req_calibration : bool, optional
             If True, requires the joint to be calibrated, by default True.
-        contact_sensitivity_pos : float, optional
-            Contact sensitivity in positive direction (0-1).
-        contact_sensitivity_neg : float, optional
-            Contact threshold in negative direction (0-1).
+        contact_strength_pos : float, optional
+            Guarded contact strength for this motion, positive direction (0.0 stops on the least force, 1.0 needs
+            the most). None uses the joint's present level.
+        contact_strength_neg : float, optional
+            As contact_strength_pos, negative direction.
+        contact_sensitivity_pos, contact_sensitivity_neg : float, optional
+            DEPRECATED names for contact_strength_pos/neg (same values).
         """
         if req_calibration and not self.is_homed():
             self.logger.error(f"Cannot send movement command. Joint {self.name} has not been homed.")
             return False
-        self._queue_command(self.name, "move_by",x_m, v_m=v_m, a_m=a_m, stiffness=stiffness, req_calibration=req_calibration,contact_sensitivity_pos=contact_sensitivity_pos, contact_sensitivity_neg=contact_sensitivity_neg)
+        strength = self._contact_strength_kwargs(contact_strength_pos, contact_strength_neg,
+                                                 contact_sensitivity_pos, contact_sensitivity_neg, 'move_by')
+        self._queue_command(self.name, "move_by",x_m, v_m=v_m, a_m=a_m, stiffness=stiffness, req_calibration=req_calibration, **strength)
         return True
 
-    def set_velocity(self, v_m, a_m=None, stiffness=None, req_calibration=True, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def set_velocity(self, v_m, a_m=None, stiffness=None, req_calibration=True, contact_sensitivity_pos=None, contact_sensitivity_neg=None,
+                contact_strength_pos=None, contact_strength_neg=None):
         """
         Set the joint velocity.
         
@@ -1098,18 +1114,24 @@ class PrismaticJointClient(SubsystemClient):
             Stiffness setting.
         req_calibration : bool, optional
             Requirement for calibration.
-        contact_sensitivity_pos : float, optional
-            Contact sensitivity in positive direction (0-1).
-        contact_sensitivity_neg : float, optional
-            Contact threshold in negative direction (0-1).
+        contact_strength_pos : float, optional
+            Guarded contact strength for this motion, positive direction (0.0 stops on the least force, 1.0 needs
+            the most). None uses the joint's present level.
+        contact_strength_neg : float, optional
+            As contact_strength_pos, negative direction.
+        contact_sensitivity_pos, contact_sensitivity_neg : float, optional
+            DEPRECATED names for contact_strength_pos/neg (same values).
         """
         if req_calibration and not self.is_homed():
             self.logger.error(f"Cannot send movement command. Joint {self.name} has not been homed.")
             return False
-        self._queue_command(self.name, "set_velocity", v_m, a_m=a_m, stiffness=stiffness,req_calibration=req_calibration, contact_sensitivity_pos=contact_sensitivity_pos, contact_sensitivity_neg=contact_sensitivity_neg)
+        strength = self._contact_strength_kwargs(contact_strength_pos, contact_strength_neg,
+                                                 contact_sensitivity_pos, contact_sensitivity_neg, 'set_velocity')
+        self._queue_command(self.name, "set_velocity", v_m, a_m=a_m, stiffness=stiffness,req_calibration=req_calibration, **strength)
         return True
 
-    def move_to(self, x_m, v_m=None, a_m=None, stiffness=None, req_calibration=True, contact_sensitivity_pos=None, contact_sensitivity_neg=None):
+    def move_to(self, x_m, v_m=None, a_m=None, stiffness=None, req_calibration=True, contact_sensitivity_pos=None, contact_sensitivity_neg=None,
+                contact_strength_pos=None, contact_strength_neg=None):
         """
         Move the joint to an absolute position.
         
@@ -1125,15 +1147,20 @@ class PrismaticJointClient(SubsystemClient):
             Stiffness setting.
         req_calibration : bool, optional
             Requirement for calibration.
-        contact_sensitivity_pos : float, optional
-            Contact sensitivity in positive direction (0-1).
-        contact_sensitivity_neg : float, optional
-            Contact threshold in negative direction (0-1).
+        contact_strength_pos : float, optional
+            Guarded contact strength for this motion, positive direction (0.0 stops on the least force, 1.0 needs
+            the most). None uses the joint's present level.
+        contact_strength_neg : float, optional
+            As contact_strength_pos, negative direction.
+        contact_sensitivity_pos, contact_sensitivity_neg : float, optional
+            DEPRECATED names for contact_strength_pos/neg (same values).
         """
         if req_calibration and not self.is_homed():
             self.logger.error(f"Cannot send movement command. Joint {self.name} has not been homed.")
             return False
-        self._queue_command(self.name, "move_to",x_m, v_m=v_m, a_m=a_m, stiffness=stiffness, req_calibration=req_calibration,contact_sensitivity_pos=contact_sensitivity_pos, contact_sensitivity_neg=contact_sensitivity_neg)
+        strength = self._contact_strength_kwargs(contact_strength_pos, contact_strength_neg,
+                                                 contact_sensitivity_pos, contact_sensitivity_neg, 'move_to')
+        self._queue_command(self.name, "move_to",x_m, v_m=v_m, a_m=a_m, stiffness=stiffness, req_calibration=req_calibration, **strength)
         return True
 
 

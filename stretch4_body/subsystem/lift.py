@@ -33,5 +33,4 @@ class Lift(PrismaticJoint):
         else:
             self.logger.info(f'Setting payload feedforward current to: {i}')
             self.i_feedforward_payload=i
-            self.motor.gains['i_safety_feedforward'] = self.motor.gains['i_safety_feedforward']+i
-            self.motor.set_gains()
+            self._sync_safety_feedforward()
