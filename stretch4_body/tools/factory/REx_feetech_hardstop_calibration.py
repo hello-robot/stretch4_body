@@ -12,7 +12,7 @@ print_stretch_re_use()
 JOINTS = ['wrist_yaw', 'wrist_pitch', 'wrist_roll']
 VEL_PAD_DEG = 0.5      # pad_rad in FeetechSMHello.get_safe_velocity
 MAX_SPREAD_DEG = 1.0   # touches of one end further apart than this are not saved
-MAX_FROM_RANGE_DEG = 10.0  # a touch this far from range_deg is likely a mistake (wrong end, joint not homed): not saved
+MAX_FROM_RANGE_DEG = 10.0 
 CONFIG_FN = 'stretch_configuration_params.yaml'
 
 parser = argparse.ArgumentParser(description='Measure the wrist hardstops by hand and save them as hardstop_deg.')
@@ -37,6 +37,28 @@ def homed_hardstop_deg(p):
     return pol * (0 - (zero_nom_t + p.get('homing_offset_bias_t', 0))) * dpt / p['gr']
 
 
+def expected_deg(j, end):
+    return P[j]['range_deg'][0 if end == 'low' else 1]
+
+
+def read_touch(j, ends, name):
+    """Ask for a touch until it is close to one of the ends. Returns (end, deg, torque_enabled), or None to skip the joint."""
+    expected = ' or '.join('%.0f' % expected_deg(j, e) for e in ends)
+    while True:
+        if input('%s, %s (about %s deg), then Enter: ' % (j, name, expected)).strip().lower() == 's':
+            return None
+        st = status(j)
+        x = math.degrees(st['pos'])
+        if st.get('torque_enabled'):
+            print('   torque is on: this reading may be held by the servo, not your hand')
+        end = min(ends, key=lambda e: abs(x - expected_deg(j, e)))
+        if abs(x - expected_deg(j, end)) <= MAX_FROM_RANGE_DEG:
+            print('   %.2f deg   OK, this is the %s end' % (x, end))
+            return end, x, bool(st.get('torque_enabled'))
+        print('   %.2f deg   Not within %.0f deg of %s. Push until it touches the hardstop and try again.' % (x, MAX_FROM_RANGE_DEG, expected))
+        print('   If it is touching, the joint may not be homed correctly: type s to skip it, and home it again.')
+
+
 for j in args.joints:
     s = status(j)
     if not s.get('pos_calibrated'):
@@ -44,22 +66,24 @@ for j in args.joints:
 if status(args.joints[0]).get('torque_enabled'):
     print('WARNING: the wrist torque is on. Turn the runstop on so the wrist is limp before pushing it by hand.')
 print('For each prompt, push that joint by hand until it JUST touches the hardstop (do not press hard), then Enter.')
-print('Type s and Enter to skip an end.\n')
+print('Start with either end. Type s and Enter to skip a joint.\n')
 
 rows, touches = [], {}
 for j in args.joints:
-    for end in ('low', 'high'):
+    ends = ['low', 'high']  # The ends still to measure. The first touch tells which one it is
+    skipped = False
+    while ends and not skipped:
+        name, asked = ('one end' if len(ends) == 2 else 'the other end'), ends
         for k in range(args.touches):
-            prompt = '%s %s hardstop' % (j, end) + (', touch %d/%d' % (k + 1, args.touches) if args.touches > 1 else '')
-            if input(prompt + ', then Enter: ').strip().lower() == 's':
+            t = read_touch(j, asked, name + (', touch %d/%d' % (k + 1, args.touches) if args.touches > 1 else ''))
+            if t is None:
+                skipped = True
                 break
-            st = status(j)
-            x = math.degrees(st['pos'])
-            if st.get('torque_enabled'):
-                print('   torque is on: this reading may be held by the servo, not your hand')
-            print('   %.2f deg' % x)
+            end, x, torque = t
+            asked = [end]  # More touches must be of the same end
             touches.setdefault((j, end), []).append(x)
-            rows.append((time.strftime('%H:%M:%S'), j, end, k + 1, round(x, 3), int(bool(st.get('torque_enabled')))))
+            rows.append((time.strftime('%H:%M:%S'), j, end, k + 1, round(x, 3), int(torque)))
+        ends = [e for e in ends if e not in asked]
 
 log_dir = os.path.expanduser('~/stretch_user/log')
 fn = os.path.join(log_dir if os.path.isdir(log_dir) else '.', time.strftime('%Y%m%d_%H%M%S_wrist_hardstop_calibration.csv'))
@@ -84,9 +108,6 @@ for j in args.joints:
         print('%-12s  %-5s  %9.2f  %6.2f  %9.1f  %s   %9.2f' % (j, end, m, spread, p['range_deg'][i], extra, stop))
         if spread > MAX_SPREAD_DEG:
             print('   touches spread over %.1f deg: not saved, measure it again' % MAX_SPREAD_DEG); ok = False
-        if abs(m - p['range_deg'][i]) > MAX_FROM_RANGE_DEG:
-            print('   over %.0f deg from range_deg: not saved, check the joint was homed and the end was right' % MAX_FROM_RANGE_DEG)
-            ok = False
     if ok:
         results[j] = [round(means[0], 1), round(means[1], 1)]
 
