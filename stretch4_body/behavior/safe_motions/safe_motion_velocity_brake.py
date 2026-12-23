@@ -1,4 +1,5 @@
 from stretch4_body.behavior.safe_motions.safe_motion import SafeMotion
+from stretch4_body.core.safe_velocity import get_brake_velocity
 
 # ######################################################
 
@@ -28,10 +29,12 @@ class SafeMotionVelocityBrake(SafeMotion):
             self.status[name]['in_vel_mode'] = joint.in_vel_mode
             if joint.in_vel_mode:
                 v_curr = joint.status['vel']
-                v_allowed = joint.get_safe_velocity(v_curr, v_deadband=.0005)
-                if v_curr != v_allowed:
-                    # Override. Brake with the acceleration of the last command: v_allowed counts on it, and the default can be weaker
-                    joint.set_velocity(v_allowed, a_m=joint.motor_rad_to_translate_m(joint.accel_r_last))
+                v_requested = joint.v_requested
+                v_brake = get_brake_velocity(v_curr, joint.get_safe_velocity(v_curr, v_deadband=.0005), v_requested)
+                if v_brake is not None:
+                    # Override. Brake with the acceleration of the last command
+                    joint.set_velocity(v_brake, a_m=joint.motor_rad_to_translate_m(joint.accel_r_last))
+                    joint.v_requested = v_requested 
                     self.status[name]['in_vel_brake_zone'] = True
                     safe_motion_triggered = True
 

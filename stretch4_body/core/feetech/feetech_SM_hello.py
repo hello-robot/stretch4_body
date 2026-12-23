@@ -128,6 +128,7 @@ class FeetechSMHello(Device):
             self.vel_brake_zone_thresh = 0.2  # initial/minimum brake zone thresh value
             self._prev_set_vel_ts = None
             self._track_turns = False  # See _update_turns()
+            self.v_requested = 0.0  # Last velocity asked for (rad/s), before the cap. See get_brake_velocity()
             self.a_des = None  # Last acceleration sent to the servo, used to compute the braking distance
             self._is_moving = False
 
@@ -420,6 +421,7 @@ class FeetechSMHello(Device):
         Sending it before turning torque off is not enough: send it again right after turning torque on."""
         if self.in_vel_mode:
             self.motor.set_vel(0)
+            self.v_requested = 0.0
 
     def set_motion_params(self, v_des=None, a_des=None, force=False):
         try:
@@ -686,7 +688,7 @@ class FeetechSMHello(Device):
         except TypeError:
             return False
 
-    def quick_stop(self) -> None:
+    def quick_stop(self) -> bool:
         """
         Stop motion now.
 
@@ -699,22 +701,25 @@ class FeetechSMHello(Device):
             coils allows the joint to slip under gravity or external force.
 
         Returns:
-            None.
+            True if the stop was sent, False if it failed or the hardware is not valid.
         """
         if not self.hw_valid:
-            return
+            return False
         try:
             if self.in_vel_mode:
                 self.motor.set_vel(0)
+                self.v_requested = 0.0  # Also for a watchdog or collision stop, so the brake does not undo it
             else:
                 self.motor.disable_torque()
                 self.motor.enable_torque()
             self._is_moving = False
+            return True
         except (termios.error, FeetechCommError):
             self.logger.warning('FeetechSMHello communication error during quick_stop on %s: ' % self.name)
             self.comm_errors.add_error(rx=False, gsr=False)
             if self.bubble_up_comm_exception:
                 raise FeetechCommError
+            return False
 
     def hold_position(self) -> bool:
         """
@@ -835,7 +840,8 @@ class FeetechSMHello(Device):
         """
         if not self.in_vel_mode or self._prev_set_vel_ts is None or time.time() - self._prev_set_vel_ts < 1.0:
             return
-        self.quick_stop()
+        if not self.quick_stop():
+            return
         self._prev_set_vel_ts = None
         self.status['watchdog_errors'] = self.status['watchdog_errors'] + 1
         self.logger.warning(f'Watchdog error during Velocity control for {self.name}. Stopping')
@@ -1014,8 +1020,8 @@ class FeetechSMHello(Device):
 
         if abs(v_des) <= self.params['motion']['vel_is_moving_thresh']:
             if self.in_vel_mode:
-                self.quick_stop()  # Speed 0: stays in velocity mode
-                self._prev_set_vel_ts = None  # Stopped, so nothing for the watchdog to catch
+                if self.quick_stop():  # Speed 0: stays in velocity mode
+                    self._prev_set_vel_ts = None  # Stopped, so nothing for the watchdog to catch.
             else:
                 self.hold_position()
             return
@@ -1041,6 +1047,7 @@ class FeetechSMHello(Device):
             return
 
         v_des = -1 * v if v_des < 0 else v
+        v_requested = v_des
         nretry = 2
         if not self.hw_valid:
             return
@@ -1059,6 +1066,7 @@ class FeetechSMHello(Device):
                 v_des = self.get_safe_velocity(v_des)
                 t_des = self.world_rad_to_ticks_per_sec(v_des)
                 self.motor.set_vel(t_des)
+                self.v_requested = v_requested
                 self._prev_set_vel_ts = time.time()
                 self._is_moving = True
                 break
