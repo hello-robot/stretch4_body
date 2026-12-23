@@ -1046,6 +1046,44 @@ def print_friction_feedforward_gains(joint_name, S, cruise, is_pos):
     for k, v in gains.items():
         print(f"  {k}: {v:.4f}")
 
+def sustained_by_motion(residual, run_idx, profile, pos, moving, persistence):
+    """
+    Per sample, the distance since its motion started and the error sustained over persistence samples
+    (gcm.motion_tracks, gcm.sustained_error), as the guarded contact monitor sees them. Each run and phase is
+    tracked on its own.
+    """
+    dist = np.zeros(len(residual))
+    sustained = np.full(len(residual), np.nan)
+    for ri in np.unique(run_idx):
+        for pi in np.unique(profile[run_idx == ri]):
+            idx = np.where((run_idx == ri) & (profile == pi))[0]
+            dist[idx], ok = gcm.motion_tracks(pos[idx], moving[idx], persistence)
+            sustained[idx] = gcm.sustained_error(residual[idx], ok, persistence)
+    return dist, sustained
+
+
+def count_false_trips(residual, noise, dist, travel_dir, moving, sel, persistence, noise_margin):
+    """
+    Samples of sel where a monitor with this noise would trip at very_low_strength (no added force: in amps the
+    force conversion cancels). One trip at most per motion.
+    """
+    edges_n = np.array(gcm.NOISE_DIST_EDGES_M)
+    b = np.clip(np.searchsorted(edges_n, dist, side='right') - 1, 0, len(edges_n) - 1)
+    thr = noise_margin * np.where(travel_dir > 0, np.array(noise['pos'])[b], np.array(noise['neg'])[b])
+    trips, run, tripped = [], 0, False
+    for i in np.where(sel)[0]:
+        if not moving[i] or (i > 0 and not moving[i - 1]):
+            run, tripped = 0, False
+        if moving[i] and abs(residual[i]) > thr[i]:
+            run += 1
+            if run == persistence and not tripped:
+                trips.append(i)
+                tripped = True
+        else:
+            run = 0
+    return trips
+
+
 def report_path_dependence(joint_name, tags, runs, S, run_idx, cur, pred, dirs, w, path, prof, holdout, moving, centers):
     """
     How well a model fit on full-range strokes predicts the path phase (partial strokes and nested loops, see
@@ -1120,6 +1158,177 @@ def report_path_dependence(joint_name, tags, runs, S, run_idx, cur, pred, dirs, 
     img_path = os.path.join(model_dir, f"{joint_name}_path_dependence.png")
     fig.savefig(img_path)
     print(f"Saved plot to {img_path}")
+
+
+def fit_model_2(joint_name, tags, runs, S, run_idx, cur, w, length_m, holdout, prof, jog, path, moving,
+                current_signal, residual_1, noise_1, m2_params):
+    """
+    Fit guarded contact model_2 (a link order model, for the telescoping arm: see core/guarded_contact_link_fit.py)
+    to the same sweep as model_1, and compare the two on moves neither was fit on, so the robot runs the model that
+    suits its arm: arms differ (which link is stiffest, rubs), and on some the links do not slide in the same order
+    every time, which a link order model can not predict.
+    Fit on the training full-range cycles and the path's two ladders. Checked on the held-out full-range cycle, the
+    path's nested loops and its last move back to the bottom, and the last third of the jog moves.
+    residual_1, noise_1: model_1's error on every sample, and its noise
+    """
+    import os, json
+    import matplotlib.pyplot as plt
+    import stretch4_body.core.guarded_contact_link_fit as lf
+    pos, vel = S['pos'], S['vel']
+    persistence = m2_params.get('persistence_samples', 5)
+    noise_margin = m2_params.get('noise_margin', 1.25)
+    travel = m2_params['link_travel_m']
+    print(f"\n=== {joint_name}: guarded contact model_2 (link order model, links of {', '.join(f'{t*1000:.0f}' for t in travel)} mm) ===")
+    if not path.any():
+        print("This sweep has no path phase (partial strokes), which model_2 needs to tell the cable spring from the "
+              "link friction. Record a new one: REx_joint_sweep --arm --model_sweep (the path phase is on by default).")
+        return
+    kind = np.full(len(pos), '', dtype=object)
+    for ri in np.unique(run_idx[path]):
+        kinds = runs[ri].get('path', {}).get('kinds', [])
+        m = path & (run_idx == ri)
+        kind[m] = [kinds[i] if i < len(kinds) else '' for i in S['sweep'][m]]
+    ladder = path & np.isin(kind, ['outward', 'inward', 'to_top'])
+    settled = moving & ((w > 0.99) | (w < 0.01))
+    train = settled & ((prof & ~holdout) | ladder)
+    segments = [np.where(run_idx == ri)[0] for ri in np.unique(run_idx)]
+    fields, search = lf.fit_link_order_model(pos, vel, cur, w, segments, train, travel, m2_params.get('x_in_m', 0.0),
+                                             m2_params.get('bin_m', 0.005))
+    print("Best link orders (extending | retracting, shoulder link 1), training error:")
+    for r in search[:5]:
+        print(f"  {lf.order_text(r['order_pos']):<16} | {lf.order_text(r['order_neg']):<16} RMS {r['train_rms_A']:.4f} A")
+    close = [r for r in search[1:] if r['train_rms_A'] - search[0]['train_rms_A'] < 0.002]
+    if close:
+        print(f"  ({len(close)} other order(s) fit within 0.002 A of the best. If they differ only among links that behave "
+              f"alike, it does not matter; if the best orders disagree widely, the order is not repeatable on this arm)")
+    print(f"Cable spring {fields['coeff_spring_A_per_m']:.2f} A/m")
+
+    cruise = moving & ~S['mg_accel'].astype(bool)
+    model = {'joint_name': joint_name, 'model_type': gcm.LinkOrderTableModel.MODEL_TYPE, 'tags_used': tags,
+             'current_signal': current_signal, 'signal_filter_hz': args.signal_filter_hz,
+             'max_vel_fit_mps': float(S['v_des'][prof].max()), **fields,
+             'friction_length_m': length_m, 'friction_deadband_m': gcm.FrictionState(length_m).deadband_m,
+             'sync_tol_m': m2_params.get('sync_tol_m', 0.005), 'order_search': search[:10]}
+    for d, is_d in (('pos', w > 0.5), ('neg', w < 0.5)):
+        model['directions'][d]['total_const_A'] = float(np.mean(S['current'][cruise & settled & is_d]))
+
+    # As the Stretch Body Server would run it
+    pred, travel_dir, _ = lf.predict_series(model, pos, vel, segments)
+    residual = cur - pred
+    dist, sustained = sustained_by_motion(residual, run_idx, S['profile'], pos, moving, persistence)
+    _, sustained_1 = sustained_by_motion(residual_1, run_idx, S['profile'], pos, moving, persistence)
+    jog_move = np.where(jog, S['sweep'], -1)
+    n_jog = int(jog_move.max()) if jog.any() else 0
+    jog_train = jog & (jog_move <= int(2 * n_jog / 3))
+    check = (prof & holdout) | (path & np.isin(kind, ['nested', 'to_bottom'])) | (jog & ~jog_train)
+    build = ~check
+    noise_check = gcm.noise_envelope(np.where(build, sustained, np.nan), travel_dir, dist)
+    trips = count_false_trips(residual, noise_check, dist, travel_dir, moving, check, persistence, noise_margin)
+    n_motions = int(np.sum(check & moving & ~np.r_[False, moving[:-1]]))
+    noise = gcm.noise_envelope(sustained, travel_dir, dist)
+    model['noise'] = dict(noise, dist_edges_m=list(gcm.NOISE_DIST_EDGES_M))
+    # While the link state is a guess (after a start or a pause, until the arm reaches an end): no better than model_1
+    model['noise_unsynced'] = {d: [max(a, b) for a, b in zip(noise[d], noise_1[d])] for d in ('pos', 'neg')}
+    model['persistence_samples'] = persistence
+    model['noise_check'] = {'false_trips_at_sensitivity_0': len(trips), 'motions': n_motions, 'noise_margin': noise_margin}
+
+    # Head to head on the check moves, after the first 2 cm of each motion (the start is covered by the noise by distance)
+    late = check & (dist > 0.02) & ~np.isnan(sustained) & ~np.isnan(sustained_1)
+    worst = {}
+    print(f"\nModel_1 against model_2 on moves neither was fit on: largest error sustained {persistence} samples, "
+          f"after the first 2 cm of a motion (A)")
+    print(f"  {'Model':<8} | {'extending':>9} | {'retracting':>10}")
+    for name, sus in (('model_1', sustained_1), ('model_2', sustained)):
+        worst[name] = [float(np.max(sus[late & (travel_dir == d)])) if np.any(late & (travel_dir == d)) else np.nan for d in (1, -1)]
+        print(f"  {name:<8} | {worst[name][0]:9.2f} | {worst[name][1]:10.2f}")
+    better = all(b < 0.9 * a for a, b in zip(worst['model_1'], worst['model_2']))
+    print(f"Noise check: {len(trips)} false trips at very_low_strength on the {n_motions} check motions (noise margin {noise_margin})")
+    for i in trips[:10]:
+        print(f"  at {pos[i]:.3f} m, {dist[i]*1000:.1f} mm into a {'positive' if travel_dir[i] > 0 else 'negative'} motion, "
+              f"error {residual[i]:+.2f} A")
+
+    drive = m2_params.get('drive', {'force_per_amp_N': 1.0, 'efficiency': 1.0})
+    n_per_A = {d: gcm.contact_force_per_amp(model['directions']['pos' if d > 0 else 'neg']['total_const_A'], d,
+                                            drive['force_per_amp_N'], drive['efficiency']) for d in (1, -1)}
+    def threshold_A(d, level, noise_A):
+        return noise_margin * noise_A + m2_params.get(level, {}).get('extra_N', 0.0) / n_per_A[d]
+    levels = [('very_low_strength', 'b', '-'), ('low_strength', 'g', '-'), ('medium_strength', 'orange', '--'), ('high_strength', 'r', ':')]
+    print(f"\nGuarded contact model_2 thresholds (drive {drive['force_per_amp_N']} N/A, efficiency {drive['efficiency']}):")
+    print(f"{'Strength':<17} | {'Dir':<3} | {'At motion start':>18} | {'After 5 cm':>18}")
+    for lv, _, _ in levels:
+        for d, dn in ((1, 'pos'), (-1, 'neg')):
+            a0, a1 = threshold_A(d, lv, noise[dn][0]), threshold_A(d, lv, noise[dn][-1])
+            print(f"{lv:<17} | {dn:<3} | {a0:5.2f} A = {a0*n_per_A[d]:5.1f} N | {a1:5.2f} A = {a1*n_per_A[d]:5.1f} N")
+
+    model_dir = os.path.join(hu.get_fleet_path(), 'log', f'sweep_{joint_name}', 'model', "_".join(tags))
+    os.makedirs(model_dir, exist_ok=True)
+    model_path = os.path.join(model_dir, f"{joint_name}_link_model.json")
+    with open(model_path, 'w') as f:
+        json.dump(model, f, indent=2)
+    print(f"Saved model_2 to {model_path}")
+
+    fig, axs = plt.subplots(2, 3, figsize=(19, 9))
+    fig.suptitle(f"Guarded contact model_2 (link order): {joint_name}, tags {', '.join(tags)}. Extending "
+                 f"{lf.order_text(model['order_pos'])}, retracting {lf.order_text(model['order_neg'])} (shoulder link 1)")
+    for row, (d, dn) in enumerate(((1, 'pos'), (-1, 'neg'))):
+        m = check & moving & (travel_dir == d)
+        ax = axs[row, 0]
+        ax.plot(pos[m], residual_1[m], '.', color='0.7', markersize=2, label='model_1')
+        ax.plot(pos[m], residual[m], 'b.', markersize=2, label='model_2')
+        for lv, color, ls in levels:
+            th = threshold_A(d, lv, noise[dn][-1])
+            ax.axhline(th, color=color, linestyle=ls, linewidth=1.5, label=f"model_2 threshold, {lv} ({th*n_per_A[d]:.0f} N)")
+            ax.axhline(-th, color=color, linestyle=ls, linewidth=1.5)
+        ax.set_title(f"Error on the check moves, dir={dn} (thresholds after 5 cm)")
+        ax.set_xlabel("Position (m)")
+        ax.set_ylabel("Measured - predicted (A)")
+        ax.grid(True)
+        ax.legend(fontsize=7)
+        ax = axs[row, 1]
+        order = model['order_pos'] if d > 0 else model['order_neg']
+        for li, table in enumerate(model['directions'][dn]['tables_A']):
+            x = np.arange(len(table)) * model['bin_m'] * 1000.0
+            ax.plot(x, table, '-', label=f"link {li+1} ({['1st', '2nd', '3rd'][order.index(li)] if order.index(li) < 3 else str(order.index(li)+1)+'th'} to slide)")
+        ax.set_title(f"Friction table per link, dir={dn}")
+        ax.set_xlabel("Link extension (mm)")
+        ax.set_ylabel("Current offset (A)")
+        ax.grid(True)
+        ax.legend(fontsize=8)
+        ax = axs[row, 2]
+        sel = (travel_dir == d) & ~np.isnan(sustained)
+        x_mm = np.maximum(dist * 1000.0, 0.05)
+        ax.plot(x_mm[sel & ~check], sustained[sel & ~check], '.', color='b', markersize=2, alpha=0.4, label='Fit moves')
+        ax.plot(x_mm[sel & check], sustained[sel & check], '.', color='m', markersize=2, alpha=0.5, label='Check moves')
+        e_mm = np.maximum(np.array(gcm.NOISE_DIST_EDGES_M) * 1000.0, 0.05)
+        x_step = np.r_[e_mm, 200.0]
+        ax.step(x_step, np.r_[noise[dn], noise[dn][-1]], where='post', color='k', linewidth=1.5, label='Noise (largest seen)')
+        for lv, color, ls in levels:
+            th = [threshold_A(d, lv, v) for v in noise[dn]]
+            ax.step(x_step, np.r_[th, th[-1]], where='post', color=color, linestyle=ls, linewidth=1.5, label=f"Threshold, {lv}")
+        ax.set_xscale('log')
+        ax.set_xlim(0.05, 200.0)
+        ax.set_title(f"Start of motion, dir={dn}: error sustained {persistence} samples")
+        ax.set_xlabel("Distance since motion start (mm)")
+        ax.set_ylabel("|Measured - predicted| (A)")
+        ax.grid(True, which='both', alpha=0.4)
+        ax.legend(fontsize=7)
+    plt.tight_layout()
+    img_path = os.path.join(model_dir, f"{joint_name}_link_model.png")
+    fig.savefig(img_path)
+    print(f"Saved plot to {img_path}")
+    plt.show(block=True)
+
+    if better:
+        print(f"\nRecommended: model_2. It is better than model_1 in both directions on this {joint_name}.")
+    else:
+        print(f"\nNot recommended: model_2 is not clearly better than model_1 on this {joint_name} (it needs to be 10% better "
+              f"in both directions). On some arms the links do not slide in the same order every time, which it can not "
+              f"predict. Keep model_1 (or model_0 alone) in {joint_name}: guarded_contact: models.")
+    ans = input(f"Save as the {joint_name} guarded contact model_2 calibration for the Stretch Body Server (y/n)? ")
+    if ans.lower() == 'y':
+        print(f"Saved calibration to {gcm.save_model(model)}")
+        print(f"Guarded contact model_2 uses it from the next start of the Stretch Body Server, if 'model_2' is in "
+              f"{joint_name}: guarded_contact: models.")
 
 
 def fit_model(tags, bin_m=0.01):
@@ -1326,13 +1535,7 @@ def fit_model(tags, bin_m=0.01):
         # ---- Noise: largest sustained error by distance since the start of a motion ----
         residual = cur - pred['fstate+table']
         travel_dir = np.where(w >= 0.5, 1, -1)
-        dist = np.zeros(len(cur))
-        sustained = np.full(len(cur), np.nan)
-        for ri in np.unique(run_idx):
-            for pi in np.unique(S['profile'][run_idx == ri]):
-                idx = np.where((run_idx == ri) & (S['profile'] == pi))[0]
-                dist[idx], ok = gcm.motion_tracks(pos[idx], moving[idx], persistence)
-                sustained[idx] = gcm.sustained_error(residual[idx], ok, persistence)
+        dist, sustained = sustained_by_motion(residual, run_idx, S['profile'], pos, moving, persistence)
         jog_move = np.where(jog, S['sweep'], -1)
         n_jog = int(jog_move.max()) if jog.any() else 0
         jog_train = jog & (jog_move <= int(2 * n_jog / 3))
@@ -1341,26 +1544,8 @@ def fit_model(tags, bin_m=0.01):
         val_sel = (prof & holdout) | (jog & ~jog_train) | (path & ~path_train)
         noise_check = gcm.noise_envelope(np.where(noise_sel, sustained, np.nan), travel_dir, dist)
 
-        def count_false_trips(noise, sel):
-            # Trips at very_low_strength (no added force): in amps the force conversion cancels. One trip at most per motion.
-            edges_n = np.array(gcm.NOISE_DIST_EDGES_M)
-            b = np.clip(np.searchsorted(edges_n, dist, side='right') - 1, 0, len(edges_n) - 1)
-            thr = noise_margin * np.where(travel_dir > 0, np.array(noise['pos'])[b], np.array(noise['neg'])[b])
-            trips, run, tripped = [], 0, False
-            for i in np.where(sel)[0]:
-                if not moving[i] or (i > 0 and not moving[i - 1]):
-                    run, tripped = 0, False
-                if moving[i] and abs(residual[i]) > thr[i]:
-                    run += 1
-                    if run == persistence and not tripped:
-                        trips.append(i)
-                        tripped = True
-                else:
-                    run = 0
-            return trips
-
         n_motions = int(np.sum(val_sel & moving & ~np.r_[False, moving[:-1]]))
-        trips = count_false_trips(noise_check, val_sel)
+        trips = count_false_trips(residual, noise_check, dist, travel_dir, moving, val_sel, persistence, noise_margin)
         print(f"\nNoise check: built from training cycles + jog moves 1-{int(2*n_jog/3)}"
               f"{' + half the path' if path.any() else ''}, tested on the held-out cycle + "
               f"jog moves {int(2*n_jog/3)+1}-{n_jog}{' + the other half' if path.any() else ''} ({n_motions} motions): "
@@ -1455,11 +1640,16 @@ def fit_model(tags, bin_m=0.01):
         print(f"Saved plot to {img_path}")
         plt.show(block=True)
 
-        ans = input(f"Save as the {joint_name} guarded contact calibration for the Stretch Body Server (y/n)? ")
+        ans = input(f"Save as the {joint_name} guarded contact model_1 calibration for the Stretch Body Server (y/n)? ")
         if ans.lower() == 'y':
             print(f"Saved calibration to {gcm.save_model(model)}")
             print(f"Guarded contact model_1 uses it from the next start of the Stretch Body Server, if 'model_1' is in "
                   f"{joint_name}: guarded_contact: models.")
+
+        m2_params = robot_params[joint_name].get('guarded_contact', {}).get('model_2', {})
+        if m2_params.get('link_travel_m'):
+            fit_model_2(joint_name, tags, runs, S, run_idx, cur, w, length_m, holdout, prof, jog, path, moving,
+                        current_signal, residual, noise, m2_params)
 
     if not found_any:
         print("No model sweep data found for tags. Collect it with --arm/--lift --model_sweep --tag <tag>")
@@ -1606,7 +1796,15 @@ def calibrate_force(device, joint_name):
       force_per_amp for the lift comes from gravity: the hold currents up and down and the moving mass,
       independent of the gauge. The gauge's own estimate is printed to check the gauge scale against it.
     """
-    predictor, path = gcm.load_latest_model(joint_name)
+    # The model the joint runs, if it has one: model_2 (link order) first, as it is the more accurate where it suits the arm
+    predictor, path = None, None
+    for mt in (gcm.LinkOrderTableModel.MODEL_TYPE, gcm.FrictionStateTableModel.MODEL_TYPE):
+        if ('model_2' if mt == gcm.LinkOrderTableModel.MODEL_TYPE else 'model_1') in device.params.get('guarded_contact', {}).get('models', []):
+            predictor, path = gcm.load_latest_model(joint_name, model_type=mt)
+            if predictor is not None:
+                break
+    if predictor is None:
+        predictor, path = gcm.load_latest_model(joint_name, model_type=gcm.FrictionStateTableModel.MODEL_TYPE)
     if predictor is None:
         print(f"No guarded contact model for {joint_name}. Make one first with --model_sweep and --fit_model.")
         return
@@ -1699,10 +1897,12 @@ def calibrate_force(device, joint_name):
     ans = input(f"\nSave {joint_name} drive calibration (force_per_amp_N={force_per_amp:.1f}, efficiency={efficiency:.2f}) "
                 f"to stretch_configuration_params.yaml (y/n)? ")
     if ans.lower() == 'y':
-        key = f'{joint_name}.guarded_contact.model_1.drive'
-        device.write_configuration_param_to_YAML(key + '.force_per_amp_N', round(force_per_amp, 2), force_creation=True)
-        device.write_configuration_param_to_YAML(key + '.efficiency', round(efficiency, 3), force_creation=True)
-        print("Saved. Used by guarded contact model_1 from the next start of the Stretch Body Server.")
+        names = [n for n in ('model_1', 'model_2') if n in device.params.get('guarded_contact', {})]
+        for n in names:  # The drive is the joint's, the same for each model
+            key = f'{joint_name}.guarded_contact.{n}.drive'
+            device.write_configuration_param_to_YAML(key + '.force_per_amp_N', round(force_per_amp, 2), force_creation=True)
+            device.write_configuration_param_to_YAML(key + '.efficiency', round(efficiency, 3), force_creation=True)
+        print(f"Saved. Used by guarded contact {' and '.join(names)} from the next start of the Stretch Body Server.")
 
 def generate_model_data_arm():
     test_name='generate_model_data'

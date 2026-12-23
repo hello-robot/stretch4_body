@@ -1059,7 +1059,9 @@ nominal_params={
             # The models this joint runs. model_0 always runs. Models after it run under stretch_body_server only, and while one
             # runs, model_0 is a backstop at high_strength.
             # 'model_1': the calibrated current model, from REx_joint_sweep --arm --model_sweep / --fit_model
-            'models': ['model_0'],
+            # 'model_2': as model_1, and it also tracks which link of the arm is sliding (same sweep and fit). Without a model_2
+            #            calibration it does not run, leaving model_0 at the set level. --fit_model says which suits the arm.
+            'models': ['model_0', 'model_2'],
             # Strength level at startup: 'very_low_strength', 'low_strength', 'medium_strength' or 'high_strength' (or 'off').
             # set_guarded_contact_sensitivity() changes it at run time
             'default_strength': 'low_strength',
@@ -1102,7 +1104,25 @@ nominal_params={
                 # force_per_amp_N: motor force at the joint per amp with no losses (N/A)
                 # efficiency: fraction of motor force that reaches the joint when the motor drives the load (0-1]
                 # Nominal: scaled from the lift by drive ratio (0.11 vs 0.061 m per motor rev), assuming the same motor. Efficiency 1.0 is uncalibrated.
-                'drive': {'force_per_amp_N': 45.0, 'efficiency': 1.0}}}},
+                'drive': {'force_per_amp_N': 45.0, 'efficiency': 1.0}},
+            'model_2': {
+                # As model_1 (see above). REx_joint_sweep --arm --calibrate_force writes the drive of both.
+                'very_low_strength': {'extra_N': 0.0},
+                'low_strength': {'extra_N': 5.0},
+                'medium_strength': {'extra_N': 10.0},
+                'high_strength': {'extra_N': 20.0},
+                'noise_margin': 1.25,
+                'fallback_noise_A': 0.6,
+                'persistence_samples': 5,
+                'overspeed_thresh_N_per_mps': 50.0,
+                'drive': {'force_per_amp_N': 45.0, 'efficiency': 1.0},
+                # The arm's links, shoulder first: travel of each (m). The links slide one at a time; the order each way is fit per robot
+                'link_travel_m': [0.140, 0.140, 0.140, 0.130],
+                'x_in_m': 0.0,  # Joint position with every link fully in
+                'bin_m': 0.005,  # Length of a step in each link's friction table (m)
+                # The link state is only known once the arm has been within this of either end of travel (m). Until then
+                # the noise is model_1's, as the state is a guess
+                'sync_tol_m': 0.005}}},
     'fee_comm_errors': {
         'warn_every_s': 1.0,
         'warn_above_rate': 0.1,

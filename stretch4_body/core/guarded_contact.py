@@ -8,6 +8,8 @@ Models:
   model_1  A calibrated model of the motor current (core/guarded_contact_model.ModelGuardedContact), run in
            software. Added by listing it after model_0 in the joint's guarded_contact.models. It runs only under
            stretch_body_server, which steps it every control cycle (SentryGuardedContactModel).
+  model_2  As model_1, for the telescoping arm: its model also tracks which link is sliding
+           (core/guarded_contact_model.LinkModelGuardedContact).
   The wrist joints have no current-reporting firmware, so they use ServoGuardedContact instead
   (subsystem/end_of_arm/servo_guarded_contact.py), with the same names, levels and status keys.
 
@@ -26,8 +28,8 @@ BACKSTOP_LEVEL = 'high_strength'
 
 def software_model_classes():
     """Software guarded contact models, by the name used in the guarded_contact.models param."""
-    from stretch4_body.core.guarded_contact_model import ModelGuardedContact
-    return {ModelGuardedContact.name: ModelGuardedContact}
+    from stretch4_body.core.guarded_contact_model import ModelGuardedContact, LinkModelGuardedContact
+    return {c.name: c for c in (ModelGuardedContact, LinkModelGuardedContact)}
 
 
 class GuardedContact:

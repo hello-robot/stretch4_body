@@ -47,6 +47,19 @@ A joint can run more than one contact model at a time. Its params list them unde
 - At `very_low_strength`, the band is set so the noise on this robot "just" never trips a contact.
 - The fitted table is read from `~/stretch_user/<robot>/calibration_guarded_contact/`. The newest file is loaded when the SBS starts.
 
+**model_2: a learned link model (arm)**
+
+The arm is four telescoping links. From the shoulder, the first three travel 140 mm each and the last travels 130 mm. They slide one at a time, the one with the least friction first. So the current at a given arm position depends on which link is sliding, and that depends on the path the arm took to get there. A partial stroke can sit 0.4 A away from a full stroke at the same position.
+
+- model_2 tracks how far each link is extended, from the arm position alone. Each direction has its own order, which is fit per robot from its sweep. On one SE4 arm, link 4 slides last both ways, and links 1–3 come back in roughly the reverse of the order they went out.
+- It predicts the current from:
+  - a constant and a speed term per direction,
+  - the coiled cable's spring (linear in arm position),
+  - a friction table for whichever link is sliding, over that link's own extension. A rub or high point lands on the link it belongs to.
+- The link positions are only certain at either end of travel, so the state counts as a guess until the arm has been within 5 mm of an end. Homing does that. While it's a guess, model_2 uses model_1's wider noise band. A jump in position, for example after a pause, makes the state a guess again.
+- It runs under the SBS like model_1, by the same monitor, and with the same strength levels and responses.
+- Arms differ. On some, the links don't slide in the same order every time, which no link order can predict. The fit compares model_2 with model_1 on moves neither was fit on, and says whether model_2 suits the arm.
+
 **The backstop**
 
 - While model_1 is running, model_0 is moved to `high_strength`. It only catches what model_1 misses, so it doesn't trip on the friction model_1 already accounts for.
@@ -54,14 +67,14 @@ A joint can run more than one contact model at a time. Its params list them unde
 
 **No model file**
 
-If `model_1` is listed but no model file has been fit for this robot, the joint warns at startup and carries on with model_0 at the set level. Nothing else changes, so a new robot works before model_1 is tuned.
+If `model_1` or `model_2` is listed but no model file of its type has been fit for this robot, the joint warns at startup and carries on with model_0 at the set level. Nothing else changes, so a new robot works before model_1 is tuned.
 
 Each joint's models in `robot_params_SE4.py`:
 
-| Joint | `models` | Default strength | Response to a model_1 contact |
+| Joint | `models` | Default strength | Response to a software model contact |
 |---|---|---|---|
 | lift | `[model_0, model_1]` | `low_strength` | `float` |
-| arm | `[model_0]` | `low_strength` | `yield` |
+| arm | `[model_0, model_2]` | `low_strength` | `yield` |
 | base | firmware only | `medium_strength` | (firmware) |
 | wrist and gripper | servo current check | `medium_strength` | hold position |
 
@@ -191,6 +204,34 @@ The tool prints step-by-step instructions. It writes the result to your robot's 
 
 `REx_stepper_ctrl_tuning --lift` is a GUI for the lift motor's PID gains. It runs test motions, plots how the joint follows, and saves gains. Most users don't need it. If you do change the gains, sweep and fit again afterwards.
 
+### The arm (model_2)
+
+The arm uses the same tools as the lift. Stop the SBS, home the robot, and clear the space around the arm.
+
+```
+REx_joint_sweep --arm --model_sweep --tag arm_0
+REx_joint_sweep --fit_model arm_0
+```
+
+**The sweep** (about 10 minutes) runs in three phases:
+1. Full strokes at four speeds.
+2. A path phase: partial strokes from each end, then nested loops. This shows how the current depends on the path, and it's what lets the fit tell the cable spring from the link friction.
+3. 60 short jog moves.
+
+**The fit** works in two steps:
+1. It fits model_1, shows its plots, and asks whether to save it.
+2. It fits model_2:
+   - It tries every out-and-in order of the links and prints the best few. Orders that only swap the three 140 mm links count as one.
+   - It compares model_2 with model_1 on moves neither was fit on: the held-out full stroke, the nested loops, the last move back to the bottom, and the last third of the jog moves.
+   - It shows model_2's plots: its error on those moves, each link's friction table, and its noise at the start of a motion.
+   - It recommends model_2 only if it is at least 10% better than model_1 in both directions, then asks whether to save it.
+
+**Choosing the arm's model.** The arm's `models` is `[model_0, model_2]`. If the fit doesn't recommend model_2 on your arm, set the arm's models in `stretch_user_params.yaml`:
+- to `[model_0, model_1]`, and save model_1's fit, or
+- to `[model_0]` alone.
+
+`REx_joint_sweep --arm --calibrate_force` writes the drive to both model_1 and model_2.
+
 ## 3. Using the API
 
 The same calls work on the robot directly (`stretch4_body.robot.Robot`) and through the SBS (`RobotClient`).
@@ -281,7 +322,8 @@ lift:
 |---|---|
 | `core/guarded_contact_names.py` | The levels, the deprecated names, and param warnings. |
 | `core/guarded_contact.py` | `GuardedContact`: the joint's models, the level, the backstop and status. |
-| `core/guarded_contact_model.py` | model_1: `FrictionStateTableModel`, `GuardedContactMonitor` and `ModelGuardedContact`. |
+| `core/guarded_contact_model.py` | model_1: `FrictionStateTableModel`, `GuardedContactMonitor` and `ModelGuardedContact`. model_2: `LinkState`, `LinkOrderTableModel` and `LinkModelGuardedContact`. |
+| `core/guarded_contact_link_fit.py` | Fitting model_2: the link order search and the friction tables. |
 | `core/contact_response.py` | Float, stop and yield, the latch, and contact traces. |
 | `behavior/sentries/sentry_guarded_contact_model.py` | Steps model_1 at 100 Hz under the SBS. |
 | `behavior/sentries/sentry_guarded_contact_sound.py` | The contact sound. |
