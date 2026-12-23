@@ -7,6 +7,7 @@ import numpy as np
 from stretch4_body.core.feetech.feetech_SM_chain import FeetechSMChain
 from stretch4_body.core.hello_utils import get_sounds_dir, play_sound
 from stretch4_body.core.robot_params import RobotParams
+from stretch4_body.core.safe_velocity import get_brake_velocity
 
 
 # Half-width of the band around the robot's x-z plane where the tool is reported as facing 'center'
@@ -218,8 +219,31 @@ class EndOfArm(FeetechSMChain):
 
             if self.params['devices']['wrist_yaw']['py_class_name'] == 'WristYaw' and len(list(self.motors.keys()))>0:
                 pass # The instruction provided an incomplete 'if' block, adding 'pass' to maintain syntax.
+
+            self.status['safe_motion_velocity_brake'] = {m: {'safe_motion_triggered': False} for m in self.motors}
             return True
         return False
+
+    def step_safe_motion_velocity_brake(self):
+        """Brake the joints in velocity mode in time to stop before their range limits. See SafeMotionVelocityBrake"""
+        with self.pt_lock:
+            for m in self.motors:
+                if m not in self.status['safe_motion_velocity_brake']:
+                    self.status['safe_motion_velocity_brake'][m] = {'safe_motion_triggered': False}
+                self.status['safe_motion_velocity_brake'][m]['safe_motion_triggered'] = False
+                # Skip with torque off
+                if self.motors[m].in_vel_mode and self.motors[m].status['torque_enabled']:
+                    v_curr = self.motors[m].status['vel']
+                    v_requested = self.motors[m].v_requested
+                    v_brake = get_brake_velocity(v_curr, self.motors[m].get_safe_velocity(v_curr), v_requested)
+                    if v_brake is not None:
+                        # Override. Brake with the acceleration of the last command
+                        ts = self.motors[m]._prev_set_vel_ts
+                        self.motors[m].set_velocity(v_brake, self.motors[m].a_des)
+                        self.motors[m].v_requested = v_requested  # set_velocity replaced it with the brake's own
+                        if self.motors[m]._prev_set_vel_ts is not None:  # None: the brake stopped the joint
+                            self.motors[m]._prev_set_vel_ts = ts  # The watchdog waits for the client's commands, not the brake's
+                        self.status['safe_motion_velocity_brake'][m]['safe_motion_triggered'] = True
 
 
     def pull_status(self,blocking=True):

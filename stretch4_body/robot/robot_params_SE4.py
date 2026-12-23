@@ -64,10 +64,10 @@ SE4_wrist_yaw_DW4={
     },
     'motion': {
         # Predefined motion profiles (vel: rad/s, accel: rad/s^2)
-        'default': {'accel': 7.0, 'vel': 7.0},
-        'fast': {'accel': 9.0, 'vel': 9.0},
-        'max': {'accel': 12.0, 'vel': 12.0},
-        'slow': {'accel': 4.0, 'vel': 4.0},
+        'default': {'vel': 1.4, 'accel': 7.0},
+        'fast': {'vel': 1.6, 'accel': 9.0},
+        'max': {'vel': 1.8, 'accel': 12.0},
+        'slow': {'vel': 1.0, 'accel': 4.0},
         'vel_brakezone_factor': 1,
         'vel_is_moving_thresh': 0.01
     },
@@ -78,8 +78,10 @@ SE4_wrist_yaw_DW4={
         'usb_name': '/dev/hello-feetech-wrist',
         'retry_on_comm_failure': 1,
         'baud': 1000000,
-        'range_pad_deg': [ 0.0, 0.0 ],
+        'range_pad_deg': [1.0, 1.0],
         'range_deg': [-65, 245],
+        # Where the joint first touches each hardstop (deg).
+        'hardstop_deg': None,
         'homing_offset_bias_t': -133,
         'homing_to_neg_limit': 1,
         'homing_pwm': -200,
@@ -373,10 +375,10 @@ SE4_wrist_pitch_DW4={
     },
     'motion': {
         # Predefined motion profiles (vel: rad/s, accel: rad/s^2)
-        'default': {'accel': 7.0, 'vel': 7.0},
-        'fast': {'accel': 9.0, 'vel': 9.0},
-        'max': {'accel': 12.0, 'vel': 12.0},
-        'slow': {'accel': 4.0, 'vel': 4.0},
+        'default': {'vel': 1.4, 'accel': 7.0},
+        'fast': {'vel': 1.6, 'accel': 9.0},
+        'max': {'vel': 1.8, 'accel': 12.0},
+        'slow': {'vel': 1.0, 'accel': 4.0},
         'vel_brakezone_factor': 1,
         'vel_is_moving_thresh': 0.01
     },
@@ -389,6 +391,8 @@ SE4_wrist_pitch_DW4={
     'baud': 1000000,
     'range_pad_deg': [1.0, 1.0],
     'range_deg': [-65, 245],
+    # Where the joint first touches each hardstop (deg)
+    'hardstop_deg': None,
     'homing_offset_bias_t': -160,          
     'homing_to_neg_limit': 1,
     'homing_pwm': -200,
@@ -428,10 +432,10 @@ SE4_wrist_roll_DW4={
     },
     'motion': {
         # Predefined motion profiles (vel: rad/s, accel: rad/s^2)
-        'default': {'accel': 7.0, 'vel': 7.0},
-        'fast': {'accel': 9.0, 'vel': 9.0},
-        'max': {'accel': 12.0, 'vel': 12.0},
-        'slow': {'accel': 4.0, 'vel': 4.0},
+        'default': {'vel': 1.4, 'accel': 7.0},
+        'fast': {'vel': 1.6, 'accel': 9.0},
+        'max': {'vel': 1.8, 'accel': 12.0},
+        'slow': {'vel': 1.0, 'accel': 4.0},
         'vel_brakezone_factor': 1,
         'vel_is_moving_thresh': 0.01
     },
@@ -444,6 +448,7 @@ SE4_wrist_roll_DW4={
     'baud': 1000000,
     'range_pad_deg': [1.0, 1.0],
     'range_deg': [-65,245],
+    # Where the joint first touches each hardstop (deg)
     'homing_offset_bias_t': 100,
     'homing_to_neg_limit': 1,
     'homing_pwm': 200,
@@ -885,8 +890,11 @@ nominal_params={
             'slow':{
                 'accel_m': 0.1,
                 'vel_m': 0.1},
-                'vel_brakezone_factor': 0.03},
-                'set_safe_velocity': 1},
+                'vel_brakezone_factor': 0.03,
+                'vel_is_moving_thresh': 0.005},  # m/s. Velocity moves stop once their safe velocity is this low
+                'set_safe_velocity': 1,
+                'safe_vel_pad_m': 0.003,  # Velocity moves stop this far from the soft motion limits
+                'safe_vel_speed_pad_s': 0.05},  # s. Extra stopping room per m/s (see get_safe_velocity_cap). The delay measured on 2026-12-18 was 0.01 to 0.04 s
     'fee_comm_errors': {
         'warn_every_s': 1.0,
         'warn_above_rate': 0.1,
@@ -1254,12 +1262,15 @@ nominal_params={
               'vel_m': 0.4},
             'max':{
               'accel_m': 1.0,
-              'vel_m': 0.5},
+              'vel_m': 0.42},  # At 0.5 it could not keep up going up and hit its 6.7 A limit. 0.45 kept up at 3.4 A (26.3 V), 0.42 leaves margin for a lower battery
             'slow':{
               'accel_m': 0.2,
               'vel_m': 0.15},
-        'vel_brakezone_factor': 0.01},
+        'vel_brakezone_factor': 0.01,
+        'vel_is_moving_thresh': 0.005},  # m/s. Velocity moves stop once their safe velocity is this low
         'set_safe_velocity': 1,
+        'safe_vel_pad_m': 0.003,  # Velocity moves stop this far from the soft motion limits. The top limit is at the hardstop
+        'safe_vel_speed_pad_s': 0.05,  # s. Extra stopping room per m/s (see get_safe_velocity_cap). The delay measured on 2026-12-18 was 0.00 to 0.05 s
           'pinion_t': 22},
     'imu':{
         'config': {
@@ -1471,7 +1482,13 @@ nominal_params={
         'warn_period_s': 30.0 # How often the tool being missing is logged
     },
     ############## SAFE MOTIONS #############################
-    'safe_motion_manager': {'controllers': ['safe_motion_overtilt_avoid']},
+    'safe_motion_manager': {'controllers': ['safe_motion_overtilt_avoid', 'safe_motion_velocity_brake']},
+    'safe_motion_velocity_brake': {
+        'py_module_name': 'stretch4_body.behavior.safe_motions.safe_motion_velocity_brake',
+        'py_class_name': 'SafeMotionVelocityBrake',
+        'required_subsystems': [],
+        'enabled': 1,
+    },
     'safe_motion_line_sensor_vel_limit': {
         'py_module_name': 'stretch4_body.behavior.safe_motions.safe_motion_line_sensor_vel_limit',
         'py_class_name': 'SafeMotionLineSensorVelLimit',

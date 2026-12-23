@@ -11,6 +11,7 @@ from stretch4_body.core.device import Device
 from stretch4_body.core.feetech.feetech_SM_servo import *
 from stretch4_body.core.feetech.protocol_packet_handler import *
 from stretch4_body.core.hello_utils import *
+from stretch4_body.core.safe_velocity import get_safe_velocity_cap
 class FeetechCommErrorStats(Device):
     def __init__(self, name, logger):
         Device.__init__(self, name='fee_comm_errors')
@@ -57,6 +58,8 @@ class FeetechSMHello(Device):
     """
     Abstract the Feetech SM-Series to handle calibration, radians, etc
     """
+
+    SAFE_VEL_SPEED_PAD_S = 0.14  # Default of the safe_vel_speed_pad_s param (see get_safe_velocity_cap). Set to the longest delay measured on the yaw from a new speed to the servo slowing down: 0.08 to 0.14 s, mostly 0.10
 
     def __init__(self, name, chain=None, usb=None, params=None,is_direct=False, cancel_homing_event: threading.Event|None=None):
         Device.__init__(self, name)
@@ -124,6 +127,9 @@ class FeetechSMHello(Device):
             self.dist_to_min_max = None  # track dist to min,max limits
             self.vel_brake_zone_thresh = 0.2  # initial/minimum brake zone thresh value
             self._prev_set_vel_ts = None
+            self._track_turns = False  # See _update_turns()
+            self.v_requested = 0.0  # Last velocity asked for (rad/s), before the cap. See get_brake_velocity()
+            self.a_des = None  # Last acceleration sent to the servo, used to compute the braking distance
             self._is_moving = False
 
             self.ts_collision_stop = {'pos': 0.0, 'neg': 0.0}
@@ -297,6 +303,10 @@ class FeetechSMHello(Device):
             return
         lim_neg = self.params['range_deg'][0]
         lim_pos = self.params['range_deg'][1]
+        # range_deg[0] also sets the zero at homing, with homing_offset_bias_t on top, so limits made from range_deg
+        # miss the bias and can sit inside or past the real hardstops. 
+        if self.params.get('hardstop_deg') is not None:
+            lim_neg, lim_pos = self.params['hardstop_deg']
         self.total_range = deg_to_rad(lim_pos-lim_neg)
         wr_max = deg_to_rad(lim_pos)
         wr_min = deg_to_rad(lim_neg)
@@ -318,6 +328,8 @@ class FeetechSMHello(Device):
             if not self.status['torque_enabled']:
                 self.enable_torque()
             self.motor.enable_pos()
+            if self.in_vel_mode and not self._refresh_pos_ticks():
+                return
             self.set_motion_params(force=True)
             self.in_vel_mode = False
         except (termios.error, FeetechCommError):
@@ -334,6 +346,7 @@ class FeetechSMHello(Device):
                 self.enable_torque()
             self.motor.enable_pwm()
             self.in_vel_mode = False
+            self._track_turns = False  # Homing finds the zero again
         except (termios.error, FeetechCommError):
             self.logger.warning('FeetechSMHello communication error during enable_pwm on %s: ' % self.name)
             self.comm_errors.add_error(rx=False, gsr=False)
@@ -348,6 +361,7 @@ class FeetechSMHello(Device):
             if not self.status['torque_enabled']:
                 self.enable_torque()
             self.motor.enable_vel()
+            self._track_turns = True
         except (termios.error, FeetechCommError):
             self.in_vel_mode = False
             self.logger.warning('FeetechSMHello communication error during enable_vel on %s: ' % self.name)
@@ -355,17 +369,59 @@ class FeetechSMHello(Device):
             if self.bubble_up_comm_exception:
                 raise FeetechCommError
 
+    def _update_turns(self, x):
+        """
+        Velocity mode switches the encoder from multi-turn to single-turn, as PWM mode does during homing.
+        The position then jumps by whole turns when entering velocity mode, and each time it passes the end of a turn.
+        Shift the homing offset by the same amount so the joint position stays correct.
+        """
+        if not self._track_turns:
+            return
+        ticks_per_turn = 4096 / self.params['eeprom_cfg']['angular_resolution']
+        shift = int(round((x - self.status['pos_ticks']) / ticks_per_turn) * ticks_per_turn)
+        if shift:
+            self.home_pos_offset += shift
+            if self.status['pos_calibrated']:
+                self.range_t = [t + shift for t in self.range_t]
+                self.motor.set_hello_robot_pos_offset(self.home_pos_offset)  # SRAM, read back if the server restarts
+        self._track_turns = self.in_vel_mode  # One last check after leaving velocity mode
+
+    def _refresh_pos_ticks(self):
+        """
+        Read the position when leaving velocity mode. The last status may be from before a jump, and a position command
+        based on it would move the joint by a whole turn of the servo. Returns False, with torque off, if it can't be read.
+        """
+        for _ in range(3):
+            x = self.motor.get_pos()
+            if self.motor.last_comm_success and x is not None:
+                self._update_turns(x)
+                self.status['pos_ticks'] = x
+                self.status['pos'] = self.ticks_to_world_rad(float(x))
+                return True
+        self.logger.error(f'Not able to read the position of {self.name} when leaving velocity mode. Disabling torque')
+        self.disable_torque()
+        return False
+
     def enable_torque(self):
         if not self.hw_valid:
             return
         self.motor.enable_torque()
+        self._clear_goal_vel()  # Again once torque is back: the servo can resume its old speed otherwise, even with a goal of 0
         self.status['torque_enabled'] = True
 
     def disable_torque(self):
         if not self.hw_valid:
             return
+        self._clear_goal_vel()
         self.motor.disable_torque()
         self.status['torque_enabled'] = False
+
+    def _clear_goal_vel(self):
+        """In velocity mode, set the goal velocity to 0 so the joint does not resume its old speed when torque comes back.
+        Sending it before turning torque off is not enough: send it again right after turning torque on."""
+        if self.in_vel_mode:
+            self.motor.set_vel(0)
+            self.v_requested = 0.0
 
     def set_motion_params(self, v_des=None, a_des=None, force=False):
         try:
@@ -378,14 +434,18 @@ class FeetechSMHello(Device):
             # If the user intentionally sent 0, this is altered to mean "hold position" in move_to(). If it gets sent to this method though, 0 will default to the servo's "unlimited" vel profile.
             self.motor.set_profile_velocity(max(1, abs(self.world_rad_to_ticks_per_sec(v_des))))
 
-            a_des = abs(a_des) if a_des is not None else self.params['motion']['default']['accel']
-            a_des = min(self.params['motion']['max']['accel'], a_des)
-            self.motor.set_profile_acceleration(max(1, abs(self.world_rad_to_ticks_per_sec_sec(a_des))))
+            self._set_motion_accel(a_des)
         except (termios.error, FeetechCommError):
             self.logger.warning('FeetechSMHello communication error during set_motion_params on: %s' % self.name)
             self.comm_errors.add_error(rx=False, gsr=False)
             if self.bubble_up_comm_exception:
                 raise FeetechCommError
+
+    def _set_motion_accel(self, a_des=None):
+        a_des = abs(a_des) if a_des is not None else self.params['motion']['default']['accel']
+        a_des = min(self.params['motion']['max']['accel'], a_des)
+        self.motor.set_profile_acceleration(max(1, abs(self.world_rad_to_ticks_per_sec_sec(a_des))))
+        self.a_des = a_des
 
     # ############## Utility #####################################
 
@@ -562,6 +622,7 @@ class FeetechSMHello(Device):
 
         if pos_valid:
             self.ts_last_comm_success = ts
+            self._update_turns(x)
             self.status['pos_ticks'] = x
             self.status['pos'] = self.ticks_to_world_rad(float(x))
         if vel_valid:
@@ -627,28 +688,38 @@ class FeetechSMHello(Device):
         except TypeError:
             return False
 
-    def quick_stop(self) -> None:
+    def quick_stop(self) -> bool:
         """
-        Toggle torque to stop motion by briefly cycling motor torque off and on.
+        Stop motion now.
+
+        In velocity mode, set the goal velocity to 0: the joint slows down at the current acceleration.
+        Cycling torque there can make the servo resume its old speed once torque is back, even with a goal of 0.
+        In position mode, briefly cycle motor torque off and on, which cancels the move.
 
         Warning:
-            Unsuitable for streaming control or holding load, as de-energizing
+            In position mode, unsuitable for streaming control or holding load, as de-energizing
             coils allows the joint to slip under gravity or external force.
 
         Returns:
-            None.
+            True if the stop was sent, False if it failed or the hardware is not valid.
         """
         if not self.hw_valid:
-            return
+            return False
         try:
-            self.motor.disable_torque()
-            self.motor.enable_torque()
+            if self.in_vel_mode:
+                self.motor.set_vel(0)
+                self.v_requested = 0.0  # Also for a watchdog or collision stop, so the brake does not undo it
+            else:
+                self.motor.disable_torque()
+                self.motor.enable_torque()
             self._is_moving = False
+            return True
         except (termios.error, FeetechCommError):
             self.logger.warning('FeetechSMHello communication error during quick_stop on %s: ' % self.name)
             self.comm_errors.add_error(rx=False, gsr=False)
             if self.bubble_up_comm_exception:
                 raise FeetechCommError
+            return False
 
     def hold_position(self) -> bool:
         """
@@ -672,6 +743,8 @@ class FeetechSMHello(Device):
 
         if self.in_vel_mode or not self.status['torque_enabled']:
             self.enable_pos()
+            if self.in_vel_mode:  # Failed to leave velocity mode
+                return False
 
         if not self.is_direct:
             x_ticks = self.status['pos_ticks']
@@ -758,33 +831,26 @@ class FeetechSMHello(Device):
                 if self.params['enable_torque_after_runstop']:
                     self.enable_torque()
         self.was_runstopped=is_runstopped
+        self._step_vel_watchdog()
+
+    def _step_vel_watchdog(self):
+        """
+        Stop with speed 0 if in velocity mode without a set_velocity() command for 1s, eg. if the client died.
+        The servo would otherwise keep turning at the last commanded velocity.
+        """
+        if not self.in_vel_mode or self._prev_set_vel_ts is None or time.time() - self._prev_set_vel_ts < 1.0:
+            return
+        if not self.quick_stop():
+            return
+        self._prev_set_vel_ts = None
+        self.status['watchdog_errors'] = self.status['watchdog_errors'] + 1
+        self.logger.warning(f'Watchdog error during Velocity control for {self.name}. Stopping')
 
     def pause_sentry(self):
         self.sentry_paused = True
 
     def unpause_sentry(self):
         self.sentry_paused = False
-
-        if not self.is_calibration_required():
-            delta1, delta2 = self.get_dist_to_limits()  # calculate dist to min,max limits
-            self.dist_to_min_max = [delta1, delta2]
-
-            if self.dist_to_min_max[0] < self.vel_brake_zone_thresh or self.dist_to_min_max[1] < self.vel_brake_zone_thresh:
-                self.logger.debug(f"In Vel-Braking Zone.")
-                self.in_vel_brake_zone = True
-            else:
-                self.in_vel_brake_zone = False
-            self._update_safety_vel_brake_zone()
-
-        if self.in_vel_mode:
-            #Watchdog on velocity control
-            # disable if a set_velocity() command is not passed above 1s
-            if self._prev_set_vel_ts:
-                if time.time() - self._prev_set_vel_ts >= 1:
-                    self.disable_torque()
-                    self._prev_set_vel_ts = None
-                    self.logger.warning(f'Watchdog error during Velocity control for {self.name}. Disabling torque')
-                    self.status['watchdog_errors'] = self.status['watchdog_errors'] + 1
 
     # ############## Position Control  #####################################
 
@@ -834,6 +900,8 @@ class FeetechSMHello(Device):
 
         if self.in_vel_mode or not self.status['torque_enabled']:
             self.enable_pos()
+            if self.in_vel_mode:  # Failed to leave velocity mode
+                return
         # print('Motion Params',v_des,a_des)
         self.set_motion_params(v_des, a_des)
         old_x_des = x_des
@@ -868,6 +936,8 @@ class FeetechSMHello(Device):
             return
         if self.in_vel_mode or not self.status['torque_enabled']:
             self.enable_pos()
+            if self.in_vel_mode:  # Failed to leave velocity mode
+                return
         try:
             if abs(x_des) > 0.00002:  # Avoid drift
                 if not self.is_direct:
@@ -909,6 +979,28 @@ class FeetechSMHello(Device):
 
     # #############Safe Velocity Control ########################
 
+    def get_safe_velocity(self, v_des, v_deadband=0.001, pad_rad=deg_to_rad(0.5)):
+        """
+        Return v_des, capped so the joint can still stop before its range limit (see get_safe_velocity_cap).
+        It slows down smoothly as it gets close, and reaches 0 at the pad.
+        v_des: velocity to check (rad/s)
+        v_deadband: velocities below this are passed through, to filter noise if v_des is a measured velocity (rad/s)
+        pad_rad: distance from the limit to stop at (rad)
+        """
+        if not self.params['set_safe_velocity'] or abs(v_des) < v_deadband:
+            return v_des
+
+        lim_lower = min(self.ticks_to_world_rad(self.range_t[0]),
+                        self.ticks_to_world_rad(self.range_t[1]))
+        lim_upper = max(self.ticks_to_world_rad(self.range_t[0]),
+                        self.ticks_to_world_rad(self.range_t[1]))
+
+        x_curr = self.status['pos']
+        d = (lim_upper - x_curr if v_des > 0 else x_curr - lim_lower) - pad_rad
+        a = self.a_des or self.params['motion']['max']['accel']
+        return get_safe_velocity_cap(v_des, d, a, self.params.get('safe_vel_speed_pad_s', self.SAFE_VEL_SPEED_PAD_S),
+                                     self.params['motion']['vel_is_moving_thresh'], v_meas=self.status['vel'])
+
     def set_velocity(self, v_des: float, a_des: float | None = None) -> None:
         """
         Command the motor to move at a target velocity.
@@ -927,7 +1019,11 @@ class FeetechSMHello(Device):
             return
 
         if abs(v_des) <= self.params['motion']['vel_is_moving_thresh']:
-            self.hold_position()
+            if self.in_vel_mode:
+                if self.quick_stop():  # Speed 0: stays in velocity mode
+                    self._prev_set_vel_ts = None  # Stopped, so nothing for the watchdog to catch.
+            else:
+                self.hold_position()
             return
 
         v = min(self.params['motion']['max']['vel'], abs(v_des))
@@ -951,6 +1047,7 @@ class FeetechSMHello(Device):
             return
 
         v_des = -1 * v if v_des < 0 else v
+        v_requested = v_des
         nretry = 2
         if not self.hw_valid:
             return
@@ -958,22 +1055,20 @@ class FeetechSMHello(Device):
             self.logger.warning('Feetech not calibrated: %s' % self.name)
             print('Feetech not calibrated:', self.name)
             return
-        success = False
 
         if not self.in_vel_mode or not self.status['torque_enabled']:
             self.enable_velocity_ctrl()
 
         for i in range(nretry):
             try:
-                if self.params['set_safe_velocity'] and self.in_vel_brake_zone:  # in_vel_brake_zone only when sentry is active
-                    self._step_vel_braking(v_des, a_des)
-                else:
-                    self.set_motion_params(a_des=a_des)
-                    t_des = self.world_rad_to_ticks_per_sec(v_des)
-                    self.motor.set_vel(t_des)
-                    self._prev_set_vel_ts = time.time()
+                # Only the acceleration: set_motion_params would also write the default speed to the goal velocity register
+                self._set_motion_accel(a_des)
+                v_des = self.get_safe_velocity(v_des)
+                t_des = self.world_rad_to_ticks_per_sec(v_des)
+                self.motor.set_vel(t_des)
+                self.v_requested = v_requested
+                self._prev_set_vel_ts = time.time()
                 self._is_moving = True
-                success = True
                 break
             except(termios.error, FeetechCommError, IndexError):
                 self.logger.warning('FeetechSMHello communication error during set_velocity on %s: ' % self.name)
@@ -981,89 +1076,19 @@ class FeetechSMHello(Device):
                 if self.bubble_up_comm_exception:
                     raise FeetechCommError
 
-    def _step_vel_braking(self, v_des, a_des):
+    def get_braking_distance(self, v=None, acc=None):
         """
-        In velocity mode while using set_velocity() command, when the joint is in a braking zone,
-        the input velocities are tapered till the joint limits  to zero and smoothly braked at the limits to
-        avoid hitting the hardstops.
+        Compute signed distance to brake the joint from velocity v (default current status['vel'])
+        The sign is the direction of motion, which the self collision sentry relies on.
         """
-        if self._prev_set_vel_ts is None:
-            self._prev_set_vel_ts = time.time()
-
-        if self.status[
-            'timestamp_pc'] > self._prev_set_vel_ts:  # Braking control syncs with the pull status's freaquency for accurate motion control
-            # Honor joint limits in velocity mode
-            lim_lower = min(self.ticks_to_world_rad(self.range_t[0]),
-                            self.ticks_to_world_rad(self.range_t[1]))
-            lim_upper = max(self.ticks_to_world_rad(self.range_t[0]),
-                            self.ticks_to_world_rad(self.range_t[1]))
-
-            v_curr = self.status['vel']
-            x_curr = self.status['pos']
-
-            to_min = abs(x_curr - lim_lower)
-            to_max = abs(x_curr - lim_upper)
-
-            c1 = to_min < to_max and v_des > 0  # if v_des -ve
-            c2 = to_min > to_max and v_des < 0  # if v_des +ve
-            opp_vel = c1 or c2
-
-            t_brake = abs(v_curr / self.params['motion']['max']['accel'])  # How long to brake from current speed (s)
-            d_brake = t_brake * abs(v_curr) / 2  # How far it will go before breaking (pos/neg)
-            d_brake = d_brake + deg_to_rad(5.0)  # Pad out by 5 degrees to give a bit of safety margin
-            v = 0
-            if opp_vel:
-                self.set_motion_params(a_des=a_des)
-                v = v_des  # allow input velocity if direction is opposite to nearest limit
-            elif (v_des > 0 and x_curr + d_brake >= lim_upper) or (v_des <= 0 and x_curr - d_brake <= lim_lower) or min(
-                    to_max, to_max) < 0.1:
-                self.set_motion_params(a_des=self.params['motion']['max']['accel'])
-                v = 0  # apply brakes if the braking distance is >= limits
-            else:
-                self.set_motion_params(a_des=self.params['motion']['max']['accel'])
-                taper = min(to_max, to_min) / self.vel_brake_zone_thresh  # normalized (0~1) distance to limits
-                v = v_des * taper  # apply tapered velocity inside braking zone
-            # self.logger.warning(f"Applied safety brakes near limits. reduced set_vel={v} rad/s")
-            self.motor.set_vel(self.world_rad_to_ticks_per_sec(v))
-            self._prev_set_vel_ts = time.time()
-
-    def _update_safety_vel_brake_zone(self):
-        """
-        dynamically update the braking zone thresh based on it is propotional nature to the
-        current velocity and the inverse of distance left to reach the nearest hardstop.
-        """
-        delta1, delta2 = self.dist_to_min_max
-        distance_to_limit = min(delta1, delta2)
-        brake_zone_factor = self.params['motion'][
-            'vel_brakezone_factor']  # Propotional value, for now value 1 seems to work fine with all fee joints
-        if distance_to_limit != 0:
-            brake_zone_thresh = brake_zone_factor * abs(self.status['vel']) / distance_to_limit
-            brake_zone_thresh = self.bound_value(brake_zone_thresh, 0, self.total_range / 2)
-            brake_zone_thresh = brake_zone_thresh + 0.3  # 0.3 rad is minimum brake zone thresh
-            self._set_vel_brake_thresh(brake_zone_thresh)
-
-    def _set_vel_brake_thresh(self, thresh):
-        self.vel_brake_zone_thresh = thresh
-
-    def get_dist_to_limits(self, threshold=0.2):
-        current_position = self.status['pos']
-        min_position = self.get_soft_motion_limits()[0]
-        max_position = self.get_soft_motion_limits()[1]
-        delta1 = abs(current_position - min_position)
-        delta2 = abs(current_position - max_position)
-
-        if delta2 < threshold or delta1 < threshold:
-            return delta1, delta2
-        else:
-            return delta1, delta2
-
-    def get_braking_distance(self, acc=None):
-        """Compute signed distance to brake the joint from the current velocity"""
-        v_curr = self.status['vel']
+        if v is None:
+            v = self.status['vel']
         if acc is None:
             acc = self.params['motion']['max']['accel']
-        t_brake = abs(v_curr / acc)  # How long to brake from current speed (s)
-        d_brake = t_brake * v_curr / 2  # How far it will go before breaking (pos/neg)
+        if acc <= 0:
+            return 0.0
+        t_brake = abs(v / acc)  # How long to brake from speed (s)
+        d_brake = t_brake * v / 2  # How far it will go before stopping (pos/neg)
         return d_brake
 
 
