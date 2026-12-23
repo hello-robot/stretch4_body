@@ -3,10 +3,12 @@ Adapter for connecting and controlling a single Luxonis camera.
 """
 import time
 import threading
+from collections import deque
 
 import numpy as np
 import depthai as dai
 import logging
+import psutil
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ from stretch4_body.utils import file_access_utils
 
 CACHE_FILE_PATH = os.path.join(tempfile.gettempdir(), f"luxonis_device_cache_{os.getuid()}.json")
 CACHE_EXPIRY_SECONDS = 24 * 60 * 60  # Invalidate after 24 hours
+CAMERA_HEALTH_DIR = "/tmp/stretch_zmq/health"
 
 # Shared by every user, since the USB devices are: a probe by one user's process can collide with
 # another user's process booting the same device.
@@ -222,6 +225,7 @@ class LuxonisCameraAdapter(CameraAdapter):
         return self.pipeline is not None and self.device is not None and self.pipeline.isRunning() and not self.device.isClosed()
 
     def open(self):
+        self._camera_health = {}
         self.pipeline, self.device = LuxonisCameraAdapter.create_pipeline(self.camera_config.camera_device)
         self.camera = self.pipeline
 
@@ -299,10 +303,82 @@ class LuxonisCameraAdapter(CameraAdapter):
         if not self.is_open():
             raise RuntimeError("Camera is not running.")
             
-        return LuxonisCameraAdapter.get_frame_from_output_queue(
+        for frame in LuxonisCameraAdapter.get_frame_from_output_queue(
             self.output_queue,
             stop_event=self.stop_event
-        )
+        ):
+            self.record_health(frame, self.camera_config)
+            yield frame
+
+    def record_health(self, frame: ImageFrame, camera_config: RGBCameraConfig):
+        now = time.monotonic()
+        if not self._camera_health:
+            process = psutil.Process()
+            self.camera_health = {
+                'role': camera_config.camera_type.base.name.split('_')[0],
+                'process_name': process.name(),
+                'process_start_time': process.create_time(),
+                'streams': {},
+            }
+            self._health_last_publish = now
+            self._health_last_device_read = now - 10.0
+
+        name = camera_config.camera_type.base.name
+        if name not in self._camera_health:
+            self._camera_health[name] = {
+                'sequence': frame.frame_number - 1,
+                'arrival': now,
+                'arrivals': deque(),
+            }
+            self.camera_health['streams'][name] = {
+                'frames': 0, 'dropped_frames': 0, 'late_frames': 0,
+                'max_gap_s': 0.0, 'fps': 0.0,
+                'configured_fps': camera_config.fps,
+                'resolution': camera_config.image_size[::-1],
+            }
+        state = self._camera_health[name]
+        health = self.camera_health['streams'][name]
+        gap = now - state['arrival']
+        health['frames'] += 1
+        health['dropped_frames'] += max(0, frame.frame_number - state['sequence'] - 1)
+        health['late_frames'] += gap > 1.5 / camera_config.fps
+        health['max_gap_s'] = max(health['max_gap_s'], gap)
+        state['sequence'] = frame.frame_number
+        state['arrival'] = now
+        state['arrivals'].append(now)
+
+        if now - self._health_last_publish < 1.0:
+            return
+        self._health_last_publish = now
+        for name, state in self._camera_health.items():
+            while state['arrivals'] and state['arrivals'][0] <= now - 1.0:
+                state['arrivals'].popleft()
+            self.camera_health['streams'][name]['fps'] = len(state['arrivals'])
+
+        if now - self._health_last_device_read >= 10.0:
+            self._health_last_device_read = now
+            for key, method in (
+                ('chip_temperature_c', 'getChipTemperature'),
+                ('leon_css_cpu_usage', 'getLeonCssCpuUsage'),
+                ('leon_mss_cpu_usage', 'getLeonMssCpuUsage'),
+            ):
+                try:
+                    read = getattr(self.device, method, None)
+                    if read is not None:
+                        self.camera_health[key] = read().average
+                except Exception:
+                    self.camera_health.pop(key, None)
+
+        path = os.path.join(CAMERA_HEALTH_DIR, f"camera_{self.camera_health['role']}.json")
+        tmp_path = f"{path}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp_path, 'w') as f:
+                json.dump(self.camera_health, f, allow_nan=False)
+            os.replace(tmp_path, path)
+        except (OSError, ValueError):
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
     
     def get_next(self):
         return next(self.get_frames())

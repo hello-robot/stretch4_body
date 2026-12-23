@@ -3,7 +3,7 @@ from stretch4_body.core.device import Device
 import time
 import stretch4_body.core.hello_utils as hello_utils
 from stretch4_body.robot.robot_core import RobotCore
-from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, ADMIN_VERSION_INFO, StretchBodyServer, RUNSTOP_TRIGGERED_ACK
+from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, ADMIN_VERSION_INFO, StretchBodyServer, RUNSTOP_TRIGGERED_ACK, SERVER_ZMQ_SOCKET_DIR
 from stretch4_body.behavior.safe_motions.safe_motion_manager import SafeMotionManager
 from stretch4_body.behavior.sentries.sentry_manager import SentryManager
 from stretch4_body.behavior.routines.routine_manager import RoutineManager
@@ -95,6 +95,9 @@ class RobotServer(RobotCore):
         self.status['server']['cpu'] = {}
         self.psutil_processes = {}
         self.last_cpu_update = 0.0
+        self._sensor_health = {}
+        self.last_sensor_health_update = -float('inf')
+        self.status['sensors'] = {}
         # We delay process map initialization until startup or first update to ensure processes are running?
 
 
@@ -305,6 +308,36 @@ class RobotServer(RobotCore):
 
     def publish_status_msg(self):
         self.update_cpu_status()
+        now = time.monotonic()
+        if now - self.last_sensor_health_update >= 1.0:
+            self.last_sensor_health_update = now
+            try:
+                wall_time = time.time()
+                try:
+                    with os.scandir(os.path.join(SERVER_ZMQ_SOCKET_DIR, 'health')) as files:
+                        for entry in files:
+                            if not entry.name.endswith('.json'):
+                                continue
+                            try:
+                                with open(entry.path) as f:
+                                    mtime = os.fstat(f.fileno()).st_mtime
+                                    data = json.load(f)
+                                if isinstance(data, dict):
+                                    self._sensor_health[entry.name[:-5]] = (data, mtime)
+                            except (OSError, ValueError):
+                                continue
+                except OSError:
+                    self._sensor_health.clear()
+                sensors = {}
+                for name, (data, mtime) in list(self._sensor_health.items()):
+                    age = max(0.0, wall_time - mtime)
+                    if age >= 60.0:
+                        del self._sensor_health[name]
+                        continue
+                    sensors[name] = dict(data, age_s=age, stale=age >= 5.0)
+                self.status['sensors'] = sensors
+            except Exception:
+                pass
         self.status['server']['state']=self.state
         self.status['server']['status_id'] = self.status['server']['status_id'] + 1
         self.status['server']['lease_holder'] = str(self.server.lease_holder_id)
