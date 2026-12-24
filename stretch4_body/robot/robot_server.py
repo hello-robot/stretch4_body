@@ -3,6 +3,7 @@ from stretch4_body.core.device import Device
 import time
 import stretch4_body.core.hello_utils as hello_utils
 from stretch4_body.robot.robot_core import RobotCore
+from stretch4_body.core.velocity_change import get_velocity_changes
 from stretch4_body.core.client_server import ADMIN_FIRMWARE_INFO, StretchBodyServer
 from stretch4_body.behavior.safe_motions.safe_motion_manager import SafeMotionManager
 from stretch4_body.behavior.sentries.sentry_manager import SentryManager
@@ -297,6 +298,9 @@ class RobotServer(RobotCore):
         self.status['server']['lease_holder'] = str(self.server.lease_holder_id)
         self.status['server']['lease_holder_priority'] = str(self.server.lease_holder_priority)
         self.status['server']['lease_expiry'] = self.server.lease_expiry
+        self.status['velocity_changes'] = get_velocity_changes(
+            {j: self.subsystems[j].velocity_change.status for j in ('lift', 'arm') if j in self.subsystems},
+            self.status.get('end_of_arm', {}).get('velocity_changes', {}))
         
         self.server.publish_status(self.status)
 

@@ -108,6 +108,7 @@ class SubsystemClient(Device):
             self.status['server']=status_server['server']
             self.status['routines']=status_server['routines']
             self.status['safety_layer']=status_server['safety_layer']
+            self.status['velocity_changes']=status_server.get('velocity_changes', {})
 
             if self.name in status_server:
                 self.status.update(status_server[self.name]) #eg, robot.status['power_periph']

@@ -6,6 +6,7 @@ from stretch4_body.core.device import Device
 
 import stretch4_body.core.hello_utils as hu
 from stretch4_body.core.safe_velocity import get_safe_velocity_cap
+from stretch4_body.core.velocity_change import VelocityChange
 import time
 import sys
 
@@ -51,7 +52,10 @@ class PrismaticJoint(Device):
                                                'at_limit':{'pos': False, 'neg': False}}
 
         self.in_vel_mode = False
-        self.v_requested = 0.0  # Last velocity asked for (m/s).
+        self.v_requested = 0.0  # Last velocity asked for (m/s), before any cap
+        self.ts_v_requested = 0.0
+        self.velocity_change = VelocityChange()
+        self._was_runstopped = False
         self._prev_collision_update_ts = None
         self.watchdog_enabled = False
         self.ts_collision_stop = {'pos': 0, 'neg': 0}
@@ -217,6 +221,7 @@ class PrismaticJoint(Device):
         if req_calibration:
             if not self.motor.status['pos_calibrated']:
                 self.logger.warning('%s not calibrated'%self.name.capitalize())
+                self.velocity_change.record(v_m, 0.0, 'not_homed')
                 return
 
         if self.status['in_collision_stop']['pos'] and v_m > 0:
@@ -224,14 +229,18 @@ class PrismaticJoint(Device):
                 'In collision. Motion disabled in direction %s for %s. Not executing set_velocity' % ('pos', self.name),
                 extra={'throttle_s': 1.0}
             )
+            self.velocity_change.record(v_m, 0.0, 'self_collision')
             return
         elif self.status['in_collision_stop']['neg'] and v_m < 0:
             self.logger.warning(
                 'In collision. Motion disabled in direction %s for %s. Not executing set_velocity' % ('neg', self.name),
                 extra={'throttle_s': 1.0}
             )
+            self.velocity_change.record(v_m, 0.0, 'self_collision')
             return
 
+        self.v_requested = v_m
+        self.ts_v_requested = time.time()
         v_m=min(self.params['motion']['max']['vel_m'],v_m) if v_m>=0 else max(-1*self.params['motion']['max']['vel_m'],v_m)
 
         if stiffness is not None:
@@ -245,8 +254,12 @@ class PrismaticJoint(Device):
             a_r = self.accel_r
 
         self.accel_r_last = a_r
-        self.v_requested = v_m
+        v_max = v_m
         v_m = self.get_safe_velocity(v_m)  # After accel_r_last, so the cap uses the acceleration of this command
+        if self._is_motor_runstopped():
+            self.velocity_change.record(self.v_requested, 0.0, 'runstop')  # The motor ignores the command
+        else:
+            self.velocity_change.record(self.v_requested, v_m, 'limit_brake' if v_m != v_max else 'max_speed')
         v_r = self.translate_m_to_motor_rad(v_m)
 
         if contact_sensitivity_pos is None:
@@ -461,6 +474,7 @@ class PrismaticJoint(Device):
         for dir in ['pos', 'neg']:
             if in_collision[dir] and not self.status['in_collision_stop'][dir]:
                 # Stop current motion
+                self.record_velocity_stop('self_collision')
                 self.enable_safety()
                 self.push_command()
                 self.status['in_collision_stop'][dir] = True
@@ -509,8 +523,20 @@ class PrismaticJoint(Device):
         return get_safe_velocity_cap(v_des, d, accel_m, self.params['safe_vel_speed_pad_s'],
                                      self.params['motion']['vel_is_moving_thresh'], v_meas=self.status['vel'])
 
+    def _is_motor_runstopped(self):
+        return bool(self.motor.status['runstop_on'] and self.motor.gains['enable_runstop'])
+
+    def record_velocity_stop(self, reason):
+        """Record why the joint is about to be stopped. Does nothing if it isn't moving under a velocity command."""
+        if self.in_vel_mode and time.time() - self.ts_v_requested < 1.0:  # After 1 s without a command, the motor has already stopped by itself
+            self.velocity_change.record(self.v_requested, 0.0, reason)
+
     def step_sentry(self,robot_status):
         self.motor.step_sentry(robot_status)
+        is_runstopped = self._is_motor_runstopped()
+        if is_runstopped and not self._was_runstopped:
+            self.record_velocity_stop('runstop')
+        self._was_runstopped = is_runstopped
 
     def is_homed(self):
         return self.motor.status['pos_calibrated']
