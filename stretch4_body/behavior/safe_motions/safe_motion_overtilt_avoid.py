@@ -44,8 +44,10 @@ class SafeMotionOvertiltAvoid(SafeMotion):
                 if 'omnibase' in self.robot.subsystems:
                     self.robot.subsystems['omnibase'].enable_freewheel_mode()
                 if 'arm' in self.robot.subsystems:
+                    self.robot.subsystems['arm'].record_velocity_stop('tilt')
                     self.robot.subsystems['arm'].enable_safety()
                 if 'lift' in self.robot.subsystems:
+                    self.robot.subsystems['lift'].record_velocity_stop('tilt')
                     self.robot.subsystems['lift'].enable_safety()
 
         return self.status['in_overtilt']
