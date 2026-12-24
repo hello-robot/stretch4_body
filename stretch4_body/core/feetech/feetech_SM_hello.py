@@ -12,6 +12,7 @@ from stretch4_body.core.feetech.feetech_SM_servo import *
 from stretch4_body.core.feetech.protocol_packet_handler import *
 from stretch4_body.core.hello_utils import *
 from stretch4_body.core.safe_velocity import get_safe_velocity_cap
+from stretch4_body.core.velocity_change import VelocityChange
 class FeetechCommErrorStats(Device):
     def __init__(self, name, logger):
         Device.__init__(self, name='fee_comm_errors')
@@ -128,7 +129,8 @@ class FeetechSMHello(Device):
             self.vel_brake_zone_thresh = 0.2  # initial/minimum brake zone thresh value
             self._prev_set_vel_ts = None
             self._track_turns = False  # See _update_turns()
-            self.v_requested = 0.0  # Last velocity asked for (rad/s), before the cap. See get_brake_velocity()
+            self.v_requested = 0.0  # Last velocity asked for (rad/s), before any cap. See get_brake_velocity()
+            self.velocity_change = VelocityChange()
             self.a_des = None  # Last acceleration sent to the servo, used to compute the braking distance
             self._is_moving = False
 
@@ -809,7 +811,9 @@ class FeetechSMHello(Device):
         for dir in ['pos', 'neg']:
             if in_collision[dir] and not self.status['in_collision_stop'][dir] and not self.was_runstopped:
                 # Stop current motion
-                self.quick_stop()
+                v_requested = self.v_requested if self.in_vel_mode else 0.0  # quick_stop clears it
+                if self.quick_stop():
+                    self.velocity_change.record(v_requested, 0.0, 'self_collision')
                 self.status['in_collision_stop'][dir] = True
                 self.ts_collision_stop[dir] = time.time()
 
@@ -823,6 +827,8 @@ class FeetechSMHello(Device):
         is_runstopped = robot_status['power_periph']['runstop_event']
         if (self.hw_valid and  self.params['enable_runstop']):
             if is_runstopped and not self.was_runstopped:  #Runstop enabled since last call
+                    if self.in_vel_mode:
+                        self.velocity_change.record(self.v_requested, 0.0, 'runstop')
                     if self.params['disable_torque_on_runstop']:
                         self.disable_torque() #Stops and makes backdriveable
                     else:
@@ -840,8 +846,10 @@ class FeetechSMHello(Device):
         """
         if not self.in_vel_mode or self._prev_set_vel_ts is None or time.time() - self._prev_set_vel_ts < 1.0:
             return
+        v_requested = self.v_requested  # quick_stop clears it
         if not self.quick_stop():
             return
+        self.velocity_change.record(v_requested, 0.0, 'watchdog')
         self._prev_set_vel_ts = None
         self.status['watchdog_errors'] = self.status['watchdog_errors'] + 1
         self.logger.warning(f'Watchdog error during Velocity control for {self.name}. Stopping')
@@ -1016,9 +1024,11 @@ class FeetechSMHello(Device):
             self.logger.warning('Received NaN value. dropping the command.')
             return
         if self.was_runstopped:
+            self.velocity_change.record(v_des, 0.0, 'runstop')
             return
 
         if abs(v_des) <= self.params['motion']['vel_is_moving_thresh']:
+            self.velocity_change.status.clear()
             if self.in_vel_mode:
                 if self.quick_stop():  # Speed 0: stays in velocity mode
                     self._prev_set_vel_ts = None  # Stopped, so nothing for the watchdog to catch.
@@ -1035,6 +1045,7 @@ class FeetechSMHello(Device):
                     'pos', self.name),
                 extra={'throttle_s': 1.0}
             )
+            self.velocity_change.record(v_des, 0.0, 'self_collision')
             return
 
         if self.status['in_collision_stop']['neg'] and v_des < 0:
@@ -1044,16 +1055,18 @@ class FeetechSMHello(Device):
                     'neg', self.name),
                 extra={'throttle_s': 1.0}
             )
+            self.velocity_change.record(v_des, 0.0, 'self_collision')
             return
 
-        v_des = -1 * v if v_des < 0 else v
         v_requested = v_des
+        v_des = v_max = -1 * v if v_des < 0 else v
         nretry = 2
         if not self.hw_valid:
             return
         if self.params['req_calibration'] and not self.status['pos_calibrated']:
             self.logger.warning('Feetech not calibrated: %s' % self.name)
             print('Feetech not calibrated:', self.name)
+            self.velocity_change.record(v_requested, 0.0, 'not_homed')
             return
 
         if not self.in_vel_mode or not self.status['torque_enabled']:
@@ -1067,6 +1080,7 @@ class FeetechSMHello(Device):
                 t_des = self.world_rad_to_ticks_per_sec(v_des)
                 self.motor.set_vel(t_des)
                 self.v_requested = v_requested
+                self.velocity_change.record(v_requested, v_des, 'limit_brake' if v_des != v_max else 'max_speed')
                 self._prev_set_vel_ts = time.time()
                 self._is_moving = True
                 break

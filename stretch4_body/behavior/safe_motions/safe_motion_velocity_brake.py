@@ -33,8 +33,13 @@ class SafeMotionVelocityBrake(SafeMotion):
                 v_brake = get_brake_velocity(v_curr, joint.get_safe_velocity(v_curr, v_deadband=.0005), v_requested)
                 if v_brake is not None:
                     # Override. Brake with the acceleration of the last command
+                    ts_v_requested = joint.ts_v_requested
                     joint.set_velocity(v_brake, a_m=joint.motor_rad_to_translate_m(joint.accel_r_last))
-                    joint.v_requested = v_requested 
+                    joint.v_requested, joint.ts_v_requested = v_requested, ts_v_requested  # Put back the client's velocity, set_velocity replaced it with the brake's
+                    if joint._is_motor_runstopped():
+                        joint.velocity_change.record(v_requested, 0.0, 'runstop')
+                    else:
+                        joint.velocity_change.record(v_requested, v_brake, 'limit_brake')
                     self.status[name]['in_vel_brake_zone'] = True
                     safe_motion_triggered = True
 
