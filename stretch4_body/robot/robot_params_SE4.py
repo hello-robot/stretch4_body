@@ -1391,6 +1391,7 @@ nominal_params={
         'sentry_ubuntu_power_management', 
         'sentry_battery_mgmt',
         'sentry_joint_runaway',
+        'sentry_overload',
         'sentry_limit_vel_on_pose',
         'sentry_omnibase_guarded_contact', 
         'sentry_cpu_temp',
@@ -1434,6 +1435,16 @@ nominal_params={
         'required_subsystems': ['power_periph'],
         'enabled': 1,
         'lift_runaway_vel':1.25
+    },
+    'sentry_overload': {
+        'py_module_name': 'stretch4_body.behavior.sentries.sentry_overload',
+        'py_class_name': 'SentryOverload',
+        'required_subsystems': ['end_of_arm'],
+        'enabled': 1,
+        'joints': ['wrist_yaw', 'wrist_pitch', 'wrist_roll'], # Not the gripper, it pushes whenever it holds something
+        'min_current_mA': 80.0, # The wrist needs under 50 mA to hold itself still
+        'max_vel': 0.1, # Below this the joint counts as not moving (rad/s)
+        'min_time_s': 5.0 # How long it has to push before it is reported
     },
     'sentry_battery_mgmt': {
         'py_module_name': 'stretch4_body.behavior.sentries.sentry_battery_mgmt',
