@@ -20,6 +20,7 @@ class SyncedCameraLuxonis(SyncedCamera):
     """Starts a stream with the left and right cameras synced, and an option to use the center camera as well."""
 
     def __init__(self, left: RGBCameraConfig, right:RGBCameraConfig, center:RGBCameraConfig|None, do_sync_frames:bool, stop_event: threading.Event = None):
+        self._camera_health = {}
         self.do_sync_frames = do_sync_frames
         self.stop_event = stop_event
 
@@ -102,6 +103,8 @@ class SyncedCameraLuxonis(SyncedCamera):
 
                 left_frame = LuxonisCameraAdapter.dai_message_to_image_frame(left_msg)
                 right_frame = LuxonisCameraAdapter.dai_message_to_image_frame(right_msg)
+                LuxonisCameraAdapter.record_health(self, left_frame, self.left)
+                LuxonisCameraAdapter.record_health(self, right_frame, self.right)
 
                 center_frame = None
                 # if center_msg is not None:
@@ -109,6 +112,7 @@ class SyncedCameraLuxonis(SyncedCamera):
                 if self.center_output:
                     c_frame = next(LuxonisCameraAdapter.get_frame_from_output_queue_no_block(self.center_output))
                     if c_frame:
+                        LuxonisCameraAdapter.record_health(self, c_frame, self.center)
                         lr_timestamp = left_msg.getTimestamp().total_seconds()
                         diff = abs(c_frame.timestamp - lr_timestamp)
                         if diff < 1/self.center.fps:
@@ -119,10 +123,14 @@ class SyncedCameraLuxonis(SyncedCamera):
             while True:
                 left_frame = next(LuxonisCameraAdapter.get_frame_from_output_queue(self.left_output))
                 right_frame = next(LuxonisCameraAdapter.get_frame_from_output_queue(self.right_output))
+                LuxonisCameraAdapter.record_health(self, left_frame, self.left)
+                LuxonisCameraAdapter.record_health(self, right_frame, self.right)
 
                 center_frame = None
                 if self.center is not None:
                     center_frame = next(LuxonisCameraAdapter.get_frame_from_output_queue_no_block(self.center_output))
+                    if center_frame is not None:
+                        LuxonisCameraAdapter.record_health(self, center_frame, self.center)
 
                 yield SyncedImageFrame(timestamp=time.time(), left=left_frame, right=right_frame, center=center_frame)
 
