@@ -4,10 +4,14 @@ import os
 import time
 import argparse
 import sys
+import glob
+import subprocess
+import tempfile
 import rerun as rr
 from colorama import Fore, Back, Style, init
 from collections import defaultdict
 from datetime import datetime
+from stretch4_body.robot.robot_client import RobotClient
 
 init(autoreset=True)
 
@@ -35,7 +39,52 @@ def get_file_timestamp(filepath):
     except Exception:
         return os.path.getmtime(filepath)
 
-from stretch4_body.robot.robot_client import RobotClient
+def get_status_log_files(log_dir, export_dir, pattern='status_*.json', duration=90 * 60):
+    files = glob.glob(os.path.join(log_dir, pattern))
+    for logger_dir in (os.path.expanduser('~/stretch_logger/data'),
+                       os.path.join(os.path.dirname(log_dir), 'stretch_logger')):
+        if not glob.glob(os.path.join(logger_dir, 'records-*.sr')):
+            continue
+        logger = os.path.expanduser('~/stretch_logger/bin/stretch-logger')
+        if not os.access(logger, os.X_OK):
+            logger = 'stretch-logger'
+        end_time = time.time()
+        try:
+            subprocess.run([
+                logger, 'export', '--dir', logger_dir,
+                '--from', str(end_time - duration), '--to', str(end_time),
+                '--out', export_dir,
+            ], check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            print('Warning: stretch-logger export failed; using legacy status logs.')
+            break
+        exported = {os.path.basename(f): f for f in glob.glob(os.path.join(export_dir, 'status_*.json'))}
+        ranges = []
+        for f in exported.values():
+            with open(f) as stream:
+                batch = json.load(stream)
+            if batch:
+                ranges.append((batch[0]['timestamp'], batch[-1]['timestamp']))
+        if ranges:
+            for f in files:
+                with open(f) as stream:
+                    batch = json.load(stream)
+                remaining = [s for s in batch if not any(start <= s['timestamp'] <= end for start, end in ranges)]
+                if not remaining:
+                    continue
+                name = os.path.basename(f)
+                if len(remaining) != len(batch) or name in exported:
+                    if name in exported:
+                        with open(exported[name]) as stream:
+                            remaining.extend(json.load(stream))
+                        remaining.sort(key=lambda s: s['timestamp'])
+                    f = os.path.join(export_dir, name)
+                    with open(f, 'w') as stream:
+                        json.dump(remaining, stream)
+                exported[name] = f
+            files = list(exported.values())
+        break
+    return sorted(files, key=get_file_timestamp)
 
 def flatten_status(d, parent_key='robot', sep='.'):
     """
@@ -677,16 +726,17 @@ Examples:
         parser.error("The --start_seconds_offset and --end_seconds_offset flags can only be used when --import is specified.")
 
     if args.export is not None and args.import_file is None:
+        output_dir = os.path.expanduser(args.export)
+        if not os.path.isdir(output_dir):
+            print(f"Error: Export directory {output_dir} does not exist.")
+            return
         fleet_path = os.getenv("HELLO_FLEET_PATH", os.path.expanduser("~"))
         log_dir = os.path.join(fleet_path, "log", "stretch_status")
-        if not os.path.exists(log_dir):
+        export_dir = tempfile.TemporaryDirectory(dir=output_dir)
+        files = get_status_log_files(log_dir, export_dir.name, pattern='*.json')
+        if not files and not os.path.exists(log_dir):
             print(f"Log directory {log_dir} does not exist.")
             return
-
-        files = [
-            os.path.join(log_dir, f) for f in os.listdir(log_dir) if f.endswith(".json")
-        ]
-        files.sort(key=get_file_timestamp)
 
         if not files:
             print(f"No status log files found in {log_dir} to export.")
@@ -694,14 +744,9 @@ Examples:
 
         import zipfile
         from datetime import datetime
-        export_dir = os.path.expanduser(args.export)
-        if not os.path.isdir(export_dir):
-            print(f"Error: Export directory {export_dir} does not exist.")
-            return
-        
         iso_time = datetime.now().isoformat().replace(':', '-')
         zip_filename = f"stretch_status_{iso_time}.zip"
-        zip_path = os.path.join(export_dir, zip_filename)
+        zip_path = os.path.join(output_dir, zip_filename)
         
         print(f"Exporting data to {zip_path}...")
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
