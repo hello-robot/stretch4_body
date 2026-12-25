@@ -24,6 +24,18 @@ def test_omnibase():
     assert all(base.status[f'wheel_{i}']['enable_guarded_mode'] == 0 for i in range(3))
 
 
+def test_unknown_sensitivity_is_rejected():
+    """It must not raise, as that ends the server's control loop, or turn guarded contact back on."""
+    for joint in (Lift(), Arm(), OmniBase()):
+        motors = joint.wheels if isinstance(joint, OmniBase) else [joint.motor]
+        for name, enabled in (('off', 0), ('low_strength', 1)):
+            joint.set_guarded_contact_sensitivity(name)
+            before = (joint.contact_sensitivity_pos, joint.contact_sensitivity_neg)
+            joint.set_guarded_contact_sensitivity('bogus')
+            assert all(m.gains['enable_guarded_mode'] == enabled for m in motors)
+            assert (joint.contact_sensitivity_pos, joint.contact_sensitivity_neg) == before
+
+
 def test_robot_off_profile_names_off_for_every_subsystem():
     from stretch4_body.core.robot_params import RobotParams
     profiles = RobotParams.get_params()[1]['robot']['guarded_contact']

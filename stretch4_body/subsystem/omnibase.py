@@ -160,6 +160,9 @@ class OmniBase(Device):
         if mode_name == 'off':
             self.disable_guarded_mode()
             return
+        if any(mode_name not in w.params['guarded_contact'] for w in self.wheels):
+            self.logger.error(f'{self.name}: unknown guarded contact sensitivity {mode_name}, keeping the current one')
+            return
 
         for w in self.wheels:
             w.enable_guarded_mode()

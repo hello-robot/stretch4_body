@@ -73,7 +73,7 @@ class ServoGuardedContact:
     def disable(self):
         """Turn detection off. Clears any guarded event, so the joint can be driven freely."""
         self.enabled = False
-        self.reset()
+        self.note_hold()  # Commands are not recorded while off, so the last goal would be stale once back on
 
     def set_sensitivity(self, name):
         """Select a sensitivity profile by name. Returns False, leaving the current one, if it is unknown."""

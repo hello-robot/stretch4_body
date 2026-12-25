@@ -197,6 +197,9 @@ class PrismaticJoint(Device):
         if mode_name == 'off':
             self.disable_guarded_mode()
             return
+        if mode_name not in self.motor.params['guarded_contact']:
+            self.logger.error(f'{self.name}: unknown guarded contact sensitivity {mode_name}, keeping the current one')
+            return
         self.enable_guarded_mode()
         c_sens_p = self.contact_sensitivity_pos if self.motor.params['guarded_contact'][mode_name]['coeff_sensitivity_pos'] is None else self.motor.params['guarded_contact'][mode_name]['coeff_sensitivity_pos']
         c_sens_n = self.contact_sensitivity_neg if self.motor.params['guarded_contact'][mode_name]['coeff_sensitivity_neg'] is None else self.motor.params['guarded_contact'][mode_name]['coeff_sensitivity_neg']
