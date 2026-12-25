@@ -154,8 +154,22 @@ def test_tool_swapped_while_server_was_off():
     assert sentry.robot.reinit_requested
 
 
-def test_failed_to_start_with_the_tool_on_the_bus():
+def test_failed_to_start_with_the_tool_on_the_bus_reinitializes_once(monkeypatch):
+    monkeypatch.delenv(SentryToolSwap.RESTARTED_ENV, raising=False)
     sentry = make_sentry(SG4, [TOOL_IDS[SG4]])
+    failed_to_start(sentry)
+    with patch.object(sentry_tool_swap.threading, 'Thread') as thread:
+        sentry.step()
+        sentry.step()
+    thread.assert_not_called()
+    assert sentry.status['state'] == 'detected'
+    assert sentry.robot.reinit_requested
+    assert sentry_tool_swap.os.environ[SentryToolSwap.RESTARTED_ENV] == '1'
+
+    # The reinitialized server's sentry
+    sentry = make_sentry(SG4, [TOOL_IDS[SG4]])
+    assert sentry.restarted
+    assert SentryToolSwap.RESTARTED_ENV not in sentry_tool_swap.os.environ
     failed_to_start(sentry)
     with patch.object(sentry_tool_swap.threading, 'Thread') as thread:
         sentry.step()
@@ -347,6 +361,16 @@ def test_gamepad_restarts_on_tool_change():
     execv.assert_called_once()
     gamepad.robot.stop.assert_called_once()
     gamepad.gamepad_controller.stop.assert_called_once()
+
+
+def test_server_warns_when_the_end_of_arm_failed_to_start():
+    from stretch4_body.robot.robot_server import RobotServer
+    server = MagicMock()
+    server.eoa_loop.status = {}
+    assert RobotServer._end_of_arm_warning(server) is None
+    server.eoa_loop.status = {'failed_to_start': True}
+    warning = RobotServer._end_of_arm_warning(server)
+    assert 'did not start' in warning and 'stretch_configure_tool' in warning
 
 
 def test_server_starts_without_the_end_of_arm():
