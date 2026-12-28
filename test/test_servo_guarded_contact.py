@@ -240,3 +240,34 @@ def test_reset_keeps_event_count():
     assert drive_into_obstacle(g, t0=10.0)
     assert g.n_events == 2
 
+
+def test_enable_disable():
+    g = ServoGuardedContact(PARAMS)
+    assert drive_into_obstacle(g)
+    g.disable()
+    assert not g.enabled
+    assert not g.in_event  # Disabling frees a joint stuck in an event
+    assert not drive_into_obstacle(g, t0=10.0, duration=2.0)
+    assert g.enable()
+    assert drive_into_obstacle(g, t0=20.0)
+
+
+def test_enabling_does_not_use_the_goal_from_before_disabling():
+    g = ServoGuardedContact(PARAMS)
+    g.set_goal(1.0)
+    g.disable()  # The joint is then moved to 0.0, which is not recorded while off
+    g.enable()
+    assert not any(g.step(0.0, 200.0, i * 0.02) for i in range(50))  # Holding a load at 0.0
+
+
+def test_starts_disabled_but_can_be_enabled():
+    g = ServoGuardedContact({**PARAMS, 'enable_guarded_mode': 0})
+    assert not g.enabled
+    assert g.enable()
+    assert drive_into_obstacle(g)
+
+
+def test_cannot_enable_without_sensitivities():
+    g = ServoGuardedContact()
+    assert not g.enable()
+    assert not g.enabled
