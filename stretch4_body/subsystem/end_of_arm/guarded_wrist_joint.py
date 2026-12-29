@@ -59,6 +59,7 @@ class GuardedWristJoint(FeetechSMHello):
             return FeetechSMHello.set_velocity(self, v_des, a_des)
         if not self.guarded_contact.allow_velocity(v_des, self._clock()):
             self._warn_refused('set_velocity')
+            self.velocity_change.record(v_des, 0.0, 'guarded_contact')
             return
         self._update_guarded_status()  # Backing off, or a release, may have just cleared an event
         if self._was_sent(FeetechSMHello.set_velocity, v_des, a_des):
@@ -149,7 +150,10 @@ class GuardedWristJoint(FeetechSMHello):
                 f'{self.name}: guarded contact. {self.status["current_mA"]:.0f} mA '
                 f'(limit {g.contact_mA(g.trip_direction):.0f} mA, {g.sensitivity}) for over {g.contact_s:.2f} s, '
                 f'holding at {hu.rad_to_deg(self.status["pos"]):.1f} deg')
+            v_requested = self.v_requested if self.in_vel_mode else None  # Read before the stop changes it
             self._guarded_hold()
+            if v_requested is not None:
+                self.velocity_change.record(v_requested, 0.0, 'guarded_contact')
         g.check_release(self._clock())
         self._update_guarded_status()
 

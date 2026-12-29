@@ -92,6 +92,22 @@ def test_reverse_clears_event_at_once(wrist):
     assert not wrist.status['in_guarded_event']
 
 
+def test_velocity_change_reports_trip_and_refusal(wrist):
+    wrist.set_velocity(0.5)
+    assert wrist.velocity_change.status == {}
+    stall(wrist, wrist.guarded_contact.contact_s + 0.06)
+    assert wrist.status['in_guarded_event']
+    assert wrist.velocity_change.status['reason'] == 'guarded_contact'
+    assert wrist.velocity_change.status['requested'] == 0.5
+    assert wrist.velocity_change.status['sent'] == 0.0
+
+    wrist.velocity_change.status.clear()
+    wrist.set_velocity(0.4)  # Still pushing the same way: refused
+    assert wrist.velocity_change.status['reason'] == 'guarded_contact'
+    assert wrist.velocity_change.status['requested'] == 0.4
+    assert wrist.velocity_change.status['sent'] == 0.0
+
+
 def test_stop_command_clears_event(wrist):
     wrist.move_to(1.0)
     stall(wrist, 0.5)

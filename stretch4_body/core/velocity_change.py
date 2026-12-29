@@ -18,6 +18,7 @@ class VelocityChange:
               'runstop'         stopped, or refused, by the runstop
               'watchdog'        wrist only: no command for 1 s. The lift and arm motors do this themselves and don't report it
               'not_homed'       refused because the joint is not homed
+              'guarded_contact' wrist only: stopped, or refused, after a guarded contact
       ts: time of the last change (s)
     It is cleared when a command goes through unchanged, or HOLD_S after the last change if commands stop.
     """
