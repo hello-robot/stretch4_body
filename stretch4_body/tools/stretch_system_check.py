@@ -1604,6 +1604,11 @@ def check_audio():
 CAMERA_PRINCIPAL_POINT_MAX_OFFSET = 0.05
 """Largest distance of a camera's principal point (cx, cy) from the image center, as a fraction of the width/height."""
 
+HARDSTOP_JOINTS = ('wrist_yaw', 'wrist_pitch', 'wrist_roll')
+"""The joints REx_feetech_hardstop_calibration measures; it saves each one's hardstop_deg."""
+
+HARDSTOP_CALIBRATION_CMD = 'REx_feetech_hardstop_calibration'
+
 
 def check_calibrations():
     print_section('Calibrations Present')
@@ -1696,6 +1701,21 @@ def check_calibrations():
     print_result(has_imu_cal, 'IMU calibration', indent=6)
     if not has_imu_cal:
         all_pass = False
+
+    # Without hardstop_deg the wrist limits come from the nominal range_deg, which can sit inside or past the real
+    # hardstops. The joint still works, so a missing measurement is a warning, not a failure.
+    print_group('    Wrist hardstops:')
+    for joint in HARDSTOP_JOINTS:
+        joint_params = rp.RobotParams._robot_params.get(joint)
+        if joint_params is None:
+            continue  # this tool has no such joint
+        hardstop_deg = joint_params.get('hardstop_deg')
+        if hardstop_deg is not None:
+            print_result(True, f'{joint}  ({hardstop_deg[0]}, {hardstop_deg[1]} deg)', indent=6)
+        else:
+            print_warn(f'{joint}: hardstops not measured, so its limits come from the nominal range_deg '
+                       f'{joint_params.get("range_deg")}', indent=6)
+            print_info(f'run: {HARDSTOP_CALIBRATION_CMD}', indent=8)
 
     return all_pass
 
@@ -2854,6 +2874,12 @@ _ACTION_HINTS = [
      'The robot server was not running',
      'Live hardware checks were skipped because nothing could connect to the server.',
      ['stretch_body_server --restart', 'stretch_system_check']),
+    (re.compile(r'hardstops not measured'),
+     "The wrist hardstops haven't been measured",
+     'The wrist limits fall back to the nominal range_deg, which can sit inside or past the real '
+     'hardstops. With the robot homed and the runstop on, run the hardstop calibration and push each '
+     'joint by hand to its hardstops, then restart the server.',
+     [HARDSTOP_CALIBRATION_CMD, 'stretch_body_server --restart']),
     (re.compile(r'calibration', re.I),
      'A calibration is missing or stale',
      'Re-run the calibration for the joint named in the capture before trusting its motion.',

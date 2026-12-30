@@ -187,6 +187,7 @@ class CommandArm:
         """
         robot.arm.set_velocity(0, a_m=self.params['motion']['max']['accel_m'])
 
+
 class CommandFeetechJoint:
     """
     Motion command wrapper for Feetech end-of-arm joints.
@@ -240,9 +241,24 @@ class CommandFeetechJoint:
         robot.end_of_arm.move_by(self.name, deg_to_rad(dx_deg), capped_velocity, self.acc)
         self._in_lookahead_motion = hold_on_stop
 
+    def _move_velocity(self, vel: float, robot: Any) -> None:
+        """
+        Queue a joint velocity scaled by precision mode.
+
+        Args:
+            vel: Target velocity in rad/s.
+            robot: Robot or RobotClient instance.
+
+        Returns:
+            None.
+        """
+        scale = 1.0 - (0.95 * self.precision_mode)
+        robot.end_of_arm.set_velocity(self.name, vel * scale, self.acc)
+        self._in_lookahead_motion = True  # Keeps moving until stop_motion is called
+
     def command_button_to_motion(self, direction: float, robot: Any) -> None:
         """
-        Queue a step move in the given button direction.
+        Queue a velocity (or a step move) in the given button direction.
 
         Args:
             direction: Signed direction multiplier (-1, 0, or +1).
@@ -254,11 +270,12 @@ class CommandFeetechJoint:
         if direction == 0:
             self.stop_motion(robot)
             return
-        self._move(self.dx_deg * direction, robot)
+            
+        self._move_velocity(self.max_vel * direction, robot)
 
     def command_stick_to_motion(self, x: float, robot: Any) -> None:
         """
-        Queue a step move proportional to a normalized stick axis value.
+        Queue a velocity (or a step move) proportional to a normalized stick axis value.
 
         Args:
             x: Stick input in [-1.0, 1.0].
@@ -271,7 +288,7 @@ class CommandFeetechJoint:
             self.stop_motion(robot)
             return
 
-        self._move(self.dx_deg * x, robot)
+        self._move_velocity(self.max_vel * x, robot)
 
     def stop_motion(self, robot: Any) -> None:
         """
