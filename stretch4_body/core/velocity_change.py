@@ -1,14 +1,17 @@
 import time
 
 HOLD_S = 0.5  # If commands stop, keep reporting the last change for this long (s)
+NO_CHANGE = {'requested': 0.0, 'sent': 0.0, 'reason': '', 'ts': 0.0}  # What a joint reports when it gets the velocity asked for
 
 
 class VelocityChange:
     """
     Tells clients when a joint isn't getting the velocity they asked for, and why.
-    Every joint has one. The server puts them all in status['velocity_changes'].
+    Every joint has one, and reports get_status() in its own status['velocity_change'],
+    eg. robot.lift.status['velocity_change'] or robot.end_of_arm.wrist_yaw.status['velocity_change'].
 
-    status is empty when the joint gets the velocity asked for. Otherwise it holds:
+    It always has the same fields, so tools like stretch_status can list and plot them.
+    When the joint gets the velocity asked for, it is NO_CHANGE: reason is '' and the rest 0.0. Otherwise:
       requested: the velocity asked for (m/s for the lift and arm, rad/s for the wrist)
       sent: the velocity the motor got instead
       reason: 'limit_brake'     slowed down to stop before the joint limit
@@ -24,7 +27,7 @@ class VelocityChange:
     """
 
     def __init__(self):
-        self.status = {}
+        self.status = {}  # The last change, or empty if there is none
 
     def record(self, requested, sent, reason):
         """Call this every time a velocity is sent. Clears the status if nothing was changed."""
@@ -33,9 +36,8 @@ class VelocityChange:
         else:
             self.status.update(requested=float(requested), sent=float(sent), reason=reason, ts=time.time())
 
-
-def get_velocity_changes(*changes):
-    """Return {joint: status} for only the joints being changed now. Takes one or more {joint: VelocityChange.status}."""
-    ts = time.time()
-    return {joint: dict(status)
-            for c in changes for joint, status in c.items() if status and ts - status['ts'] < HOLD_S}
+    def get_status(self):
+        """Return a copy of the change to report now, or of NO_CHANGE if there is none or it is older than HOLD_S."""
+        if self.status and time.time() - self.status['ts'] < HOLD_S:
+            return dict(self.status)
+        return dict(NO_CHANGE)
