@@ -1607,7 +1607,7 @@ CAMERA_PRINCIPAL_POINT_MAX_OFFSET = 0.05
 HARDSTOP_JOINTS = ('wrist_yaw', 'wrist_pitch', 'wrist_roll')
 """The joints REx_feetech_hardstop_calibration measures; it saves each one's hardstop_deg."""
 
-HARDSTOP_CALIBRATION_CMD = 'python3 -m stretch4_body.tools.factory.REx_feetech_hardstop_calibration'
+HARDSTOP_CALIBRATION_CMD = 'REx_feetech_hardstop_calibration'
 
 
 def check_calibrations():

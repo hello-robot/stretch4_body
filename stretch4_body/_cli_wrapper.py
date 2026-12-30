@@ -193,6 +193,10 @@ def REx_feetech_jog():
     sys.argv[0] = "REx_feetech_jog"
     runpy.run_module("stretch4_body.tools.factory.REx_feetech_jog", run_name="__main__")
 
+def REx_feetech_hardstop_calibration():
+    sys.argv[0] = "REx_feetech_hardstop_calibration"
+    runpy.run_module("stretch4_body.tools.factory.REx_feetech_hardstop_calibration", run_name="__main__")
+
 def REx_firmware_updater():
     sys.argv[0] = "REx_firmware_updater"
     runpy.run_module("stretch4_body.tools.factory.REx_firmware_updater", run_name="__main__")
