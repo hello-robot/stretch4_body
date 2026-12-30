@@ -187,3 +187,47 @@ class ServoGuardedContact:
                 'contact_mA_pos': self.contact_mA_pos, 'contact_mA_neg': self.contact_mA_neg,
                 'contact_s': self.contact_s,
                 'release_after_s': self.release_after_s, 'trip_direction': self.trip_direction}
+
+
+class ServoOverloadWarning:
+    """
+    Warns when a wrist joint keeps pushing on something without moving, so someone can check the robot.
+    It runs whether guarded contact is on or off: with it off, or at high_strength, nothing else notices.
+    It only warns. It doesn't stop the joint, as it may be pushing on purpose, eg. on a door.
+
+    Overloaded: the joint moves no faster than max_vel while its current stays at or over current_mA
+                for longer than after_s. It clears as soon as either drops.
+
+    Configured by the joint's 'overload_warning' params. Speeds are rad/s. This class does no I/O;
+    GuardedWristJoint feeds it and logs the warning.
+    """
+
+    def __init__(self, params):
+        self.current_mA = params['current_mA']
+        self.max_vel = params['max_vel']
+        self.after_s = params['after_s']
+        self.reset()
+
+    def reset(self):
+        self.overloaded = False
+        self._since = None  # When the joint started pushing, on the sample clock
+        self._last_mA = 0.0
+
+    def step(self, vel, current_mA, now):
+        """Called with every new status sample. Returns True on the sample the joint becomes overloaded."""
+        if abs(vel) > self.max_vel or abs(current_mA) < self.current_mA:
+            self.reset()
+            return False
+        self._last_mA = current_mA
+        if self._since is None:
+            self._since = now
+        if self.overloaded or now - self._since <= self.after_s:
+            return False
+        self.overloaded = True
+        return True
+
+    def get_status(self):
+        """Empty when not overloaded. Otherwise how hard it is pushing (mA) and since when (s)."""
+        if not self.overloaded:
+            return {}
+        return {'current_mA': self._last_mA, 'since': self._since}

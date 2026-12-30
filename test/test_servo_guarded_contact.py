@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import pytest
-from stretch4_body.subsystem.end_of_arm.servo_guarded_contact import ServoGuardedContact
+from stretch4_body.subsystem.end_of_arm.servo_guarded_contact import ServoGuardedContact, ServoOverloadWarning
 
 PARAMS = {
     'enable_guarded_mode': 1,
@@ -271,3 +271,26 @@ def test_cannot_enable_without_sensitivities():
     g = ServoGuardedContact()
     assert not g.enable()
     assert not g.enabled
+
+
+def test_overload_warning():
+    w = ServoOverloadWarning({'current_mA': 80.0, 'max_vel': 0.1, 'after_s': 5.0})
+    t = [0.0]
+
+    def warned_after(seconds, vel, current_mA):
+        warned = False
+        for _ in range(int(seconds * 10)):
+            t[0] += 0.1
+            warned = w.step(vel, current_mA, t[0]) or warned
+        return warned
+
+    assert not warned_after(10, vel=0.0, current_mA=30.0)  # Holding still
+    assert not warned_after(10, vel=0.5, current_mA=250.0)  # Pushing, but moving
+    assert not warned_after(4, vel=0.0, current_mA=250.0)  # Not for long enough yet
+    assert w.get_status() == {}
+    assert warned_after(2, vel=0.0, current_mA=-250.0)  # Either direction
+    assert w.get_status()['current_mA'] == -250.0
+    assert not warned_after(10, vel=0.0, current_mA=250.0)  # Warns once
+    assert w.overloaded
+    assert not warned_after(0.1, vel=0.0, current_mA=30.0)  # Let go
+    assert w.get_status() == {}
