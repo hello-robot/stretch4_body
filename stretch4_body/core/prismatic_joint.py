@@ -7,7 +7,7 @@ from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_nam
 
 import stretch4_body.core.hello_utils as hu
 from stretch4_body.core.safe_velocity import get_safe_velocity_cap
-from stretch4_body.core.velocity_change import VelocityChange
+from stretch4_body.core.velocity_change import VelocityChange, NO_CHANGE
 import time
 import sys
 
@@ -50,7 +50,8 @@ class PrismaticJoint(Device):
                                                'in_collision_stop':{'pos': False, 'neg': False},
                                                'braking_distance':0,
                                                'soft_motion_limits': self.get_soft_motion_limits(),
-                                               'at_limit':{'pos': False, 'neg': False}}
+                                               'at_limit':{'pos': False, 'neg': False},
+                                               'velocity_change': dict(NO_CHANGE)}
 
         self.in_vel_mode = False
         self.v_requested = 0.0  # Last velocity asked for (m/s), before any cap
@@ -100,6 +101,7 @@ class PrismaticJoint(Device):
         self.status['braking_distance']=self.get_braking_distance()
         self.status['soft_motion_limits'] = self.get_soft_motion_limits()
         self.status['at_limit'] = self.get_at_limit(self.status['pos'])
+        self.status['velocity_change'] = self.velocity_change.get_status()
 
     def push_command(self,blocking=True):
         return self.motor.push_command(blocking)
@@ -901,3 +903,4 @@ class PrismaticJointStatus(TypedDict):
     motor: StepperStatus
     in_collision_stop: PrismaticJointCollisionStatus
     braking_distance: float 
+    velocity_change: dict

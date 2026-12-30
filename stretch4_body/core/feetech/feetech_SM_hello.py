@@ -12,7 +12,7 @@ from stretch4_body.core.feetech.feetech_SM_servo import *
 from stretch4_body.core.feetech.protocol_packet_handler import *
 from stretch4_body.core.hello_utils import *
 from stretch4_body.core.safe_velocity import get_safe_velocity_cap
-from stretch4_body.core.velocity_change import VelocityChange
+from stretch4_body.core.velocity_change import VelocityChange, NO_CHANGE
 class FeetechCommErrorStats(Device):
     def __init__(self, name, logger):
         Device.__init__(self, name='fee_comm_errors')
@@ -81,6 +81,7 @@ class FeetechSMHello(Device):
                            'braking_distance':0,'torque_enabled':False,
                            'in_collision_stop':{'pos': False, 'neg': False},
                             'at_limit':{'pos': False, 'neg': False},'soft_motion_limits': (None, None),
+                           'velocity_change': dict(NO_CHANGE),
                            }
 
             self.thread_rate_hz = 15.0
@@ -542,6 +543,7 @@ class FeetechSMHello(Device):
         Returns:
             None.
         """
+        self.status['velocity_change'] = self.velocity_change.get_status()  # Before the returns below, so it expires even without a reading
         if not self.hw_valid:
             return
 
@@ -1466,3 +1468,4 @@ class FeetechSMHelloStatus(TypedDict):
     torque_enabled: bool
     braking_distance: float
     in_collision_stop: FeetechSMHelloInCollisionStopStatus
+    velocity_change: dict
