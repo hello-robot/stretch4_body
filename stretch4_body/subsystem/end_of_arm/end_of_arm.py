@@ -240,7 +240,8 @@ class EndOfArm(FeetechSMChain):
                         # Override. Brake with the acceleration of the last command
                         ts = self.motors[m]._prev_set_vel_ts
                         self.motors[m].set_velocity(v_brake, self.motors[m].a_des)
-                        self.motors[m].v_requested = v_requested  # set_velocity replaced it with the brake's own
+                        self.motors[m].v_requested = v_requested  # Put back the client's velocity, set_velocity replaced it with the brake's
+                        self.motors[m].velocity_change.record(v_requested, v_brake, 'limit_brake')
                         if self.motors[m]._prev_set_vel_ts is not None:  # None: the brake stopped the joint
                             self.motors[m]._prev_set_vel_ts = ts  # The watchdog waits for the client's commands, not the brake's
                         self.status['safe_motion_velocity_brake'][m]['safe_motion_triggered'] = True

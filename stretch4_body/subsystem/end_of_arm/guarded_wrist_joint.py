@@ -5,7 +5,7 @@ from stretch4_body.core.feetech.feetech_SM_hello import FeetechSMHello
 from stretch4_body.core.feetech.feetech_SM_servo import FeetechCommError
 from stretch4_body.core.guarded_contact_names import resolve_guarded_contact_name
 import stretch4_body.core.hello_utils as hu
-from stretch4_body.subsystem.end_of_arm.servo_guarded_contact import ServoGuardedContact
+from stretch4_body.subsystem.end_of_arm.servo_guarded_contact import ServoGuardedContact, ServoOverloadWarning
 
 
 class GuardedWristJoint(FeetechSMHello):
@@ -13,9 +13,13 @@ class GuardedWristJoint(FeetechSMHello):
     A wrist joint (yaw, pitch, roll) with software guarded contact. See ServoGuardedContact.
 
     Configured by the joint's 'guarded_contact' params; without them, or while off, this behaves exactly
-    like FeetechSMHello. enable_guarded_mode sets whether it starts on. As for the steppers,
-    set_guarded_contact_sensitivity('off') turns it off and selecting any other sensitivity turns it on;
+    like FeetechSMHello, apart from the overload warning. enable_guarded_mode sets whether it starts on.
+    As for the steppers, set_guarded_contact_sensitivity('off') turns it off and selecting any other
+    sensitivity turns it on;
     normally that comes from the robot-level guarded contact profile via EndOfArm.
+
+    It also warns when the joint keeps pushing on something without moving (see ServoOverloadWarning),
+    whether guarded contact is on or off. That is set by the joint's 'overload_warning' params.
 
     Detection runs in pull_status(). Under stretch_body_server that is called by the end-of-arm loop, so it
     is always running. In direct mode (is_direct=True) the guard only works if the caller keeps calling
@@ -27,12 +31,16 @@ class GuardedWristJoint(FeetechSMHello):
         guarded_event: count of guarded contacts since startup (as the steppers report it)
         guarded_contact: the active sensitivity and its thresholds, and which way the joint was driven
                          when it tripped (trip_direction, 0 when not in an event)
+        overload: empty unless the joint is pushing without moving; then current_mA and since (s)
     """
 
     def __init__(self, name, chain=None, usb=None, is_direct=False):
         FeetechSMHello.__init__(self, name, chain, usb, is_direct=is_direct)
         self.guarded_contact = ServoGuardedContact(self.params.get('guarded_contact'))
         self._clock = time.time  # For the release timer: when commands arrive
+        overload_params = self.params.get('overload_warning')
+        self.overload_warning = ServoOverloadWarning(overload_params) if overload_params else None
+        self.status['overload'] = {}
         self._update_guarded_status()
 
     # ---- commands ----------------------------------------------------------------------------------
@@ -59,6 +67,7 @@ class GuardedWristJoint(FeetechSMHello):
             return FeetechSMHello.set_velocity(self, v_des, a_des)
         if not self.guarded_contact.allow_velocity(v_des, self._clock()):
             self._warn_refused('set_velocity')
+            self.velocity_change.record(v_des, 0.0, 'guarded_contact')
             return
         self._update_guarded_status()  # Backing off, or a release, may have just cleared an event
         if self._was_sent(FeetechSMHello.set_velocity, v_des, a_des):
@@ -133,7 +142,23 @@ class GuardedWristJoint(FeetechSMHello):
                     self.status['effort'] = self.current_to_effort_pct(float(i_mA))
             except (termios.error, FeetechCommError, IndexError):
                 self.comm_errors.add_error(rx=True, gsr=False)
+        self._step_overload_warning()
         self._step_guarded_contact()
+
+    def _step_overload_warning(self):
+        """Runs whether guarded contact is on or off."""
+        w = self.overload_warning
+        if w is None or not self.hw_valid:
+            return
+        if self.status['is_homing'] or not self.status['torque_enabled']:
+            w.reset()  # Homing pushes on the hardstops on purpose; without torque it cannot push
+        elif w.step(self.status['vel'], self.status['current_mA'], self.status['timestamp_pc']):
+            gc_off = '' if self.guarded_contact.enabled else ' Guarded contact is off for this joint.'
+            self.logger.warning(
+                f'{self.name} has been pushing on something for over {w.after_s:.0f} s '
+                f'({self.status["current_mA"]:.0f} mA) without moving. '
+                f'Check the robot if this is not on purpose.{gc_off}')
+        self.status['overload'] = w.get_status()
 
     def _step_guarded_contact(self):
         g = self.guarded_contact
@@ -149,7 +174,10 @@ class GuardedWristJoint(FeetechSMHello):
                 f'{self.name}: guarded contact. {self.status["current_mA"]:.0f} mA '
                 f'(limit {g.contact_mA(g.trip_direction):.0f} mA, {g.sensitivity}) for over {g.contact_s:.2f} s, '
                 f'holding at {hu.rad_to_deg(self.status["pos"]):.1f} deg')
+            v_requested = self.v_requested if self.in_vel_mode else None  # Read before the stop changes it
             self._guarded_hold()
+            if v_requested is not None:
+                self.velocity_change.record(v_requested, 0.0, 'guarded_contact')
         g.check_release(self._clock())
         self._update_guarded_status()
 
