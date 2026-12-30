@@ -92,6 +92,11 @@ SE4_wrist_yaw_DW4={
         'stall_max_time': 1.0,
         'stall_min_vel': 0.1,
         # guarded_contact is set per tool, in each tool's 'devices' entry for this joint
+        # Warn when the joint keeps pushing without moving, whether guarded contact is on or off
+        'overload_warning': {
+            'current_mA': 80.0,  # The wrist needs under 50 mA to hold itself still
+            'max_vel': 0.1,  # Below this the joint counts as not moving (rad/s)
+            'after_s': 5.0},  # How long it has to push before it is reported
         'disable_torque_on_runstop': 1,
         'enable_torque_after_runstop':1,
         'enable_runstop':1}
@@ -403,6 +408,11 @@ SE4_wrist_pitch_DW4={
     'stall_max_time': 1.0,
     'stall_min_vel': 0.1,
     # guarded_contact is set per tool, in each tool's 'devices' entry for this joint
+    # Warn when the joint keeps pushing without moving, whether guarded contact is on or off
+    'overload_warning': {
+        'current_mA': 80.0,  # The wrist needs under 50 mA to hold itself still
+        'max_vel': 0.1,  # Below this the joint counts as not moving (rad/s)
+        'after_s': 5.0},  # How long it has to push before it is reported
     'disable_torque_on_runstop': 1,
     'enable_torque_after_runstop': 1,
     'enable_runstop':1}
@@ -460,6 +470,11 @@ SE4_wrist_roll_DW4={
     'stall_max_time': 1.0,
     'stall_min_vel': 0.1,
     # guarded_contact is set per tool, in each tool's 'devices' entry for this joint
+    # Warn when the joint keeps pushing without moving, whether guarded contact is on or off
+    'overload_warning': {
+        'current_mA': 80.0,  # The wrist needs under 50 mA to hold itself still
+        'max_vel': 0.1,  # Below this the joint counts as not moving (rad/s)
+        'after_s': 5.0},  # How long it has to push before it is reported
     'disable_torque_on_runstop': 1,
     'enable_torque_after_runstop': 1,
     'enable_runstop':1}

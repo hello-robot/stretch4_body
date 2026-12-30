@@ -117,6 +117,45 @@ def test_stop_command_clears_event(wrist):
     assert wrist.status['guarded_event'] == 1
 
 
+def test_overload_warning_with_guarded_contact_off(wrist):
+    wrist.logger = MagicMock()
+    wrist.set_guarded_contact_sensitivity('off')
+    wrist.move_to(1.0)
+    after_s = wrist.overload_warning.after_s
+    stall(wrist, after_s - 0.1)
+    assert wrist.status['overload'] == {}
+    stall(wrist, 0.2)
+    assert wrist.status['overload']['current_mA'] == 160.0
+    assert not wrist.status['in_guarded_event']  # Only warns
+    stall(wrist, 2.0)
+    assert wrist.logger.warning.call_count == 1  # Once per push
+    assert 'Guarded contact is off' in wrist.logger.warning.call_args.args[0]
+    sample(wrist, OBSTACLE_RAD, current_mA=20.0)  # Let go
+    assert wrist.status['overload'] == {}
+
+
+def test_overload_warning_holding_load_with_guarded_contact_on(wrist):
+    """Holding a load at its goal does not trip guarded contact, but pushing that long is still reported."""
+    wrist.move_to(OBSTACLE_RAD)
+    stall(wrist, wrist.overload_warning.after_s + 0.1, current_mA=500.0)
+    assert not wrist.status['in_guarded_event']
+    assert wrist.status['overload']['current_mA'] == 500.0
+
+
+def test_no_overload_warning_while_moving_homing_or_without_torque(wrist):
+    after_s = wrist.overload_warning.after_s
+    for _ in range(int((after_s + 1.0) / 0.02)):
+        sample(wrist, OBSTACLE_RAD, vel=0.5, current_mA=160.0)
+    assert wrist.status['overload'] == {}
+    wrist.status['is_homing'] = True
+    stall(wrist, after_s + 1.0)
+    assert wrist.status['overload'] == {}
+    wrist.status['is_homing'] = False
+    wrist.status['torque_enabled'] = False
+    stall(wrist, after_s + 1.0)
+    assert wrist.status['overload'] == {}
+
+
 def test_holding_load_at_goal_does_not_trip(wrist):
     wrist.move_to(OBSTACLE_RAD)
     stall(wrist, 3.0, current_mA=500.0)
