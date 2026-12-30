@@ -187,8 +187,6 @@ class CommandArm:
         """
         robot.arm.set_velocity(0, a_m=self.params['motion']['max']['accel_m'])
 
-FEETECH_USE_VELOCITY_CONTROL = True
-
 
 class CommandFeetechJoint:
     """
@@ -272,10 +270,8 @@ class CommandFeetechJoint:
         if direction == 0:
             self.stop_motion(robot)
             return
-        if FEETECH_USE_VELOCITY_CONTROL:
-            self._move_velocity(self.max_vel * direction, robot)
-        else:
-            self._move(self.dx_deg * direction, robot)
+            
+        self._move_velocity(self.max_vel * direction, robot)
 
     def command_stick_to_motion(self, x: float, robot: Any) -> None:
         """
@@ -292,10 +288,7 @@ class CommandFeetechJoint:
             self.stop_motion(robot)
             return
 
-        if FEETECH_USE_VELOCITY_CONTROL:
-            self._move_velocity(self.max_vel * x, robot)
-        else:
-            self._move(self.dx_deg * x, robot)
+        self._move_velocity(self.max_vel * x, robot)
 
     def stop_motion(self, robot: Any) -> None:
         """
