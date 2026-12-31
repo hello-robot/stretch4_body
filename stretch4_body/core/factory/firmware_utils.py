@@ -123,12 +123,183 @@ def get_port_name(device_name):
     except IndexError:
         return None
 
-def does_stepper_have_encoder_calibration_YAML(device_name):
-    d=stretch4_body.core.device.Device(req_params=False)
-    sn = d.robot_params[device_name]['serial_no']
-    fn = 'calibration_steppers/' + device_name + '_' + sn + '.yaml'
-    enc_data = stretch4_body.core.hello_utils.read_fleet_yaml(fn)
-    return len(enc_data)!=0
+STEPPER_CALIBRATION_TABLE_LEN = 16384
+STEPPER_CALIBRATION_DIFF_TOL_DEG = 1e-2
+
+
+def get_live_device_serial(device_name: str) -> str | None:
+    """
+    Read the live USB serial number (ID_SERIAL_SHORT) for a /dev/<device_name> symlink.
+
+    Args:
+        device_name: Device basename under /dev (for example, 'hello-motor-arm').
+
+    Returns:
+        The live USB serial number string if present and readable, or None otherwise.
+    """
+    dev_path = f'/dev/{device_name}'
+    if not os.path.exists(dev_path):
+        return None
+    import stretch4_body.core.factory.hello_device_utils as hdu
+    serial = hdu.extract_udevadm_info(dev_path, ID_NAME='ID_SERIAL_SHORT')
+    if serial is None:
+        return None
+    serial = serial.strip()
+    return serial if serial else None
+
+
+def is_valid_encoder_calibration_table(data: list[float] | None) -> bool:
+    """
+    Validate that an encoder calibration lookup table has 16,384 non-zero entries.
+
+    Args:
+        data: Candidate encoder calibration table loaded from YAML or stepper flash.
+
+    Returns:
+        True if data is a 16,384-element list with at least one non-zero value, False otherwise.
+    """
+    if not isinstance(data, list) or len(data) != STEPPER_CALIBRATION_TABLE_LEN:
+        return False
+    return any(v != 0 for v in data)
+
+
+def compare_encoder_calibration_tables(
+    live_data: list[float],
+    yaml_data: list[float],
+    tol_deg: float = STEPPER_CALIBRATION_DIFF_TOL_DEG,
+) -> tuple[bool, float, int]:
+    """
+    Compare a stepper's live flash encoder calibration table against a YAML table.
+
+    Uses wraparound-aware angular distance modulo 360 degrees so boundary values
+    near 0 and 360 degrees are compared accurately.
+
+    Args:
+        live_data: Encoder calibration table read from the board's flash.
+        yaml_data: Encoder calibration table loaded from the fleet YAML file.
+        tol_deg: Maximum allowed per-entry angular difference in degrees.
+
+    Returns:
+        A tuple (matches, max_diff_deg, num_mismatched) where matches is True iff
+        both tables have identical length and every entry is within tol_deg.
+    """
+    if len(live_data) != len(yaml_data):
+        return False, float('inf'), abs(len(live_data) - len(yaml_data))
+    max_diff = 0.0
+    mismatched = 0
+    for live_val, yaml_val in zip(live_data, yaml_data):
+        diff = abs(((live_val - yaml_val) + 180.0) % 360.0 - 180.0)
+        if diff > max_diff:
+            max_diff = diff
+        if diff > tol_deg:
+            mismatched += 1
+    return mismatched == 0, max_diff, mismatched
+
+
+def verify_stepper_calibration_identity(
+    device_name: str,
+    live_serial: str | None = None,
+    configured_serial: str | None = None,
+    calibration_data: list[float] | None = None,
+) -> tuple[bool, str]:
+    """
+    Verify that a stepper's live USB serial matches its fleet config and calibration YAML.
+
+    Args:
+        device_name: Stepper device name (for example, 'hello-motor-arm').
+        live_serial: Optional live USB serial override for offline testing.
+        configured_serial: Optional configured serial override for offline testing.
+        calibration_data: Optional preloaded calibration table override for offline testing.
+
+    Returns:
+        A tuple (ok, message) describing whether the live hardware serial,
+        stretch_configuration_params.yaml entry, and calibration YAML are consistent.
+    """
+    resolved_live = get_live_device_serial(device_name) if live_serial is None else live_serial
+    if not resolved_live:
+        return (
+            False,
+            f'Could not read live USB serial number for /dev/{device_name}. '
+            f'Check USB connection and udev rules.',
+        )
+
+    if configured_serial is None:
+        device = stretch4_body.core.device.Device(req_params=False)
+        resolved_cfg = device.robot_params.get(device_name, {}).get('serial_no')
+    else:
+        resolved_cfg = configured_serial
+
+    if not resolved_cfg or resolved_cfg == 'NA':
+        return (
+            False,
+            f'No serial_no configured for {device_name} in stretch_configuration_params.yaml '
+            f'(live USB serial is {resolved_live}).',
+        )
+
+    if resolved_live != resolved_cfg:
+        return (
+            False,
+            f'Serial number mismatch for {device_name}: live USB board is {resolved_live}, '
+            f'but stretch_configuration_params.yaml has {resolved_cfg}. '
+            f'Refusing to use calibration YAML for a different board.',
+        )
+
+    fn = f'calibration_steppers/{device_name}_{resolved_live}.yaml'
+    if calibration_data is None:
+        enc_data = stretch4_body.core.hello_utils.read_fleet_yaml(fn)
+    else:
+        enc_data = calibration_data
+
+    if not is_valid_encoder_calibration_table(enc_data):
+        return (
+            False,
+            f'Missing or invalid encoder calibration YAML ({fn}) for {device_name} '
+            f'(serial {resolved_live}). Run REx_stepper_calibration_flash_to_YAML {device_name}.',
+        )
+
+    return True, f'{device_name} ({resolved_live}) serial and calibration YAML verified.'
+
+
+def check_all_stepper_calibration_identities(
+    devices: list[str] | None = None,
+) -> list[tuple[str, bool, str]]:
+    """
+    Validate live USB serials and calibration YAMLs for all stepper devices.
+
+    Args:
+        devices: Optional list of stepper device names. Defaults to all five
+            Stretch 4 steppers (arm, lift, omni-0/1/2).
+
+    Returns:
+        List of (device_name, ok, message) tuples, one per stepper.
+    """
+    steppers = devices if devices is not None else [
+        'hello-motor-arm',
+        'hello-motor-lift',
+        'hello-motor-omni-0',
+        'hello-motor-omni-1',
+        'hello-motor-omni-2',
+    ]
+    results: list[tuple[str, bool, str]] = []
+    for dev in steppers:
+        ok, msg = verify_stepper_calibration_identity(dev)
+        results.append((dev, ok, msg))
+    return results
+
+
+def does_stepper_have_encoder_calibration_YAML(device_name: str) -> bool:
+    """
+    Check whether a stepper has a valid calibration YAML matching its live USB serial.
+
+    Args:
+        device_name: Stepper device name (for example, 'hello-motor-arm').
+
+    Returns:
+        True if the live USB serial matches stretch_configuration_params.yaml and a valid
+        16,384-entry calibration YAML exists for that serial, False otherwise.
+    """
+    ok, _ = verify_stepper_calibration_identity(device_name)
+    return ok
 
 def get_device_protocols(device_name):
     #return list like ['p0','p1']

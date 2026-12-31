@@ -32,6 +32,14 @@ parser.add_argument("--esp32", help="Upload ESP32 firmware", action="store_true"
 parser.add_argument("--no_prompts", help="Proceed without prompts", action="store_true")
 parser.add_argument("--verbose", help="Verbose output", action="store_true")
 parser.add_argument("--dummy", help="Simulate flashing without arduino-cli", action="store_true")
+parser.add_argument(
+    "--force-overwrite-encoder-values",
+    help=(
+        "Allow an interactive confirmation prompt (default: No) to overwrite a stepper's "
+        "live flash encoder calibration table if it differs from the fleet YAML"
+    ),
+    action="store_true",
+)
 args = parser.parse_args()
 
 if args.arm or args.lift or args.wheel_0 or args.wheel_1 or args.wheel_2 or args.pimu or args.pixart or args.esp32:
