@@ -212,6 +212,28 @@ class RobotParams:
         robot_params_module.RobotParams = cls
 
     @classmethod
+    def replace_params(cls, user_params: dict, robot_params: dict) -> None:
+        """
+        Replace the loaded parameters in place, keeping the local 'logging' section.
+
+        Devices see the new top-level dicts; a Device's cached `params` sub-dict must be re-read.
+
+        Args:
+            user_params: User parameters.
+            robot_params: Fully merged robot parameters.
+
+        Returns:
+            None.
+        """
+        local_logging = cls._robot_params.get('logging')
+        cls._user_params.clear()
+        cls._user_params.update(user_params)
+        cls._robot_params.clear()
+        cls._robot_params.update(robot_params)
+        if local_logging is not None:
+            cls._robot_params['logging'] = local_logging
+
+    @classmethod
     def add_params(cls, new_params):
         hello_utils.overwrite_dict(cls._robot_params, new_params)
 

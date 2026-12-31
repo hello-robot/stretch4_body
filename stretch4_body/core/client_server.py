@@ -11,6 +11,7 @@ import zmq
 import time
 import functools
 from stretch4_body.utils.file_access_utils import get_file_owner, is_file_owned_by_current_user, acquire_lock_if_available, setup_shared_directory, is_user_in_group
+from stretch4_body.utils.fleet_directory import is_nominal_fleet_directory
 
 SERVER_ZMQ_SOCKET_DIR = "/tmp/stretch_zmq"
 
@@ -26,6 +27,8 @@ ADMIN_FIRMWARE_INFO = b"firmware_info"
 # Admin query answered with the JSON version_info.get_version_info() of the running server.
 # Servers that predate it echo the request back unchanged.
 ADMIN_VERSION_INFO = b"version_info"
+# Admin query answered with JSON {fleet_id, user_params, robot_params}. Older servers echo it back.
+ADMIN_ROBOT_PARAMS = b"robot_params"
 LEASE_TIMEOUT = 1.1 # Writers at >=1hz (0.909hz actually) keep control
 RUNSTOP_TRIGGERED_ACK = b"runstop_triggered" # Admin answer to b"trigger_runstop" when the server triggered the run-stop
 
@@ -367,7 +370,7 @@ class StretchBodyClient:
         """
         fleet_path = os.environ.get('HELLO_FLEET_PATH')
         fleet_id = os.environ.get('HELLO_FLEET_ID')
-        if fleet_path and fleet_id and self._targets_this_machine():
+        if fleet_path and fleet_id and not is_nominal_fleet_directory() and self._targets_this_machine():
             return f"On this robot, in {os.path.join(fleet_path, fleet_id, 'stretch_user_params.yaml')}"
         return "On the remote robot, in ${HELLO_FLEET_PATH}/${HELLO_FLEET_ID}/stretch_user_params.yaml"
 
