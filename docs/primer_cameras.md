@@ -107,6 +107,7 @@ There are a few differences when the frames come from the server:
 * The server always captures JPEG. The functions without `_compressed` in their name still give you decoded BGR images, but those have been through JPEG compression at the configuration's `jpeg_quality`.
 * A camera can only be open with one configuration. A custom `config` or `configs` is passed on to the server, which raises an error while another program is streaming that camera with a different configuration.
 * `enable_pointcloud` isn't available from the server. If you pass it, the camera is opened directly and a warning is logged. This fails while another program is using that camera through the server.
+* The server keeps a camera open for 60 seconds after the last program stops streaming it, so streaming it again soon after doesn't wait for it to reopen. Opening it directly (`is_direct=True` or `enable_pointcloud`) fails during that time. Change the delay with `robot.server.sensor_idle_close_s` in `stretch_user_params.yaml`.
 
 Pass `is_direct=True` to always open the camera yourself.
 
@@ -145,12 +146,6 @@ stretch_rgbd_show --left # Display the left head camera only
 stretch_rgbd_show --right # Display the right head camera only
 
 stretch_rgbd_show --center # Display the center head camera only
-```
-
-If you have ROS2 launch files running for cameras or lidars, you can use the `--use_ros_for_cameras` or `--use_ros_for_lidar` flags to use the ROS2 data instead of direct python-api access to those sensors.
-
-```
-stretch_rgbd_show --left --use_ros_for_cameras --use_ros_for_lidar
 ```
 
 ## Using Emulated RGBD with Python

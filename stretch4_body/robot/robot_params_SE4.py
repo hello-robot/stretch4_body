@@ -1725,6 +1725,9 @@ nominal_params={
             #   '192.168.1.20'   -> listen only on the interface with that IP address
             # Any host that can reach the listening address can command the robot.
             'enable_network_access': None,
+            # Seconds a sensor (camera or lidar) stays open after the last client stops streaming it.
+            # A client that asks for it again within this time gets frames without waiting for it to reopen.
+            'sensor_idle_close_s': 60.0,
         },
     },
     'robot_sentry':{

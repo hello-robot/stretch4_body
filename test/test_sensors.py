@@ -27,10 +27,9 @@ from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
 from stretch4_body.subsystem.sensors.hub import SensorHub
 from stretch4_body.subsystem.sensors.joint_states import extract_joint_states
 from stretch4_body.subsystem.sensors.frames import SyncedImageFrame
-from stretch4_body.subsystem.sensors.payloads import ImageDecoder, ImageOptions, PayloadBuilder, decode_payload
+from stretch4_body.subsystem.sensors.payloads import ImageDecoder, ImageOptions
 from stretch4_body.subsystem.sensors.sensor_server import SensorServer, SensorServerProcess
 from stretch4_body.subsystem.sensors.sources import LidarPoints, SensorSource
-from stretch4_body.subsystem.sensors.streams import SensorStreams, StreamSpec
 from stretch4_body.subsystem.sensors.sync import LidarClock, Sample, select_synced, system_clock_offset, to_monotonic
 from stretch4_body.subsystem.sensors.wire import pack, unpack
 
@@ -107,13 +106,13 @@ def sources(status_publisher):
         "gripper": FakeSource("gripper", ["gripper_left", "gripper_right", "gripper_depth", "gripper_imu"]),
         "lidar_left": FakeSource("left lidar", ["lidar_left"], rate_hz=25.0),
         "lidar_right": FakeSource("right lidar", ["lidar_right"], rate_hz=25.0),
-        "ros": FakeSource("ros", []),
     }
 
 
 @pytest.fixture
 def start_server(monkeypatch, tmp_path, sources):
-    """Starts a sensor server on sockets of its own. Pass `host` to also listen on TCP."""
+    """Starts a sensor server on sockets of its own. Pass `host` to also listen on TCP, and `idle_close_s` to
+    close devices sooner than the default."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -121,8 +120,8 @@ def start_server(monkeypatch, tmp_path, sources):
     monkeypatch.setattr("stretch4_body.core.client_server.TCP_PORT_SENSORS", port)
     started = []
 
-    def start(host=None):
-        server = SensorServer(host=host, hub=SensorHub(sources))
+    def start(host=None, idle_close_s=hub_module.IDLE_CLOSE_S):
+        server = SensorServer(host=host, hub=SensorHub(sources, idle_close_s=idle_close_s))
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         started.append((server, thread))
@@ -244,16 +243,30 @@ def test_a_new_stream_does_not_get_an_old_frame(client):
     assert len(set(numbers)) == 5
 
 
-def test_device_closes_once_unused(client, sources, monkeypatch):
-    monkeypatch.setattr(hub_module, "IDLE_CLOSE_S", 0.1)
-    stream = client.camera_left()
-    next(stream)
-    time.sleep(0.3)
-    assert sources["head"].running  # Still requested, even though nothing is reading it.
-    stream.close()
-    assert list(stream) == []
-    time.sleep(0.3)
-    assert not sources["head"].running
+def test_device_closes_once_unused(start_server, sources):
+    start_server(idle_close_s=0.1)
+    with SensorClient() as client:
+        stream = client.camera_left()
+        next(stream)
+        time.sleep(0.3)
+        assert sources["head"].running  # Still requested, even though nothing is reading it.
+        stream.close()
+        assert list(stream) == []
+        time.sleep(0.3)
+        assert not sources["head"].running
+
+
+def test_device_stays_open_for_a_while_after_its_last_stream(start_server, sources):
+    start_server(idle_close_s=1.0)
+    with SensorClient() as client:
+        stream = client.camera_left()
+        next(stream)
+        stream.close()
+        time.sleep(0.4)
+        assert sources["head"].running
+        opened = len(sources["head"].opened_with)
+        next(client.camera_left())
+        assert len(sources["head"].opened_with) == opened  # Reused rather than reopened.
 
 
 def test_garbage_collected_stream_is_released(client):
@@ -286,14 +299,6 @@ def test_missing_joint_states_are_reported(start_server, monkeypatch, tmp_path):
     start_server()
     with SensorClient() as client, pytest.raises(SensorTimeoutError, match="Stretch Body Server"):
         next(client.camera_left(timeout=0.2))
-
-
-def test_one_device_cannot_be_read_both_ways(client):
-    next(client.camera_left(), None)
-    keep = client.camera_right()
-    next(keep)
-    with pytest.raises(SensorError, match="use_ros"):
-        next(client.camera_left(use_ros=True, sync=False))
 
 
 def test_stop_ends_streams_and_allows_new_ones(client):
@@ -348,14 +353,6 @@ def test_new_imu_stream_has_no_history(client):
     next(client.imu_gripper())
     time.sleep(1.2)  # Longer than sets are fetched ahead for.
     assert len(next(client.imu_gripper()).data.history.timestamps) == 1
-
-
-def test_imu_over_ros_has_gravity_removed_again():
-    reading = SimpleNamespace(linear_acceleration=np.array([1.0, -9.80665, 0.0]), angular_velocity=np.zeros(3),
-                              orientation=LEVEL_OPTICAL_ORIENTATION)
-    spec = StreamSpec(SensorStreams.imu_gripper, use_ros=True)
-    payload = PayloadBuilder().build(spec, {"ros:gripper_imu": None}, 0.0, {}, {"ros:gripper_imu": [Sample(1.0, reading)]})
-    assert decode_payload(True, payload, {}).linear_acceleration == pytest.approx([0.0, -1.0, 0.0], abs=1e-6)
 
 
 # ---------------------------------------------------------------- cameras
@@ -414,8 +411,6 @@ def test_configuration_must_fit_the_stream(client):
         client.camera_left(config=RGBCameras.head_right.config)
     with pytest.raises(ValueError, match="is for head_right"):
         client.camera_left_right(configs={RGBCameras.head_left: RGBCameras.head_right.config})
-    with pytest.raises(ValueError, match="use_ros"):
-        client.camera_left(config=RGBCameras.head_left.config, use_ros=True)
 
 
 def _image_payload(camera="head_left", shape=(100, 200), is_compressed=True):
@@ -514,8 +509,8 @@ def test_network_access_is_off_by_default(start_server, monkeypatch):
         next(client.camera_left())
 
 
-def test_sensors_close_when_the_client_leaves(client, sources, monkeypatch):
-    monkeypatch.setattr(hub_module, "IDLE_CLOSE_S", 0.1)
+def test_sensors_close_when_the_client_leaves(start_server, sources):
+    start_server(idle_close_s=0.1)
     with SensorClient() as other:
         next(other.camera_left())
         assert sources["head"].running

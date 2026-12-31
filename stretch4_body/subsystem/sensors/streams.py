@@ -9,9 +9,6 @@ CAMERA_CHANNELS = ("head_left", "head_right", "head_center", "gripper_left", "gr
 """The channels that are a camera of their own, which can be opened with an `RGBCameraConfig`. They are named
 after the uncompressed `RGBCameras` member of that camera."""
 
-ROS_PREFIX = "ros:"
-"""Channels read over ROS 2 are kept apart from the same channels read directly."""
-
 
 class SensorStreams(Enum):
     """Every stream `SensorClient` offers. Its methods are named after these."""
@@ -86,8 +83,7 @@ LIDAR_STREAMS = (SensorStreams.lidar_left, SensorStreams.lidar_right, SensorStre
 
 def device_of(channel: str) -> str:
     """The physical device behind a channel: "head", "gripper", "lidar_left" or "lidar_right"."""
-    name = channel.removeprefix(ROS_PREFIX)
-    return name if name.startswith("lidar_") else name.split("_")[0]
+    return channel if channel.startswith("lidar_") else channel.split("_")[0]
 
 
 @dataclass(frozen=True)
@@ -95,7 +91,6 @@ class StreamSpec:
     """One requested stream, as the hub that serves it needs to know it."""
 
     stream: SensorStreams
-    use_ros: bool = False
     lidars: tuple[str, ...] = ()
     configs: tuple[tuple[str, str], ...] = ()
     """The cameras opened with a configuration of their own, as (channel, `RGBCameraConfig.to_dict()` in JSON)
@@ -110,9 +105,6 @@ class StreamSpec:
             raise ValueError("The head RGB-D streams need at least one lidar, and no other stream takes any. "
                              f"Got {self.name} with lidars={self.lidars!r}.")
         for channel, config in self.configs:
-            if self.use_ros:
-                raise ValueError("A camera configuration cannot be used with use_ros=True, since the ROS 2 camera "
-                                 "node opens the camera with its own.")
             if channel not in self.camera_channels:
                 raise ValueError(f"A configuration for {channel} cannot be used with {self.name}, which streams "
                                  f"{' and '.join(self.camera_channels) or 'no camera that takes one'}.")
@@ -127,12 +119,11 @@ class StreamSpec:
 
     @property
     def channels(self) -> tuple[str, ...]:
-        names = self.stream.channels + tuple(f"lidar_{lidar}" for lidar in self.lidars)
-        return tuple(ROS_PREFIX + name for name in names) if self.use_ros else names
+        return self.stream.channels + tuple(f"lidar_{lidar}" for lidar in self.lidars)
 
     @property
     def camera_channels(self) -> tuple[str, ...]:
-        """The channels of this stream that a configuration applies to. None over ROS 2."""
+        """The channels of this stream that a configuration applies to."""
         return tuple(channel for channel in self.channels if channel in CAMERA_CHANNELS)
 
     def config_of(self, channel: str) -> str | None:
@@ -141,10 +132,10 @@ class StreamSpec:
 
     @property
     def key(self) -> str:
-        return f"{self.name}|{'ros' if self.use_ros else 'direct'}|{','.join(self.lidars)}"
+        return f"{self.name}|{','.join(self.lidars)}"
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "use_ros": self.use_ros, "lidars": list(self.lidars),
+        return {"name": self.name, "lidars": list(self.lidars),
                 "configs": [list(pair) for pair in self.configs]}
 
     @classmethod
@@ -152,5 +143,5 @@ class StreamSpec:
         name = str(data["name"])
         if name not in SensorStreams.__members__:
             raise ValueError(f"Unknown sensor stream {name!r}. Is stretch4_body up to date on both computers?")
-        return cls(stream=SensorStreams[name], use_ros=bool(data["use_ros"]), lidars=tuple(data["lidars"]),
+        return cls(stream=SensorStreams[name], lidars=tuple(data["lidars"]),
                    configs=tuple((str(channel), str(config)) for channel, config in data.get("configs", [])))

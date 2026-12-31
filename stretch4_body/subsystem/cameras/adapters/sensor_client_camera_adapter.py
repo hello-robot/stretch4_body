@@ -58,7 +58,7 @@ def _to_image_frame(payload: dict, _decoded: dict) -> ImageFrame:
 
 def _open_stream(client: SensorClient, camera_type: RGBCameras, sync: bool, config: RGBCameraConfig | None) -> SensorStream[ImageFrame]:
     configs = {camera_type.base: config} if config is not None else None
-    return client._stream(SENSOR_STREAMS[camera_type.base], use_ros=False, sync=sync, timeout=10.0, configs=configs,
+    return client._stream(SENSOR_STREAMS[camera_type.base], sync=sync, timeout=10.0, configs=configs,
                           decoder=_to_image_frame)
 
 
@@ -106,7 +106,7 @@ class SensorClientSyncedCamera(SyncedCamera):
                         for camera in self.camera_types]
         if self.is_gripper:
             self.streams.append(self.client._stream(
-                SensorStreams.camera_gripper_depth, use_ros=False, sync=True, timeout=10.0,
+                SensorStreams.camera_gripper_depth, sync=True, timeout=10.0,
                 decoder=lambda payload, _: np.array(payload["depth"])))
 
         # Not synced, so that the center camera does not slow the left and right ones down to its own rate.
@@ -118,7 +118,7 @@ class SensorClientSyncedCamera(SyncedCamera):
 
         if on_imu is not None:
             imu_stream = self.client._stream(
-                SensorStreams.imu_gripper, use_ros=False, sync=False, timeout=10.0, decoder=lambda payload, _: payload)
+                SensorStreams.imu_gripper, sync=False, timeout=10.0, decoder=lambda payload, _: payload)
             threading.Thread(target=_forward_imu, args=(imu_stream, on_imu), name="SensorClientImu", daemon=True).start()
 
         self.decoders = ThreadPoolExecutor(max_workers=3, thread_name_prefix="DecodeImage")

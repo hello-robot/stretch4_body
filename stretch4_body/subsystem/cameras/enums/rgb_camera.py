@@ -303,7 +303,7 @@ class RGBCameras(Enum):
             camera_type=self, is_flip_width_and_height=False
         )
 
-    def start_camera_stream(self, is_rotate:bool, use_ros_for_cameras:bool=False):
+    def start_camera_stream(self, is_rotate:bool):
         from stretch4_body.subsystem.cameras import (
     stream_left_camera,
     stream_right_camera,
@@ -334,10 +334,7 @@ class RGBCameras(Enum):
         else:
             raise ValueError(f"Unknown camera type: {self}")
 
-        return gen_fn(
-            is_rotate=is_rotate,
-            use_ros_for_cameras=use_ros_for_cameras
-        )
+        return gen_fn(is_rotate=is_rotate)
 
 
 if __name__ == "__main__":

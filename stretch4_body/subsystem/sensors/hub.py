@@ -21,10 +21,9 @@ from stretch4_body.subsystem.sensors.sources import (
     GripperCameraSource,
     HeadCameraSource,
     LidarSource,
-    RosSource,
     SensorSource,
 )
-from stretch4_body.subsystem.sensors.streams import ROS_PREFIX, StreamSpec, device_of
+from stretch4_body.subsystem.sensors.streams import StreamSpec, device_of
 from stretch4_body.subsystem.sensors.sync import (
     MAX_SYNC_SKEW_S,
     Sample,
@@ -37,13 +36,13 @@ logger = logging.getLogger(__name__)
 FRAME_HISTORY_S = 1.0
 IMU_HISTORY_S = 10.0
 """IMU readings are tiny, and clients get all of them since their previous frame, so more are kept."""
-IDLE_CLOSE_S = 5.0
-"""How long a device stays open after the last stream using it closes."""
+IDLE_CLOSE_S = 60.0
+"""How long a device stays open after the last stream using it closes, unless the hub is given another value.
+The Stretch Body Server uses `robot.server.sensor_idle_close_s` from the robot parameters."""
 MAX_JOINT_SKEW_S = 0.05
 """The Stretch Body Server publishes joint states every 0.01 s."""
 FIRST_FRAME_TIMEOUT_S = 30.0
-"""A device that was just opened gets at least this long to deliver. The ROS 2 camera nodes advertise
-their topics well before the camera has booted."""
+"""A device that was just opened gets at least this long to deliver. A camera can take a while to boot."""
 
 
 @dataclass
@@ -99,17 +98,14 @@ def _default_sources() -> dict[str, SensorSource]:
         "gripper": GripperCameraSource(),
         "lidar_left": LidarSource("left"),
         "lidar_right": LidarSource("right"),
-        "ros": RosSource(),
     }
 
 
-def _source_name(channel: str) -> str:
-    return "ros" if channel.startswith(ROS_PREFIX) else device_of(channel)
-
-
 class SensorHub:
-    def __init__(self, sources: dict[str, SensorSource] | None = None):
+    def __init__(self, sources: dict[str, SensorSource] | None = None, idle_close_s: float = IDLE_CLOSE_S):
+        """`idle_close_s` is how long a device stays open after the last stream using it closes."""
         self._sources = sources if sources is not None else _default_sources()
+        self._idle_close_s = idle_close_s
         self._open_lock = threading.Lock()
         """Held while opening or closing devices."""
         self._updated = threading.Condition()
@@ -206,7 +202,7 @@ class SensorHub:
         by_source = defaultdict(set)
         for spec in specs:
             for channel in spec.channels:
-                by_source[_source_name(channel)].add(channel)
+                by_source[device_of(channel)].add(channel)
         requested = self._configs_of(specs)
 
         with self._open_lock:
@@ -216,15 +212,12 @@ class SensorHub:
             wanted_configs = self._wanted_configs()
             for name, needed in by_source.items():
                 source = self._sources[name]
-                configs = {channel: config for channel, config in requested.items() if _source_name(channel) == name}
+                configs = {channel: config for channel, config in requested.items() if device_of(channel) == name}
                 reconfigured = self._check_configs(source, configs, wanted_configs)
                 if source.running and needed <= source.channels and not reconfigured:
                     continue
-                self._check_not_open_both_ways(needed)
                 # Open with everything that is wanted, not just what is being read at this moment.
-                wanted = frozenset(needed | {c for c in self._wanted_channels() if _source_name(c) == name})
-                if source.running and source.extend(wanted):
-                    continue
+                wanted = frozenset(needed | {c for c in self._wanted_channels() if device_of(c) == name})
                 if reconfigured:
                     logger.info(f"Reopening the {source.description} with a new configuration for {', '.join(sorted(reconfigured))}.")
                 elif source.running:
@@ -282,28 +275,14 @@ class SensorHub:
     def _wanted_configs(self) -> set[tuple[str, str]]:
         return {pair for lease in self._live_leases() for pair in lease.configs}
 
-    def _check_not_open_both_ways(self, needed: set[str]):
-        """A device cannot be read directly while a ROS 2 node has it, or the other way around."""
-        for channel in needed:
-            over_ros = channel.startswith(ROS_PREFIX)
-            other = self._sources[device_of(channel) if over_ros else "ros"]
-            if not other.running or all(device_of(c) != device_of(channel) for c in other.channels):
-                continue
-            if any(device_of(c) == device_of(channel) and c.startswith(ROS_PREFIX) != over_ros
-                   for c in self._wanted_channels()):
-                raise SensorError(
-                    f"The {device_of(channel).replace('_', ' ')} sensor is already being streamed with "
-                    f"use_ros={not over_ros}. Use the same use_ros for every stream of one device.")
-            other.close()  # It is only still open because it was used moments ago.
-
     def _is_idle(self, name: str) -> bool:
         """Whether a source has gone unused for long enough to close."""
-        wanted = any(_source_name(channel) == name for channel in self._wanted_channels())
+        wanted = any(device_of(channel) == name for channel in self._wanted_channels())
         with self._updated:
             now = time.monotonic()
             if wanted:
                 self._last_needed[name] = now
-            return now - self._last_needed.get(name, now) > IDLE_CLOSE_S
+            return now - self._last_needed.get(name, now) > self._idle_close_s
 
     # ----------------------------------------------------------------- frames
 
@@ -336,7 +315,7 @@ class SensorHub:
 
     def _wait_for_selection(self, channels, after, timeout_s) -> tuple[float, dict[str, Sample], Sample] | None:
         """The next synced samples and their joint states. None if a device closed, so it has to be reopened."""
-        sources = [self._sources[name] for name in {_source_name(channel) for channel in channels}]
+        sources = [self._sources[name] for name in {device_of(channel) for channel in channels}]
         started = time.monotonic()
         with self._updated:
             while True:
@@ -360,7 +339,7 @@ class SensorHub:
                 for source in sources:
                     deadline = max(deadline, source.opened_at + timeout_s)
                     if not all(self._history[c] and self._history[c][-1].timestamp > source.opened_at
-                               for c in channels if self._sources[_source_name(c)] is source):
+                               for c in channels if self._sources[device_of(c)] is source):
                         deadline = max(deadline, source.opened_at + FIRST_FRAME_TIMEOUT_S)
                 if now >= deadline:
                     raise SensorTimeoutError(self._explain_timeout(channels, after))

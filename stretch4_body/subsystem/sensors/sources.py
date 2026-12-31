@@ -8,7 +8,6 @@ import logging
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -16,7 +15,6 @@ from typing import Any
 import numpy as np
 
 from stretch4_body.subsystem.sensors.errors import SensorError
-from stretch4_body.subsystem.sensors.streams import ROS_PREFIX
 from stretch4_body.subsystem.sensors.sync import LidarClock, to_monotonic
 
 logger = logging.getLogger(__name__)
@@ -68,10 +66,6 @@ class SensorSource(ABC):
     @property
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive() and self.error is None
-
-    def extend(self, channels: frozenset[str]) -> bool:
-        """Adds channels while open, if the device can. Returns False if it has to be reopened instead."""
-        return False
 
     def open(self, channels: frozenset[str], configs: dict[str, str], on_batch: Callable[[Batch], None],
              is_idle: Callable[[], bool]):
@@ -249,77 +243,3 @@ class LidarSource(SensorSource):
         stream, self._stream = self._stream, None
         if stream is not None:
             stream.close()
-
-
-class RosSource(SensorSource):
-    """Every sensor, read from the ROS 2 topics of the nodes in `stretch_core`.
-
-    `stretch_python_bridge` checks whether each topic is running and launches its node if not. Nodes it
-    launched are stopped again when this source closes. Nodes that were already running are left alone.
-    """
-
-    description = "ROS 2 sensor topics"
-
-    def __init__(self):
-        super().__init__()
-        self._manager = None
-        self._channel_of: dict[str, str] = {}
-
-    def _open_device(self, channels, configs):
-        try:
-            import stretch_python_bridge as bridge
-        except ImportError as error:
-            raise SensorError("the Stretch Body Server was started without the stretch4_ros2 workspace. Build it with "
-                              "`colcon build`, run `source ~/ament_ws/install/setup.bash`, and then run "
-                              f"`stretch_body_server --restart` in the same terminal ({error}).") from error
-
-        streams = {
-            "head_left": bridge.stream_camera_left_compressed,
-            "head_right": bridge.stream_camera_right_compressed,
-            "head_center": bridge.stream_camera_center_compressed,
-            "gripper_left": bridge.stream_gripper_left_compressed,
-            "gripper_right": bridge.stream_gripper_right_compressed,
-            "gripper_depth": bridge.stream_gripper_stereo_compressed,
-            "gripper_imu": bridge.stream_gripper_imu,
-            "lidar_left": bridge.stream_lidar_points_left,
-            "lidar_right": bridge.stream_lidar_points_right,
-        }
-        if self._manager is None:
-            import rclpy
-            from rclpy.signals import SignalHandlerOptions
-            if not rclpy.ok():
-                # Otherwise it shuts ROS down on SIGTERM, before this process gets to close its sensors.
-                rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-            self._manager = bridge.StreamManager()
-            self._channel_of = {}
-        channel_of = dict(self._channel_of)
-        for channel in sorted(channels - set(channel_of.values())):
-            stream = streams[channel.removeprefix(ROS_PREFIX)](stream_manager=self._manager)
-            channel_of[self._manager.generator_to_topic[stream]] = channel
-        self._manager.ensure_topics_running()
-        self._channel_of = channel_of  # Replaced rather than updated, since _read() may be iterating over it.
-        return frozenset(channel_of.values())
-
-    def extend(self, channels):
-        self.channels = self._open_device(channels, {})
-        return True
-
-    def _read(self):
-        clocks = defaultdict(LidarClock)
-        for message in self._manager.messages(timeout=0.2):
-            self._manager.check_launched_nodes()
-            topic, frame = message or (None, None)
-            channel = self._channel_of.get(topic)
-            if channel is None:
-                yield None
-            elif channel.startswith(f"{ROS_PREFIX}lidar_"):
-                midpoint = clocks[channel].sweep_midpoint(
-                    frame.timestamp, frame.timestamp + LIDAR_SWEEP_S, time.time())
-                yield [(channel, midpoint, LidarPoints(frame.points, np.ravel(frame.intensity)))]
-            else:
-                yield [(channel, to_monotonic(frame.timestamp), frame)]
-
-    def _close_device(self):
-        manager, self._manager = self._manager, None
-        if manager is not None:
-            manager.close()

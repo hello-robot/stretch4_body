@@ -72,7 +72,7 @@ with RobotClient() as robot:
         print(left.data.image.shape, lidars.data.left.points.shape, left.joint_states['lift']['pos'])
 ```
 
-See [Streaming Synced Sensors](https://docs.hello-robot.com/stretch4_docs/working-with-stretch/sensor_basics/streaming-synced-sensors) for every stream, and for using them over ROS 2 or from another computer.
+See [Streaming Synced Sensors](https://docs.hello-robot.com/stretch4_docs/working-with-stretch/sensor_basics/streaming-synced-sensors) for every stream, and for using them from another computer.
 
 ## 3. The User Control Loop Design Pattern
 

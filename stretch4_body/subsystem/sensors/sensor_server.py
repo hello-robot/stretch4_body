@@ -17,7 +17,7 @@ import zmq
 
 from stretch4_body.core import client_server
 from stretch4_body.subsystem.sensors.errors import SensorTimeoutError
-from stretch4_body.subsystem.sensors.hub import SensorHub
+from stretch4_body.subsystem.sensors.hub import IDLE_CLOSE_S, SensorHub
 from stretch4_body.subsystem.sensors.payloads import compress_for_network
 from stretch4_body.subsystem.sensors.server_connection import LEASE_TTL_S, PROTOCOL_VERSION
 from stretch4_body.subsystem.sensors.streams import StreamSpec
@@ -40,8 +40,9 @@ class SensorServer:
     listen on, as in `robot.server.enable_network_access`.
     """
 
-    def __init__(self, host: str | None = None, hub: SensorHub | None = None):
-        self._hub = hub if hub is not None else SensorHub()
+    def __init__(self, host: str | None = None, hub: SensorHub | None = None, idle_close_s: float = IDLE_CLOSE_S):
+        """`idle_close_s` is how long a sensor stays open after its last stream closes. Ignored when `hub` is given."""
+        self._hub = hub if hub is not None else SensorHub(idle_close_s=idle_close_s)
         self._stop = threading.Event()
         self._workers = ThreadPoolExecutor(max_workers=16, thread_name_prefix="SensorRequest")
         self._in_flight: dict[tuple[bytes, int], None] = {}
@@ -211,10 +212,12 @@ def main():
 
     parent_pid = os.getppid()
     os.nice(NICENESS)
-    logging.config.dictConfig(RobotParams.get_params()[1]["logging"])
+    robot_params = RobotParams.get_params()[1]
+    logging.config.dictConfig(robot_params["logging"])
     logging.getLogger().setLevel(args.log_level)
 
-    server = SensorServer(host=args.host)
+    idle_close_s = float(robot_params["robot"]["server"].get("sensor_idle_close_s", IDLE_CLOSE_S))
+    server = SensorServer(host=args.host, idle_close_s=idle_close_s)
     signal.signal(signal.SIGTERM, lambda *_: server.stop())
     # On Ctrl+C, the body server decides when this stops. Not SIG_IGN, which ROS 2 nodes launched from here would inherit.
     signal.signal(signal.SIGINT, lambda *_: None)

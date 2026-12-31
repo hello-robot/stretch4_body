@@ -24,7 +24,7 @@ from stretch4_body.subsystem.sensors.frames import (
     SyncedImageFrame,
     SyncedLidarFrame,
 )
-from stretch4_body.subsystem.sensors.streams import ROS_PREFIX, SensorStreams, StreamSpec
+from stretch4_body.subsystem.sensors.streams import SensorStreams, StreamSpec
 from stretch4_body.subsystem.sensors.sync import Sample
 
 if TYPE_CHECKING:
@@ -71,7 +71,7 @@ class PayloadBuilder:
             return {
                 "kind": "gripper_rgbd",
                 "image": self._image(camera, by_name[camera], clock_offset, spec),
-                "depth": self._depth(by_name["gripper_depth"]),
+                "depth": by_name["gripper_depth"].data.image,
                 **self._gripper_model(camera),
             }
         if spec.stream.is_lidar:
@@ -84,25 +84,18 @@ class PayloadBuilder:
             return {
                 "kind": "imu",
                 "timestamps": np.array([reading.timestamp + clock_offset for reading in readings]),
-                "linear_acceleration": np.array([self._linear_acceleration(spec, reading.data) for reading in readings]),
+                "linear_acceleration": np.array([reading.data.linear_acceleration for reading in readings]),
                 "angular_velocity": np.array([reading.data.angular_velocity for reading in readings]),
                 "orientation": np.array([reading.data.orientation for reading in readings]),
             }
         if spec.stream is SensorStreams.camera_gripper_depth:
             sample = by_name["gripper_depth"]
             return {"kind": "depth", "camera": "gripper_depth", "timestamp": sample.timestamp + clock_offset,
-                    "frame_number": sample.data.frame_number, "depth": self._depth(sample)}
+                    "frame_number": sample.data.frame_number, "depth": sample.data.image}
         images = [self._image(camera, sample, clock_offset, spec) for camera, sample in by_name.items()]
         if len(images) == 1:
             return {"kind": "image", "image": images[0]}
         return {"kind": "images", "images": images}
-
-    @staticmethod
-    def _linear_acceleration(spec: StreamSpec, reading) -> np.ndarray:
-        if not spec.use_ros:
-            return reading.linear_acceleration
-        # ROS messages include gravity (REP 145). The camera node adds it using this same orientation.
-        return reading.linear_acceleration - _gravity(reading.orientation)
 
     @staticmethod
     def _image(camera: str, sample: Sample, clock_offset: float, spec: StreamSpec) -> dict:
@@ -114,13 +107,6 @@ class PayloadBuilder:
         return {"camera": camera, "timestamp": sample.timestamp + clock_offset,
                 "frame_number": sample.data.frame_number, "pixels": sample.data.image,
                 "is_compressed": sample.data.is_compressed(), "rotate_k": rotate_k}
-
-    @staticmethod
-    def _depth(sample: Sample) -> np.ndarray:
-        if sample.data.is_compressed():  # Over ROS 2, depth arrives as a PNG.
-            from stretch_python_bridge import decode_compressed_depth
-            return decode_compressed_depth(sample.data.image)
-        return sample.data.image
 
     def _get_transform(self, frame_from: str, frame_to: str) -> np.ndarray:
         from stretch4_urdf import get_transform, get_urdf_from_robot_params
@@ -192,7 +178,7 @@ class PayloadBuilder:
 
 
 def _by_name(spec: StreamSpec, samples: dict[str, Sample]) -> dict[str, Sample]:
-    return {channel.removeprefix(ROS_PREFIX): samples[channel] for channel in spec.channels}
+    return {channel: samples[channel] for channel in spec.channels}
 
 
 def compress_for_network(payload: dict) -> dict:
