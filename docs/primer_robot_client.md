@@ -230,11 +230,70 @@ stretch_body_server --restart
 The server log confirms the setting with a line like `Stretch Body Server network access is ENABLED on ALL interfaces (TCP ports 23114-23116)`. Remote clients connect over TCP ports **23114**, **23115**, and **23116**, so these must not be blocked by a firewall between the two machines.
 
 > [!WARNING]
-> The server does not authenticate clients. Once network access is enabled, any machine that can reach the robot on these ports can command it. Only enable network access on networks you trust, and prefer setting `enable_network_access` to a specific IP address so the robot only listens on the network you intend to use.
+> Network access without authentication is not secure. The server exchanges pickled Python objects, so any machine that can reach these ports can command the robot **and run arbitrary code on it**, and the traffic is unencrypted. The server log prints a `NOT SECURE` warning at startup in this case. Turn on authentication as described below. If you can't, only enable network access on networks you trust, and set `enable_network_access` to a specific IP address so the robot listens only on the network you intend to use.
+
+### Securing Network Access with Authentication
+
+With `enable_network_auth: True`, the network ports use [CurveZMQ](http://curvezmq.org/) public-key authentication and encryption, which works much like SSH keys:
+
+* The robot has a **server key**. Each remote machine pins the robot's public server key, so it only ever talks to that robot, and all traffic is encrypted.
+* Each remote machine has a **client key**. The robot only accepts clients whose public key you have authorized on it.
+
+Secret keys never leave the machine that created them, and only public keys are copied between machines. Keys are stored in `~/.config/stretch4_body/server_auth/`, with secret keys readable only by their owner, as SSH keys are. The server and client refuse to use a secret key file that other users can read. Clients on the robot itself connect locally and need no keys.
+
+Manage keys with `stretch_body_server_auth`:
+
+**1. On the robot**, create its server key:
+
+```bash
+stretch_body_server_auth server-init
+```
+
+**2. On the robot**, add both settings to `$HELLO_FLEET_PATH/$HELLO_FLEET_ID/stretch_user_params.yaml`:
+
+```yaml
+robot:
+  server:
+    enable_network_access: '*'   # or one of the robot's IP addresses
+    enable_network_auth: True
+```
+
+**3. On each remote machine**, create a client key. The command prints the public key and the exact `authorize` command to run on the robot:
+
+```bash
+stretch_body_server_auth client-init
+```
+
+**4. On each remote machine**, pin the robot's server key. Copy it over a channel you trust, such as SSH, rather than a chat message or email:
+
+```bash
+ssh <user>@<robot_ip> stretch_body_server_auth server-key        # prints the robot's key
+stretch_body_server_auth trust <robot_ip> '<robot_server_key>'
+```
+
+**5. On the robot**, authorize each remote machine, then restart the server:
+
+```bash
+stretch_body_server_auth authorize <machine_name> '<client_public_key>'
+stretch_body_server --restart
+```
+
+Keep keys in single quotes. They contain characters such as `$`, `#` and `&` that the shell would otherwise interpret. The commands the tool prints are already quoted.
+
+The server log should now say `network access is ENABLED ... with authentication`. No code changes are needed: `RobotClient(ip_address='<robot_ip>')` finds the pinned key for that address and authenticates automatically. The address must match the one you passed to `trust` exactly. Once a robot's key is pinned, the client always authenticates to it and never falls back to an unauthenticated connection.
+
+| Command | Where | Purpose |
+| :--- | :--- | :--- |
+| `stretch_body_server_auth list` | either | Show this machine's keys, authorized clients and pinned robots |
+| `stretch_body_server_auth revoke <machine_name>` | robot | Remove a client (restart the server to apply) |
+| `stretch_body_server_auth untrust <robot_ip>` | remote | Forget a robot's pinned key |
+| `stretch_body_server_auth server-init --force` | robot | Replace the robot's key. Every client must re-pin it with `trust --force` |
+
+If `trust` reports that a *different* key is already pinned for a robot, find out why before using `--force`. It means either the robot's key was regenerated or another machine is answering at that address.
 
 ### Connecting from a Remote Machine
 
-Once network access is enabled on the robot, instantiate the `RobotClient` with the robot's IP address:
+Once network access is enabled on the robot (and, if authentication is on, this machine's keys are set up), instantiate the `RobotClient` with the robot's IP address:
 
 ```python
 # Connect to a Stretch robot over the local network
@@ -368,6 +427,7 @@ Check the following on the robot you are connecting to:
 2. **Network access is enabled.** Set `enable_network_access` in the robot's `stretch_user_params.yaml`, then run `stretch_body_server --restart`. See [Enabling Network Access on the Robot](#enabling-network-access-on-the-robot).
 3. **The IP address is correct and reachable.** Run `hostname -I` on the robot to list its addresses, then `ping <robot_ip>` from your machine. If network access is enabled on a specific IP address, connect to that exact address.
 4. **The ports are open.** TCP ports 23114-23116 must not be blocked by a firewall between the two machines.
+5. **Authentication is set up, if the robot requires it.** If the robot refused the connection, the error says why and how to fix it instead of the message above. The possible reasons are: this machine's key isn't authorized, no robot key is pinned for that address, the pinned key doesn't match the robot's, or authentication is on for only one of the two machines. The same text is available in code as `robot.client.connection_error`, and the robot's log (`stretch_body_server --logs`) records each refusal too. With `enable_network_auth: True`, the client must have a client key authorized on the robot and the robot's key pinned under the same address passed as `ip_address`. Run `stretch_body_server_auth list` on both machines and compare the keys, and restart the robot's server after authorizing a new client. See [Securing Network Access with Authentication](#securing-network-access-with-authentication).
 
 If the server fails to start after you enable network access, check its log. The value must be `null`, `'*'`, or an IP address assigned to the robot. This can also happen when `enable_network_access` is set to an IP address the robot no longer has, for example after its Wi-Fi address changed. Update it to the robot's current address, or to `'*'` to listen on all interfaces, then run `stretch_body_server --restart`.
 

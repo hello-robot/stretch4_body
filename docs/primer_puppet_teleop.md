@@ -69,7 +69,7 @@ robot:
 Setting the Puppet's own IP address limits the server to the network the Controller uses. `'*'` listens on all of the Puppet's networks. Keep the quotes: a bare `*` is not valid YAML. The Controller connects to its own server locally, so it doesn't need this setting. To turn network access off again later, remove the line (or set it to `null`) on the Puppet and restart its server.
 
 > [!WARNING]
-> The server does not authenticate clients. With network access enabled, any machine that can reach the Puppet on TCP ports 23114-23116 can command it. Only enable it on a network you trust.
+> Without authentication, any machine that can reach the Puppet on TCP ports 23114-23116 can command it and run code on it. Turn on authentication: set `enable_network_auth: True` on the Puppet, and treat the **Controller** as the remote machine whose client key the Puppet authorizes. Pin the Puppet's key on the Controller under the same IP address you pass to `--puppet_ip`. See [Securing Network Access with Authentication](primer_robot_client.md#securing-network-access-with-authentication).
 
 See [Enabling Network Access on the Robot](primer_robot_client.md#enabling-network-access-on-the-robot) for details.
 
