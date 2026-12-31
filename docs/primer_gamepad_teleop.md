@@ -26,6 +26,8 @@ The first is Joint Control, which allows you to control each joint individually.
 
 The second is Flying Gripper Control, which allows you to use the `Right Stick` to move the wrist, and move towards where the gripper is pointing using the `Left Stick`. This mode is useful for manipulation and grasping objects.
 
+> Note: In Flying Gripper Control, the base helps to turn the gripper left or right when the wrist gets close to its limit. It drives in an arc around the wrist, so keep the space around the base clear.
+
 {% tabs %}
 {% tab title="Joint Control Mode" %}
 <figure><img src="../.gitbook/assets/image.png" alt=""><figcaption></figcaption></figure>

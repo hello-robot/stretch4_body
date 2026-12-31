@@ -12,6 +12,7 @@ import stretch4_body.core.gamepad_controller as gc
 from stretch4_body.core import gamepad_joints
 from stretch4_body.core.device import Device
 from stretch4_body.core.feetech.feetech_SM_hello import FeetechCommError
+from stretch4_body.core.flying_gripper import FlyingGripper, FlyingGripperCommands
 from stretch4_body.core.gamepad_control_mappings import ControlMapping
 from stretch4_body.core.gamepad_enums import *
 from stretch4_body.core.hello_utils import *
@@ -24,7 +25,6 @@ from stretch4_body.utils.file_access_utils import (
     setup_shared_directory,
 )
 from stretch4_body.utils.stretch_pose_models import RobotJoints
-from stretch4_kinematics.kinematic_models import ToolFrameKinematics
 
 # Header constants
 STEP_SLEEP = 1/15
@@ -141,8 +141,7 @@ class GamePadTeleop(Device):
         self._handedness_change_target = None # Set while change_gripper_handedness() is moving the wrist
         self._input_pitch_inverted = None # Pitch inversion used for input, held fixed while the user is rolling the wrist
 
-        self.flying_gripper_kinematics = ToolFrameKinematics()
-        self.nullspace_anchor = None # (gripper pose, base heading) held during flying gripper nullspace motion
+        self.flying_gripper = FlyingGripper(self.robot)
         self._server_tool = None # The tool the server ran when first seen. See _restart_on_tool_change()
         self._logged_tool_message = None
 
@@ -200,6 +199,16 @@ class GamePadTeleop(Device):
             self.wrist_roll_command = gamepad_joints.CommandWristRoll(motion_profile=self.motion_profile.get_name() )
         if self.use_devices['gripper']:
             self.gripper = gamepad_joints.CommandToolPosition(name=self.gripper_name, motion_profile=self.motion_profile.get_name())
+        if self.use_devices['arm'] and self.use_devices['eoa']:
+            # The same commands as JOINT_SPACE mode, so that the speed profile and precision mode apply to both
+            self.flying_gripper.commands = FlyingGripperCommands(
+                base=self.base_command,
+                lift=self.lift_command,
+                arm=self.arm_command,
+                wrist_yaw=self.wrist_yaw_command,
+                wrist_pitch=self.wrist_pitch_command,
+                wrist_roll=self.wrist_roll_command,
+            )
 
 
     def cycle_motion_profile(self):
