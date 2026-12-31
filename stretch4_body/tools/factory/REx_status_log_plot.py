@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 import json
 import argparse
-import glob
 import os
+import tempfile
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import stretch4_body.core.hello_utils as hu
+from stretch4_body.tools.stretch_status import get_status_log_files
 
 def flatten_dict(d, parent_key='', sep='.'):
     items = []
@@ -40,8 +41,9 @@ def main():
     args = parser.parse_args()
 
     log_dir = get_status_log_dir()
-    log_files = glob.glob(os.path.join(log_dir, 'status_*.json'))
-    log_files.sort(reverse=True) # newest first
+    export_dir = tempfile.TemporaryDirectory(dir=os.path.dirname(log_dir))
+    log_files = get_status_log_files(log_dir, export_dir.name, duration=args.duration_hrs * 3600)
+    log_files.reverse() # newest first
 
     if not log_files:
         print(f"No log files found in {log_dir}")
