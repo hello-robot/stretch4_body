@@ -122,3 +122,40 @@ def test_runstop_triggered_during_a_hold_is_not_cleared():
     rig.step(False)
     rig.step(True, 3.5)
     rig.robot.clear_runstop.assert_called_once()
+
+
+@pytest.mark.parametrize('state, sound', [('detached', '/missing_tool.wav'), ('unresolved', '/missing_tool.wav'), ('attached', '/homing.wav')])
+def test_start_plays_missing_tool_when_the_tool_is_missing(state, sound):
+    rig = Rig(homed=False, runstopped=False)
+    rig.robot.status = {'safety_layer': {'sentry_manager': {'sentry_tool_swap': {'state': state, 'message': 'connect a tool'}}}}
+    rig.gamepad.do_single_beep = MagicMock()
+    rig.gamepad._only_gripper_needs_homing = MagicMock(return_value=False)
+    with patch('stretch4_body.core.gamepad_teleop.play_sound') as play_sound:
+        rig.step(True, 0.2)
+        rig.step(False, 0.2)
+    played = [c.args[0] for c in play_sound.call_args_list]
+    assert [p[p.rindex('/'):] for p in played] == ([sound] if sound else [])
+    assert rig.robot.home.called is (state == 'attached')
+
+
+@pytest.mark.parametrize('state, sound', [('detached', '/missing_tool.wav'), ('unresolved', '/missing_tool.wav'), ('attached', '/homing_required.wav'), (None, '/homing_required.wav')])
+def test_moving_unhomed_plays_missing_tool_when_the_tool_is_missing(state, sound):
+    rig = Rig(homed=False, runstopped=False)
+    gamepad = rig.gamepad
+    if state:
+        rig.robot.status = {'safety_layer': {'sentry_manager': {'sentry_tool_swap': {'state': state, 'message': 'connect a tool'}}}}
+    gamepad._i = 0
+    gamepad._logged_tool_message = None
+    gamepad.lock = MagicMock()
+    gamepad.gamepad_controller = MagicMock()
+    gamepad._update_modes = gamepad._update_input_pitch_inversion = MagicMock()
+    controls = dict.fromkeys(['left_stick_x', 'left_stick_y', 'right_stick_x', 'right_stick_y'], 0.0)
+    controls.update(dict.fromkeys(['left_shoulder_button_pressed', 'right_shoulder_button_pressed', 'right_button_pressed',
+                                   'left_pad_pressed', 'right_pad_pressed', 'top_pad_pressed', 'bottom_pad_pressed',
+                                   'start_button_pressed'], False))
+    controls['bottom_button_pressed'] = True
+    with patch('stretch4_body.core.gamepad_teleop.play_sound') as play_sound:
+        gamepad.do_motion(state=controls)
+    played = [c.args[0] for c in play_sound.call_args_list]
+    assert [p[p.rindex('/'):] for p in played] == [sound]
+    gamepad.gamepad_controller.vibrate.assert_called_once()
