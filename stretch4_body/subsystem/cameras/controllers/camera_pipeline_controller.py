@@ -8,7 +8,7 @@ from enum import Enum
 import queue
 import threading
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 import numpy as np
 from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper, do_object_detection
 from stretch4_body.subsystem.cameras.detectors.detector_aruco import do_aruco_detection
@@ -28,6 +28,7 @@ from stretch4_body.subsystem.cameras.enums.recording_file_format import Recordin
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 from stretch4_body.subsystem.cameras.models.image_write_to_disk import DEFAULT_RECORDING_CHUNK_SECONDS, RgbImageToWriteToDisk, add_image_to_save_queue, create_directory_if_it_does_not_exist, saver_thread
 from stretch4_body.subsystem.cameras.models.image_frame import ImageFrame, SyncedImageFrame
+from stretch4_body.subsystem.cameras.models.imu_sample import ImuSample
 from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
 from stretch4_body.subsystem.cameras.rerun_utils import RerunAsyncLogger
 
@@ -59,6 +60,8 @@ class RGBPipelineController:
         recording_file_format: RecordingFileFormat = RecordingFileFormat.png,
         recording_chunk_seconds: float | None = DEFAULT_RECORDING_CHUNK_SECONDS,
         camera_configs: "dict[RGBCameras, RGBCameraConfig] | None" = None,
+        on_imu: "Callable[[ImuSample], None] | None" = None,
+        is_use_sensor_client: bool = False,
     ):
         """
         `detect_aruco_marker_size`: Runs ArUco detection if a float >= 0.0 is provided. If length is 0.0, the ArUco markers will be detected, but distance will not be printed. If length > 0.0 and calibration is available, ArUco pose and L2 distance to the marker will be displayed.
@@ -70,6 +73,12 @@ class RGBPipelineController:
 
         `camera_configs`: Opens some of the cameras with a configuration of your own instead of the
         one in `CAMERA_CONFIGS`, keyed by the camera it applies to.
+
+        `on_imu`: Called from a driver thread with every reading of the gripper camera's IMU (100 Hz).
+        Only for `RGBCameras.gripper_rgbd`.
+
+        `is_use_sensor_client`: Gets frames from the Stretch Body Server, which must be running, instead of
+        opening the camera. The camera's settings, such as its exposure, cannot be changed then.
         """
         self.recording_directory = recording_directory
         self.recording_file_format = recording_file_format
@@ -86,6 +95,8 @@ class RGBPipelineController:
         self.detect_aruco_dictionaries_to_detect = ArucoDictionary.all_1000()
         self.is_rotate = is_rotate
         self.enable_pointcloud = enable_pointcloud
+        self.on_imu = on_imu
+        self.is_use_sensor_client = is_use_sensor_client
 
         self.ai_models: list[AIModelWrapper] = []
         self.rectify_maps: "RectifyMaps | None" = None
@@ -156,8 +167,17 @@ class RGBPipelineController:
         return self.camera_type.config_or(self.camera_configs.get(self.camera_type.base))
 
     def open_camera(self):
-        if self.camera_type.is_synced_camera_type():
-            self._camera = self.camera_type.start_synced(stop_event=self.stop_event,enable_pointcloud=self.enable_pointcloud, configs=self.camera_configs)
+        if self.is_use_sensor_client:
+            from stretch4_body.subsystem.cameras.adapters.sensor_client_camera_adapter import (
+                SensorClientCameraAdapter,
+                SensorClientSyncedCamera,
+            )
+            if self.camera_type.is_synced_camera_type():
+                self._camera = SensorClientSyncedCamera(self.camera_type, on_imu=self.on_imu, configs=self.camera_configs)
+            else:
+                self._camera = SensorClientCameraAdapter(self.camera_config, stop_event=self.stop_event)
+        elif self.camera_type.is_synced_camera_type():
+            self._camera = self.camera_type.start_synced(stop_event=self.stop_event,enable_pointcloud=self.enable_pointcloud, configs=self.camera_configs, on_imu=self.on_imu)
         else:
             self._camera = self.camera_type.start(stop_event=self.stop_event, config=self.camera_configs.get(self.camera_type.base))
 
@@ -614,315 +634,3 @@ class RGBPipelineController:
         self.wait_for_recording_to_be_written()
         if self.rerun_logger is not None:
             self.rerun_logger.stop()
-
-class RGBPipelineControllerROS(RGBPipelineController):
-    """
-    A specialized controller that leverages stretch_python_bridge's StreamManager for camera streams.
-    This adapter allows using camera tools with ROS2 camera nodes.
-    """
-    def __init__(self, camera_type: "RGBCameras", recording_directory: str | None, show_image_in: "RecordRgbShowImageIn | None", is_rotate: bool, is_rectify: bool, is_crop: bool, ai_models_to_use: list[AIModelWrapper], detect_aruco_marker_size: float|None, is_open_camera: bool = True, enable_pointcloud: bool = False, recording_file_format: RecordingFileFormat = RecordingFileFormat.png, recording_chunk_seconds: float | None = DEFAULT_RECORDING_CHUNK_SECONDS, camera_configs: "dict[RGBCameras, RGBCameraConfig] | None" = None):
-        super().__init__(
-            camera_type=camera_type,
-            recording_directory=recording_directory,
-            show_image_in=show_image_in,
-            is_rotate=is_rotate,
-            is_rectify=is_rectify,
-            is_crop=is_crop,
-            ai_models_to_use=ai_models_to_use,
-            detect_aruco_marker_size=detect_aruco_marker_size,
-            is_open_camera=False,
-            enable_pointcloud=enable_pointcloud,
-            recording_file_format=recording_file_format,
-            recording_chunk_seconds=recording_chunk_seconds,
-            camera_configs=camera_configs,
-        )
-        
-        try:
-            from stretch_python_bridge.stream_manager import StreamManager
-        except ImportError:
-            raise ImportError("stretch_python_bridge not found. Did you colcon build? Please source ROS 2 workspace.")
-
-        # Only the controller that actually reads topics needs a StreamManager. The per-camera copies
-        # made by get_frame_synced() just post-process frames, and spinning up a ROS node plus an
-        # executor thread for each of them would compete with this one for the GIL.
-        self.stream_manager = StreamManager() if is_open_camera else None
-
-        self.generator = None
-
-    def copy_for(self, camera_type: "RGBCameras", is_open_camera: bool):
-        copy = RGBPipelineControllerROS(
-            camera_type=camera_type,
-            recording_directory=self.recording_directory,
-            show_image_in=self.show_image_in,
-            is_rotate=self.is_rotate,
-            is_rectify=self.is_rectify,
-            is_crop=self.is_crop,
-            ai_models_to_use=self.ai_models_to_use,
-            detect_aruco_marker_size=self.detect_aruco_marker_size,
-            is_open_camera=is_open_camera,
-            enable_pointcloud=self.enable_pointcloud,
-            recording_file_format=self.recording_file_format,
-            recording_chunk_seconds=self.recording_chunk_seconds,
-            camera_configs=self.camera_configs,
-        )
-        return copy
-
-    def _to_image_frame(self, ros_frame) -> ImageFrame:
-        """Wraps a frame from the bridge, preserving the sensor's sequence number when the publisher sent one.
-
-        ROS 2 has no `header.seq`, so the camera node appends the device sequence number to
-        `CompressedImage.format`. When it is missing (the raw `Image` topics have nowhere to carry it)
-        we fall back to this controller's own frame counter, which cannot detect dropped frames.
-        """
-        frame_number = ros_frame.frame_number if getattr(ros_frame, "frame_number", None) is not None else self.frame_number
-
-        return ImageFrame(
-            timestamp=ros_frame.timestamp,
-            frame_number=frame_number,
-            image=ros_frame.image,
-            compression_format=getattr(ros_frame, "compression_format", ""),
-        )
-
-    def _camera_stream(self, camera_type: "RGBCameras"):
-        """The bridge generator for `camera_type`, subscribing to its compressed topic when it is a compressed variant."""
-        if self.stream_manager is None:
-            raise RuntimeError("This controller was created with is_open_camera=False and cannot read camera topics.")
-
-        try:
-            from stretch_python_bridge import stream_camera_left, stream_camera_right, stream_camera_center
-            from stretch_python_bridge import stream_camera_left_compressed, stream_camera_right_compressed, stream_camera_center_compressed
-            from stretch_python_bridge import stream_gripper_left, stream_gripper_right, stream_gripper_stereo
-            from stretch_python_bridge import stream_gripper_left_compressed, stream_gripper_right_compressed
-        except ImportError:
-            raise ImportError("stretch_python_bridge not found. Did you colcon build? Please source ROS 2 workspace.")
-
-        is_compressed = camera_type.is_compressed_variant
-        is_gripper = camera_type.base in (RGBCameras.gripper_left, RGBCameras.gripper_right)
-
-        if is_gripper:
-            if camera_type.base == RGBCameras.gripper_left:
-                stream = stream_gripper_left_compressed if is_compressed else stream_gripper_left
-            else:
-                stream = stream_gripper_right_compressed if is_compressed else stream_gripper_right
-        elif camera_type.is_left():
-            stream = stream_camera_left_compressed if is_compressed else stream_camera_left
-        elif camera_type.is_right():
-            stream = stream_camera_right_compressed if is_compressed else stream_camera_right
-        elif camera_type.is_center():
-            stream = stream_camera_center_compressed if is_compressed else stream_camera_center
-        else:
-            raise NotImplementedError(f"Camera {camera_type} is not supported.")
-
-        return stream(stream_manager=self.stream_manager)
-
-    def get_frame(self, is_run_pipeline: bool) -> Generator[ImageFrame, None, None]:
-        if self.camera_type.is_synced_camera_type():
-            raise RuntimeError(f"{self.camera_type} is a synced camera, use get_frame_synced() instead.")
-
-        if self.show_image_in is RecordRgbShowImageIn.RERUN:
-            self._start_rerun()
-
-        if self.recording_directory is not None:
-            self.save_thread.start()
-
-        camera_generator = self._camera_stream(self.camera_type)
-
-        self.generator = self.stream_manager.stream()
-
-        try:
-            for _ in self.generator:
-                if self.stop_event.is_set():
-                    break
-
-                ros_frame = self.stream_manager.get(camera_generator)
-                if ros_frame is None:
-                    logger.info("ros_frame is None in get_frame")
-                    continue
-
-                frame = self._to_image_frame(ros_frame)
-
-                if is_run_pipeline:
-                    self.run_pipeline(frame)
-
-                self.show_image(frame.image)
-                yield frame
-
-                self.frame_number += 1
-        finally:
-            self.stop()
-
-    def get_frame_synced(self, is_run_pipeline: bool) -> Generator[SyncedImageFrame, None, None]:
-        if not self.camera_type.is_synced_camera_type():
-            raise Exception("get_frame_synced() can only be called for a synced camera type. Use get_frame() instead.")
-        
-        try:
-            from stretch_python_bridge import (
-                decode_compressed_depth,
-                is_compressed_depth,
-                stream_gripper_stereo,
-                stream_gripper_stereo_compressed,
-                stream_gripper_stereo_points,
-            )
-        except ImportError:
-            raise ImportError("stretch_python_bridge not found. Did you colcon build? Please source ROS 2 workspace.")
-
-        import rerun as rr
-
-        if self.show_image_in is RecordRgbShowImageIn.RERUN:
-            self._start_rerun()
-
-        is_gripper = self.camera_type.base == RGBCameras.gripper_rgbd
-        if is_gripper:
-            left = self.camera_type.matching_variant_of(RGBCameras.gripper_left)
-            right = self.camera_type.matching_variant_of(RGBCameras.gripper_right)
-        else:
-            left = self.camera_type.matching_variant_of(RGBCameras.left())
-            right = self.camera_type.matching_variant_of(RGBCameras.right())
-
-        left_pipeline_controller = self.copy_for(left, is_open_camera=False)
-        right_pipeline_controller = self.copy_for(right, is_open_camera=False)
-
-        use_center = self.camera_type.base == RGBCameras.head_left_right_center
-        center_pipeline_controller = None
-        center = None
-        if use_center:
-            center = self.camera_type.matching_variant_of(RGBCameras.center())
-            center_pipeline_controller = self.copy_for(center, is_open_camera=False)
-            center_pipeline_controller.is_crop = False
-
-        self.child_pipeline_controllers = [
-            pipeline_controller
-            for pipeline_controller in (left_pipeline_controller, right_pipeline_controller, center_pipeline_controller)
-            if pipeline_controller is not None
-        ]
-
-        if self.recording_directory is not None:
-            left_pipeline_controller.save_thread.start()
-            right_pipeline_controller.save_thread.start()
-            if center_pipeline_controller is not None:
-                center_pipeline_controller.save_thread.start()
-
-        center_generator = None
-        depth_generator = None
-        pointcloud_generator = None
-
-        left_generator = self._camera_stream(left)
-        right_generator = self._camera_stream(right)
-
-        if is_gripper:
-            # The depth map is 16-bit, so the compressed variant gets a PNG on the compressedDepth
-            # topic rather than the MJPEG the color cameras get. Either way SyncedImageFrame.depth
-            # ends up a decoded 16-bit map, so callers never see which topic it came from.
-            depth_generator = (
-                stream_gripper_stereo_compressed(stream_manager=self.stream_manager)
-                if self.camera_type.is_compressed_variant
-                else stream_gripper_stereo(stream_manager=self.stream_manager)
-            )
-            if self.enable_pointcloud:
-                pointcloud_generator = stream_gripper_stereo_points(stream_manager=self.stream_manager)
-        elif use_center and center is not None:
-            center_generator = self._camera_stream(center)
-
-        self.generator = self.stream_manager.stream()
-
-        try:
-            for _ in self.generator:
-                if self.stop_event.is_set():
-                    break
-
-                left_ros_frame = self.stream_manager.get(left_generator)
-                right_ros_frame = self.stream_manager.get(right_generator)
-                center_ros_frame = self.stream_manager.get(center_generator) if center_generator is not None else None
-                depth_ros_frame = self.stream_manager.get(depth_generator) if depth_generator is not None else None
-                pointcloud_ros_frame = self.stream_manager.get(pointcloud_generator) if pointcloud_generator is not None else None
-
-                if left_ros_frame is None or right_ros_frame is None:
-                    continue
-                if is_gripper and depth_ros_frame is None:
-                    continue
-
-                depth_image = None
-                if depth_ros_frame is not None:
-                    depth_image = (
-                        decode_compressed_depth(depth_ros_frame.image)
-                        if is_compressed_depth(depth_ros_frame.compression_format)
-                        else depth_ros_frame.image
-                    )
-
-                frame = SyncedImageFrame(
-                    timestamp=left_ros_frame.timestamp,
-                    left=self._to_image_frame(left_ros_frame),
-                    right=self._to_image_frame(right_ros_frame),
-                    depth=depth_image,
-                    pointcloud=pointcloud_ros_frame.points if pointcloud_ros_frame is not None else None,
-                    pointcloud_color=pointcloud_ros_frame.colors if pointcloud_ros_frame is not None else None,
-                )
-
-                # The center camera runs at its own (much lower) frame rate, so a synced frame without a
-                # fresh center image is still a good left/right frame. Leave center as None rather than
-                # throttling left/right down to the center camera's rate.
-                if use_center and center_ros_frame is not None:
-                    frame.center = self._to_image_frame(center_ros_frame)
-
-                if is_run_pipeline:
-                    left_pipeline_controller.run_pipeline(frame.left)
-                    right_pipeline_controller.run_pipeline(frame.right)
-                    if frame.center is not None and center_pipeline_controller is not None:
-                        center_pipeline_controller.run_pipeline(frame.center)
-
-                left_pipeline_controller.show_image(frame.left.image)
-                right_pipeline_controller.show_image(frame.right.image)
-
-                if frame.center is not None and center_pipeline_controller is not None:
-                    center_pipeline_controller.show_image(frame.center.image)
-
-                if frame.depth is not None and self.show_image_in is RecordRgbShowImageIn.RERUN:
-                    if self.rerun_logger is None:
-                        self.rerun_logger = RerunAsyncLogger(camera_name=self.camera_type.name)
-                    self.rerun_logger.log_any(
-                        f"Cameras/{self.camera_type.name}/depth",
-                        rr.DepthImage(frame.depth),
-                    )
-
-                if frame.pointcloud is not None and self.show_image_in is RecordRgbShowImageIn.RERUN:
-                    if self.rerun_logger is None:
-                        self.rerun_logger = RerunAsyncLogger(camera_name=self.camera_type.name)
-                    self.rerun_logger.log_any(
-                        f"Pointclouds/{self.camera_type.name}",
-                        rr.Points3D(frame.pointcloud, colors=frame.pointcloud_color, radii=[0.0025]),
-                    )
-
-                yield frame
-
-                self.frame_number += 1
-                left_pipeline_controller.frame_number += 1
-                right_pipeline_controller.frame_number += 1
-                if center_pipeline_controller is not None:
-                    center_pipeline_controller.frame_number += 1
-
-        finally:
-            # stop() stops the per-camera controllers and waits for their recordings to be written.
-            self.stop()
-
-    def stop(self):
-        super().stop()
-        if self.stream_manager is not None:
-            self.stream_manager.close()
-        if self.generator is not None:
-            try:
-                self.generator.close()
-            except Exception:
-                pass
-
-    def open_camera(self): pass
-    def focus_roi(self, roi: list[int] ): raise NotImplementedError
-    def set_manual_exposure(self, exposure_time: int, iso: int): raise NotImplementedError
-    def set_manual_exposure_left_right(self, exposure_time: int, iso: int): raise NotImplementedError
-    def set_manual_exposure_center(self, exposure_time: int, iso: int): raise NotImplementedError
-    def set_auto_exposure(self, limit_max: int | None = None): raise NotImplementedError
-    def set_manual_white_balance(self, color_temperature: int): raise NotImplementedError
-    def set_auto_white_balance(self): raise NotImplementedError
-    def set_brightness(self, value: int): raise NotImplementedError
-    def set_contrast(self, value: int): raise NotImplementedError
-    def set_saturation(self, value: int): raise NotImplementedError
-    def set_sharpness(self, value: int): raise NotImplementedError

@@ -98,6 +98,21 @@ for image_frame in stream_gripper_camera():
         print(f"Got pointcloud image: {image_frame.pointcloud.shape=}")
 ```
 
+### Sharing the cameras with other programs
+
+A camera can only be open in one program at a time. So when the Stretch Body Server is running, the stream functions get their frames from it instead of opening the camera, and any number of programs can stream the same camera at once. This also goes for the RGBD stream functions, which then get frames that match the lidars in time. When the server isn't running, the functions open the camera themselves. Your code is the same either way.
+
+There are a few differences when the frames come from the server:
+
+* The server always captures JPEG. The functions without `_compressed` in their name still give you decoded BGR images, but those have been through JPEG compression at the configuration's `jpeg_quality`.
+* A camera can only be open with one configuration. A custom `config` or `configs` is passed on to the server, which raises an error while another program is streaming that camera with a different configuration.
+* `enable_pointcloud` isn't available from the server. If you pass it, the camera is opened directly and a warning is logged. This fails while another program is using that camera through the server.
+* The server keeps a camera open for 60 seconds after the last program stops streaming it, so streaming it again soon after doesn't wait for it to reopen. Opening it directly (`is_direct=True` or `enable_pointcloud`) fails during that time. Change the delay with `robot.server.sensor_idle_close_s` in `stretch_user_params.yaml`.
+
+Pass `is_direct=True` to always open the camera yourself.
+
+To match cameras with lidars, joint states, or the gripper's IMU, use [`robot.sensors`](primer_robot_client.md#cameras-lidars-and-the-gripper-imu).
+
 ### Compressed streams
 
 Every stream function has a `*_compressed()` twin (`stream_left_camera_compressed()`, `stream_left_right_camera_compressed()`, `stream_gripper_camera_compressed()`, and so on). They open the same cameras, but the camera MJPEG-encodes frames on-chip, so a head frame costs a couple hundred kilobytes instead of ~7 MB. Use them whenever frames have to leave the process; the head cameras are 1920x1200 and the center camera is 12MP, so raw pixels saturate a transport long before the sensors do.
@@ -131,12 +146,6 @@ stretch_rgbd_show --left # Display the left head camera only
 stretch_rgbd_show --right # Display the right head camera only
 
 stretch_rgbd_show --center # Display the center head camera only
-```
-
-If you have ROS2 launch files running for cameras or lidars, you can use the `--use_ros_for_cameras` or `--use_ros_for_lidar` flags to use the ROS2 data instead of direct python-api access to those sensors.
-
-```
-stretch_rgbd_show --left --use_ros_for_cameras --use_ros_for_lidar
 ```
 
 ## Using Emulated RGBD with Python

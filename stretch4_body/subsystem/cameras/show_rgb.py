@@ -5,7 +5,6 @@ from stretch4_body.core.hello_utils import LoopTimer
 import argparse
 from stretch4_body.subsystem.cameras.controllers.camera_pipeline_controller import (
     RGBPipelineController,
-    RGBPipelineControllerROS,
     RecordRgbShowImageIn,
 )
 from stretch4_body.subsystem.cameras.enums.recording_file_format import RecordingFileFormat
@@ -104,11 +103,6 @@ def show_rgb():
         action="store_true",
         help="Show the FPS of the stream. Default: False.",
     )
-    parser.add_argument(
-        "--use_ros_for_cameras",
-        action="store_true",
-        help="Use ros2 to subscribe to camera images, instead of using the python camera API. (Default: False)",
-    )
 
     args = parser.parse_args()
 
@@ -153,11 +147,6 @@ def show_rgb():
     else:
         show_image_in = RecordRgbShowImageIn.RERUN
 
-    if args.use_ros_for_cameras:
-        controller_class = RGBPipelineControllerROS
-    else:
-        controller_class = RGBPipelineController
-
     recording_chunk_seconds = args.recording_chunk_seconds
     if recording_chunk_seconds < 0:
         parser.error("--recording_chunk_seconds cannot be negative.")
@@ -171,7 +160,7 @@ def show_rgb():
                 "Pass --rerun or --opencv to display it anyway, at the cost of dropped frames."
             )
 
-    rgb_pipeline_controller = controller_class(
+    rgb_pipeline_controller = RGBPipelineController(
         camera_type=camera_type,
         recording_directory=recording_directory,
         show_image_in=show_image_in,

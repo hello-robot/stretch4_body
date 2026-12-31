@@ -107,64 +107,8 @@ def run_head_camera_old(duration, target_fps=30):
     return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
 
 
-def start_ros_launch(launch_args, wait_seconds=8.0):
-    """Starts a ROS2 launch file in a separate process group and optionally waits for it to initialize."""
-    import subprocess
-    import os
-    import time
-    print(f"Launching: {' '.join(launch_args)}")
-    try:
-        # Launch the ROS2 process in its own process group
-        proc = subprocess.Popen(
-            launch_args,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            preexec_fn=os.setsid
-        )
-        # Sleep to let nodes initialize and begin publishing
-        if wait_seconds > 0:
-            print(f"Waiting {wait_seconds} seconds for ROS2 nodes to initialize...")
-            time.sleep(wait_seconds)
-        return proc
-    except Exception as e:
-        print(f"Failed to launch ROS2 nodes: {e}")
-        return None
-
-
-def stop_ros_launch(proc):
-    """Cleanly stops the ROS2 launch process group using SIGINT."""
-    import signal
-    import os
-    import subprocess
-    if proc is None:
-        return
-    print("Stopping ROS2 launch process...")
-    pgid = proc.pid
-    try:
-        # Send SIGINT to the entire process group directly
-        os.killpg(pgid, signal.SIGINT)
-        proc.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        print("SIGINT timed out, sending SIGKILL...")
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-            proc.wait(timeout=2.0)
-        except Exception as e:
-            print(f"Error force-killing process group: {e}")
-    except ProcessLookupError:
-        print("Process group already terminated.")
-    except Exception as e:
-        print(f"Error stopping ROS2 launch process: {e}")
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except Exception:
-            pass
-    print("Waiting 2 seconds for ROS2 camera nodes to stop...")
-    time.sleep(2.0)
-
-
 def run_left_right_python(duration):
-    """Benchmarks stream_left_right_camera(use_ros_for_cameras=False) from stretch4_body."""
+    """Benchmarks stream_left_right_camera() from stretch4_body."""
     print("\n--- Benchmarking Head Camera stream_left_right_camera (stretch4_body Python) ---")
     try:
         from stretch4_body.subsystem.cameras.stream_cameras import stream_left_right_camera
@@ -174,7 +118,7 @@ def run_left_right_python(duration):
 
     t_init_start = time.perf_counter()
     try:
-        frame_generator = stream_left_right_camera(use_ros_for_cameras=False)
+        frame_generator = stream_left_right_camera()
     except Exception as e:
         print(f"Failed to initialize stream_left_right_camera: {e}")
         return None
@@ -220,82 +164,11 @@ def run_left_right_python(duration):
         if time.monotonic() >= t_end:
             break
 
-
     return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
 
 
-def run_left_right_ros(duration):
-    """Benchmarks stream_left_right_camera_compressed(use_ros_for_cameras=True) from stretch4_body."""
-    print("\n--- Benchmarking Head Camera stream_left_right_camera (stretch4_body ROS2) ---")
-    # use_center:=false so this measures the same two cameras the Python run opens. With the 12MP center
-    # camera enabled, publishing its frames alone drags left/right from 30 Hz down to ~12 Hz.
-    proc = start_ros_launch(["ros2", "launch", "stretch_core", "luxonis.launch.py", "use_center:=false", "use_system_timestamp:=false"])
-    if proc is None:
-        print("Could not start ROS2 head camera launch file. Skipping ROS benchmark.")
-        return None
-
-    try:
-        try:
-            from stretch4_body.subsystem.cameras.stream_cameras import stream_left_right_camera_compressed
-        except ImportError as e:
-            print(f"Failed to import stretch4_body camera modules: {e}")
-            return None
-
-        t_init_start = time.perf_counter()
-        try:
-            frame_generator = stream_left_right_camera_compressed(use_ros_for_cameras=True)
-        except Exception as e:
-            print(f"Failed to initialize stream_left_right_camera ROS2: {e}")
-            return None
-
-        print("Waiting for first frame (up to 15 seconds)...")
-        t_first_frame = None
-        first_frame_received = False
-        
-        t_start = time.monotonic()
-        while (time.monotonic() - t_start) < 15.0:
-            try:
-                frame = next(frame_generator)
-                if frame is not None and frame.right is not None:
-                    t_first_frame = time.perf_counter()
-                    first_frame_received = True
-                    break
-            except StopIteration:
-                break
-            except Exception as e:
-                print(f"Error getting frame: {e}")
-                break
-            time.sleep(0.05)
-
-        if not first_frame_received:
-            print("Timeout waiting for first frame from stream_left_right_camera ROS2.")
-            return None
-
-        init_latency = t_first_frame - t_init_start
-        print(f"First frame received! Initialization Latency: {init_latency:.3f} s")
-
-        timestamps_host = []
-        timestamps_sensor = []
-        seq_nums = []
-
-        t_end = time.monotonic() + duration
-
-        for frame in frame_generator:
-            if frame is not None and frame.right is not None:
-                timestamps_host.append(time.monotonic())
-                timestamps_sensor.append(frame.right.timestamp)
-                seq_nums.append(frame.right.frame_number)
-            
-            if time.monotonic() >= t_end:
-                break
-
-        return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
-    finally:
-        stop_ros_launch(proc)
-
-
 def run_left_right_center_python(duration):
-    """Benchmarks stream_left_right_center_camera(use_ros_for_cameras=False) from stretch4_body."""
+    """Benchmarks stream_left_right_center_camera() from stretch4_body."""
     print("\n--- Benchmarking Head Camera stream_left_right_center_camera (stretch4_body Python) ---")
     try:
         from stretch4_body.subsystem.cameras.stream_cameras import stream_left_right_center_camera
@@ -305,7 +178,7 @@ def run_left_right_center_python(duration):
 
     t_init_start = time.perf_counter()
     try:
-        frame_generator = stream_left_right_center_camera(use_ros_for_cameras=False)
+        frame_generator = stream_left_right_center_camera()
     except Exception as e:
         print(f"Failed to initialize stream_left_right_center_camera: {e}")
         return None
@@ -351,80 +224,11 @@ def run_left_right_center_python(duration):
         if time.monotonic() >= t_end:
             break
 
-
     return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
 
 
-def run_left_right_center_ros(duration):
-    """Benchmarks stream_left_right_center_camera_compressed(use_ros_for_cameras=True) from stretch4_body."""
-    print("\n--- Benchmarking Head Camera stream_left_right_center_camera (stretch4_body ROS2) ---")
-    proc = start_ros_launch(["ros2", "launch", "stretch_core", "luxonis.launch.py", "use_center:=true", "use_system_timestamp:=false"])
-    if proc is None:
-        print("Could not start ROS2 head camera launch file. Skipping ROS benchmark.")
-        return None
-
-    try:
-        try:
-            from stretch4_body.subsystem.cameras.stream_cameras import stream_left_right_center_camera_compressed
-        except ImportError as e:
-            print(f"Failed to import stretch4_body camera modules: {e}")
-            return None
-
-        t_init_start = time.perf_counter()
-        try:
-            frame_generator = stream_left_right_center_camera_compressed(use_ros_for_cameras=True)
-        except Exception as e:
-            print(f"Failed to initialize stream_left_right_center_camera ROS2: {e}")
-            return None
-
-        print("Waiting for first frame (up to 15 seconds)...")
-        t_first_frame = None
-        first_frame_received = False
-        
-        t_start = time.monotonic()
-        while (time.monotonic() - t_start) < 15.0:
-            try:
-                frame = next(frame_generator)
-                if frame is not None and frame.right is not None:
-                    t_first_frame = time.perf_counter()
-                    first_frame_received = True
-                    break
-            except StopIteration:
-                break
-            except Exception as e:
-                print(f"Error getting frame: {e}")
-                break
-            time.sleep(0.05)
-
-        if not first_frame_received:
-            print("Timeout waiting for first frame from stream_left_right_center_camera ROS2.")
-            return None
-
-        init_latency = t_first_frame - t_init_start
-        print(f"First frame received! Initialization Latency: {init_latency:.3f} s")
-
-        timestamps_host = []
-        timestamps_sensor = []
-        seq_nums = []
-
-        t_end = time.monotonic() + duration
-     
-        for frame in frame_generator:
-            if frame is not None and frame.right is not None:
-                timestamps_host.append(time.monotonic())
-                timestamps_sensor.append(frame.right.timestamp)
-                seq_nums.append(frame.right.frame_number)
-             
-            if time.monotonic() >= t_end:
-                break
-
-        return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
-    finally:
-        stop_ros_launch(proc)
-
-
 def run_left_rgbd_python(duration):
-    """Benchmarks stream_left_rgbd(use_ros_for_cameras=False) from stretch4_body."""
+    """Benchmarks stream_left_rgbd() from stretch4_body."""
     print("\n--- Benchmarking stream_left_rgbd (stretch4_body Python) ---")
     try:
         from stretch4_body.subsystem.cameras.emulated_rgbd import stream_left_rgbd
@@ -434,7 +238,7 @@ def run_left_rgbd_python(duration):
 
     t_init_start = time.perf_counter()
     try:
-        frame_generator = stream_left_rgbd(use_ros_for_cameras=False)
+        frame_generator = stream_left_rgbd()
     except Exception as e:
         print(f"Failed to initialize stream_left_rgbd: {e}")
         return None
@@ -485,83 +289,8 @@ def run_left_rgbd_python(duration):
     return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
 
 
-def run_left_rgbd_ros(duration):
-    """Benchmarks stream_left_rgbd(use_ros_for_cameras=True) from stretch4_body."""
-    print("\n--- Benchmarking stream_left_rgbd (stretch4_body ROS2) ---")
-    proc_camera = None
-    proc_driver = None
-    proc_lidar = None
-    try:
-        proc_camera = start_ros_launch(["ros2", "launch", "stretch_core", "luxonis.launch.py", "use_center:=true", "use_system_timestamp:=false"], wait_seconds=0.0)
-        proc_driver = start_ros_launch(["ros2", "launch", "stretch_core", "stretch_driver.launch.py"], wait_seconds=8.0)
-        proc_lidar = start_ros_launch(["ros2", "launch", "stretch_core", "dual_hesai.launch.py"], wait_seconds=8.0)
-        if proc_camera is None or proc_lidar is None or proc_driver is None:
-            print("Could not start ROS2 launch files. Skipping ROS benchmark.")
-            return None
-
-        try:
-            from stretch4_body.subsystem.cameras.emulated_rgbd import stream_left_rgbd
-        except ImportError as e:
-            print(f"Failed to import stretch4_body emulated_rgbd modules: {e}")
-            return None
-
-        t_init_start = time.perf_counter()
-        try:
-            frame_generator = stream_left_rgbd(use_ros_for_cameras=True, use_ros_for_lidars=True)
-        except Exception as e:
-            print(f"Failed to initialize stream_left_rgbd ROS2: {e}")
-            return None
-
-        print("Waiting for first frame (up to 15 seconds)...")
-        t_first_frame = None
-        first_frame_received = False
-        
-        t_start = time.monotonic()
-        while (time.monotonic() - t_start) < 15.0:
-            try:
-                frame = next(frame_generator)
-                if frame is not None and frame.image_frame is not None:
-                    t_first_frame = time.perf_counter()
-                    first_frame_received = True
-                    break
-            except StopIteration:
-                break
-            except Exception as e:
-                print(f"Error getting frame: {e}")
-                break
-            time.sleep(0.05)
-
-        if not first_frame_received:
-            print("Timeout waiting for first frame from stream_left_rgbd ROS2.")
-            return None
-
-        init_latency = t_first_frame - t_init_start
-        print(f"First frame received! Initialization Latency: {init_latency:.3f} s")
-
-        timestamps_host = []
-        timestamps_sensor = []
-        seq_nums = []
-
-        t_end = time.monotonic() + duration
-
-        for frame in frame_generator:
-            if frame is not None and frame.image_frame is not None:
-                timestamps_host.append(time.monotonic())
-                timestamps_sensor.append(frame.image_frame.timestamp)
-                seq_nums.append(frame.image_frame.frame_number)
-            
-            if time.monotonic() >= t_end:
-                break
-
-        return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
-    finally:
-        if proc_camera: stop_ros_launch(proc_camera)
-        if proc_lidar: stop_ros_launch(proc_lidar)
-        if proc_driver: stop_ros_launch(proc_driver)
-
-
 def run_left_right_rgbd_python(duration):
-    """Benchmarks stream_left_right_rgbd(use_ros_for_cameras=False) from stretch4_body."""
+    """Benchmarks stream_left_right_rgbd() from stretch4_body."""
     print("\n--- Benchmarking stream_left_right_rgbd (stretch4_body Python) ---")
     try:
         from stretch4_body.subsystem.cameras.emulated_rgbd import stream_left_right_rgbd
@@ -571,7 +300,7 @@ def run_left_right_rgbd_python(duration):
 
     t_init_start = time.perf_counter()
     try:
-        frame_generator = stream_left_right_rgbd(use_ros_for_cameras=False)
+        frame_generator = stream_left_right_rgbd()
     except Exception as e:
         print(f"Failed to initialize stream_left_right_rgbd: {e}")
         return None
@@ -621,88 +350,11 @@ def run_left_right_rgbd_python(duration):
         if time.monotonic() >= t_end:
             break
 
-
     return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
 
 
-def run_left_right_rgbd_ros(duration):
-    """Benchmarks stream_left_right_rgbd(use_ros_for_cameras=True) from stretch4_body."""
-    print("\n--- Benchmarking stream_left_right_rgbd (stretch4_body ROS2) ---")
-    proc_camera = None
-    proc_lidar = None
-    try:
-        proc_camera = start_ros_launch(["ros2", "launch", "stretch_core", "luxonis.launch.py", "use_center:=true", "use_system_timestamp:=false"], wait_seconds=0.0)
-        proc_lidar = start_ros_launch(["ros2", "launch", "stretch_core", "dual_hesai.launch.py"], wait_seconds=8.0)
-        if proc_camera is None or proc_lidar is None:
-            print("Could not start ROS2 launch files. Skipping ROS benchmark.")
-            return None
-
-        try:
-            from stretch4_body.subsystem.cameras.emulated_rgbd import stream_left_right_rgbd
-        except ImportError as e:
-            print(f"Failed to import stretch4_body emulated_rgbd modules: {e}")
-            return None
-
-        t_init_start = time.perf_counter()
-        try:
-            frame_generator = stream_left_right_rgbd(use_ros_for_cameras=True, use_ros_for_lidars=True)
-        except Exception as e:
-            print(f"Failed to initialize stream_left_right_rgbd ROS2: {e}")
-            return None
-
-        print("Waiting for first frame (up to 15 seconds)...")
-        t_first_frame = None
-        first_frame_received = False
-        
-        t_start = time.monotonic()
-        while (time.monotonic() - t_start) < 15.0:
-            try:
-                frame = next(frame_generator)
-                if frame is not None:
-                    active_frame = frame.right if frame.right is not None else frame.left
-                    if active_frame is not None and active_frame.image_frame is not None:
-                        t_first_frame = time.perf_counter()
-                        first_frame_received = True
-                        break
-            except StopIteration:
-                break
-            except Exception as e:
-                print(f"Error getting frame: {e}")
-                break
-            time.sleep(0.05)
-
-        if not first_frame_received:
-            print("Timeout waiting for first frame from stream_left_right_rgbd ROS2.")
-            return None
-
-        init_latency = t_first_frame - t_init_start
-        print(f"First frame received! Initialization Latency: {init_latency:.3f} s")
-
-        timestamps_host = []
-        timestamps_sensor = []
-        seq_nums = []
-
-        t_end = time.monotonic() + duration
-
-        for frame in frame_generator:
-            if frame is not None:
-                active_frame = frame.right if frame.right is not None else frame.left
-                if active_frame is not None and active_frame.image_frame is not None:
-                    timestamps_host.append(time.monotonic())
-                    timestamps_sensor.append(active_frame.image_frame.timestamp)
-                    seq_nums.append(active_frame.image_frame.frame_number)
-            
-            if time.monotonic() >= t_end:
-                break
-
-        return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
-    finally:
-        if proc_camera: stop_ros_launch(proc_camera)
-        if proc_lidar: stop_ros_launch(proc_lidar)
-
-
 def run_left_right_center_rgbd_python(duration):
-    """Benchmarks stream_left_right_center_rgbd(use_ros_for_cameras=False) from stretch4_body."""
+    """Benchmarks stream_left_right_center_rgbd() from stretch4_body."""
     print("\n--- Benchmarking stream_left_right_center_rgbd (stretch4_body Python) ---")
     try:
         from stretch4_body.subsystem.cameras.emulated_rgbd import stream_left_right_center_rgbd
@@ -712,7 +364,7 @@ def run_left_right_center_rgbd_python(duration):
 
     t_init_start = time.perf_counter()
     try:
-        frame_generator = stream_left_right_center_rgbd(use_ros_for_cameras=False)
+        frame_generator = stream_left_right_center_rgbd()
     except Exception as e:
         print(f"Failed to initialize stream_left_right_center_rgbd: {e}")
         return None
@@ -762,84 +414,7 @@ def run_left_right_center_rgbd_python(duration):
         if time.monotonic() >= t_end:
             break
 
-
     return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
-
-
-def run_left_right_center_rgbd_ros(duration):
-    """Benchmarks stream_left_right_center_rgbd(use_ros_for_cameras=True) from stretch4_body."""
-    print("\n--- Benchmarking stream_left_right_center_rgbd (stretch4_body ROS2) ---")
-    proc_camera = None
-    proc_lidar = None
-    try:
-        proc_camera = start_ros_launch(["ros2", "launch", "stretch_core", "luxonis.launch.py", "use_center:=true", "use_system_timestamp:=false"], wait_seconds=0.0)
-        proc_lidar = start_ros_launch(["ros2", "launch", "stretch_core", "dual_hesai.launch.py"], wait_seconds=8.0)
-        if proc_camera is None or proc_lidar is None:
-            print("Could not start ROS2 launch files. Skipping ROS benchmark.")
-            return None
-
-        try:
-            from stretch4_body.subsystem.cameras.emulated_rgbd import stream_left_right_center_rgbd
-        except ImportError as e:
-            print(f"Failed to import stretch4_body emulated_rgbd modules: {e}")
-            return None
-
-        t_init_start = time.perf_counter()
-        try:
-            frame_generator = stream_left_right_center_rgbd(use_ros_for_cameras=True, use_ros_for_lidars=True)
-        except Exception as e:
-            print(f"Failed to initialize stream_left_right_center_rgbd ROS2: {e}")
-            return None
-
-        print("Waiting for first frame (up to 15 seconds)...")
-        t_first_frame = None
-        first_frame_received = False
-        
-        t_start = time.monotonic()
-        while (time.monotonic() - t_start) < 15.0:
-            try:
-                frame = next(frame_generator)
-                if frame is not None:
-                    active_frame = frame.right if frame.right is not None else (frame.left if frame.left is not None else frame.center)
-                    if active_frame is not None and active_frame.image_frame is not None:
-                        t_first_frame = time.perf_counter()
-                        first_frame_received = True
-                        break
-            except StopIteration:
-                break
-            except Exception as e:
-                print(f"Error getting frame: {e}")
-                break
-            time.sleep(0.05)
-
-        if not first_frame_received:
-            print("Timeout waiting for first frame from stream_left_right_center_rgbd ROS2.")
-            return None
-
-        init_latency = t_first_frame - t_init_start
-        print(f"First frame received! Initialization Latency: {init_latency:.3f} s")
-
-        timestamps_host = []
-        timestamps_sensor = []
-        seq_nums = []
-
-        t_end = time.monotonic() + duration
-
-        for frame in frame_generator:
-            if frame is not None:
-                active_frame = frame.right if frame.right is not None else (frame.left if frame.left is not None else frame.center)
-                if active_frame is not None and active_frame.image_frame is not None:
-                    timestamps_host.append(time.monotonic())
-                    timestamps_sensor.append(active_frame.image_frame.timestamp)
-                    seq_nums.append(active_frame.image_frame.frame_number)
-            
-            if time.monotonic() >= t_end:
-                break
-
-        return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
-    finally:
-        if proc_camera: stop_ros_launch(proc_camera)
-        if proc_lidar: stop_ros_launch(proc_lidar)
 
 
 def run_gripper_camera_old(duration, target_fps=30):
@@ -899,7 +474,7 @@ def run_gripper_camera_old(duration, target_fps=30):
 
 
 def run_gripper_python(duration):
-    """Benchmarks stream_gripper_camera(use_ros_for_cameras=False) from stretch4_body."""
+    """Benchmarks stream_gripper_camera() from stretch4_body."""
     print("\n--- Benchmarking Gripper Camera stream_gripper_camera (stretch4_body Python) ---")
     try:
         from stretch4_body.subsystem.cameras.stream_cameras import stream_gripper_camera
@@ -909,7 +484,7 @@ def run_gripper_python(duration):
 
     t_init_start = time.perf_counter()
     try:
-        frame_generator = stream_gripper_camera(use_ros_for_cameras=False)
+        frame_generator = stream_gripper_camera()
     except Exception as e:
         print(f"Failed to initialize stream_gripper_camera: {e}")
         return None
@@ -955,76 +530,7 @@ def run_gripper_python(duration):
         if time.monotonic() >= t_end:
             break
 
-
     return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
-
-
-def run_gripper_ros(duration):
-    """Benchmarks stream_gripper_camera_compressed(use_ros_for_cameras=True) from stretch4_body."""
-    print("\n--- Benchmarking Gripper Camera stream_gripper_camera (stretch4_body ROS2) ---")
-    proc = start_ros_launch(["ros2", "launch", "stretch_core", "gripper_camera.launch.py", "use_system_timestamp:=false"])
-    if proc is None:
-        print("Could not start ROS2 gripper camera launch file. Skipping ROS benchmark.")
-        return None
-
-    try:
-        try:
-            from stretch4_body.subsystem.cameras.stream_cameras import stream_gripper_camera_compressed
-        except ImportError as e:
-            print(f"Failed to import stretch4_body camera modules: {e}")
-            return None
-
-        t_init_start = time.perf_counter()
-        try:
-            frame_generator = stream_gripper_camera_compressed(use_ros_for_cameras=True)
-        except Exception as e:
-            print(f"Failed to initialize stream_gripper_camera ROS2: {e}")
-            return None
-
-        print("Waiting for first frame (up to 15 seconds)...")
-        t_first_frame = None
-        first_frame_received = False
-        
-        t_start = time.monotonic()
-        while (time.monotonic() - t_start) < 15.0:
-            try:
-                frame = next(frame_generator)
-                if frame is not None and frame.right is not None:
-                    t_first_frame = time.perf_counter()
-                    first_frame_received = True
-                    break
-            except StopIteration:
-                break
-            except Exception as e:
-                print(f"Error getting frame: {e}")
-                break
-            time.sleep(0.05)
-
-        if not first_frame_received:
-            print("Timeout waiting for first frame from stream_gripper_camera ROS2.")
-            return None
-
-        init_latency = t_first_frame - t_init_start
-        print(f"First frame received! Initialization Latency: {init_latency:.3f} s")
-
-        timestamps_host = []
-        timestamps_sensor = []
-        seq_nums = []
-
-        t_end = time.monotonic() + duration
-     
-        for frame in frame_generator:
-            if frame is not None and frame.right is not None:
-                timestamps_host.append(time.monotonic())
-                timestamps_sensor.append(frame.right.timestamp)
-                seq_nums.append(frame.right.frame_number)
-             
-            if time.monotonic() >= t_end:
-                break
-
-        return compile_results(timestamps_host, timestamps_sensor, seq_nums, init_latency)
-    finally:
-        stop_ros_launch(proc)
 
 
 def compile_results(host_times, sensor_times, seq_nums, init_latency):
@@ -1104,22 +610,13 @@ def main():
         results["Head Left-Right Python (stretch4_body)"] = run_left_right_python(args.duration)
         time.sleep(3.0)
 
-        results["Head Left-Right ROS (stretch4_body)"] = run_left_right_ros(args.duration)
-        time.sleep(3.0)
-
         results["Head Left-Right-Center Python (stretch4_body)"] = run_left_right_center_python(args.duration)
-        time.sleep(3.0)
-
-        results["Head Left-Right-Center ROS (stretch4_body)"] = run_left_right_center_ros(args.duration)
         time.sleep(3.0)
 
     # 2. Benchmark Gripper Cameras
     if args.type in ["all", "gripper"]:
         results["Gripper Python (stretch4_body)"] = run_gripper_python(args.duration)
         time.sleep(3.0)
-
-        results["Gripper ROS (stretch4_body)"] = run_gripper_ros(args.duration)
-
 
     # 3. Regression
     if args.type in ["all", "regression"]:
@@ -1135,25 +632,15 @@ def main():
         else:
             print("stretch4_gripper_modeling_and_control path not found, skipping Gripper (stretch4_gripper_modeling_and_control) benchmark.")
 
-
     # 3. Benchmark RGB-D Cameras
     if args.type in ["all", "rgbd"]:
         results["Left RGBD Python (stretch4_body)"] = run_left_rgbd_python(args.duration)
         time.sleep(3.0)
 
-        results["Left RGBD ROS (stretch4_body)"] = run_left_rgbd_ros(args.duration)
-        time.sleep(3.0)
-
         results["Left-Right RGBD Python (stretch4_body)"] = run_left_right_rgbd_python(args.duration)
         time.sleep(3.0)
 
-        results["Left-Right RGBD ROS (stretch4_body)"] = run_left_right_rgbd_ros(args.duration)
-        time.sleep(3.0)
-
         results["Left-Right-Center RGBD Python (stretch4_body)"] = run_left_right_center_rgbd_python(args.duration)
-        time.sleep(3.0)
-
-        results["Left-Right-Center RGBD ROS (stretch4_body)"] = run_left_right_center_rgbd_ros(args.duration)
         time.sleep(3.0)
 
     # 4. Print Quantitative Performance Summary
@@ -1269,20 +756,14 @@ def test_camera_performance_regression():
 
     head_old = run_head_camera_old(duration, target_fps) if os.path.exists(OLD_RGBD_PATH) else None
     head_new = run_left_right_python(duration)
-    head_ros = run_left_right_ros(duration)
     head_center_new = run_left_right_center_python(duration)
-    head_center_ros = run_left_right_center_ros(duration)
 
     gripper_old = run_gripper_camera_old(duration, target_fps) if os.path.exists(OLD_GRIPPER_PATH) else None
     gripper_new = run_gripper_python(duration)
-    gripper_ros = run_gripper_ros(duration)
 
     left_rgbd_new = run_left_rgbd_python(duration)
-    left_rgbd_ros = run_left_rgbd_ros(duration)
     left_right_rgbd_new = run_left_right_rgbd_python(duration)
-    left_right_rgbd_ros = run_left_right_rgbd_ros(duration)
     left_right_center_rgbd_new = run_left_right_center_rgbd_python(duration)
-    left_right_center_rgbd_ros = run_left_right_center_rgbd_ros(duration)
 
     if (head_old is None and head_new is None and gripper_old is None and gripper_new is None and
             left_rgbd_new is None and left_right_rgbd_new is None and left_right_center_rgbd_new is None):
@@ -1309,14 +790,6 @@ def test_camera_performance_regression():
             has_failed = True
             failure_messages.append(f"Head Camera Latency too high: Realized={head_new['mean_latency_ms']:.1f}ms (expected <= 100ms)")
 
-    if head_ros:
-        if head_ros["fps"] < 25.0:
-            has_failed = True
-            failure_messages.append(f"Head Camera ROS FPS underperforming: Realized={head_ros['fps']:.1f} FPS (expected >= 25)")
-        if head_ros["mean_latency_ms"] > 150.0:
-            has_failed = True
-            failure_messages.append(f"Head Camera ROS Latency too high: Realized={head_ros['mean_latency_ms']:.1f}ms (expected <= 150ms)")
-
     if head_center_new:
         if head_center_new["fps"] < 25.0:
             has_failed = True
@@ -1324,14 +797,6 @@ def test_camera_performance_regression():
         if head_center_new["mean_latency_ms"] > 120.0:
             has_failed = True
             failure_messages.append(f"Head Center Camera Latency too high: Realized={head_center_new['mean_latency_ms']:.1f}ms (expected <= 120ms)")
-
-    if head_center_ros:
-        if head_center_ros["fps"] < 25.0:
-            has_failed = True
-            failure_messages.append(f"Head Center Camera ROS FPS underperforming: Realized={head_center_ros['fps']:.1f} FPS (expected >= 25)")
-        if head_center_ros["mean_latency_ms"] > 200.0:
-            has_failed = True
-            failure_messages.append(f"Head Center Camera ROS Latency too high: Realized={head_center_ros['mean_latency_ms']:.1f}ms (expected <= 200ms)")
 
     if gripper_old and gripper_new:
         latency_threshold = gripper_old["mean_latency_ms"] * 1.15
@@ -1351,14 +816,6 @@ def test_camera_performance_regression():
             has_failed = True
             failure_messages.append(f"Gripper Camera Latency too high: Realized={gripper_new['mean_latency_ms']:.1f}ms (expected <= 120ms)")
 
-    if gripper_ros:
-        if gripper_ros["fps"] < 25.0:
-            has_failed = True
-            failure_messages.append(f"Gripper Camera ROS FPS underperforming: Realized={gripper_ros['fps']:.1f} FPS (expected >= 25)")
-        if gripper_ros["mean_latency_ms"] > 600.0:
-            has_failed = True
-            failure_messages.append(f"Gripper Camera ROS Latency too high: Realized={gripper_ros['mean_latency_ms']:.1f}ms (expected <= 600ms)")
-
     if left_rgbd_new:
         if left_rgbd_new["fps"] < 10.0:
             has_failed = True
@@ -1366,14 +823,6 @@ def test_camera_performance_regression():
         if left_rgbd_new["mean_latency_ms"] > 250.0:
             has_failed = True
             failure_messages.append(f"Left RGBD Python Latency too high: Realized={left_rgbd_new['mean_latency_ms']:.1f}ms (expected <= 250ms)")
-
-    if left_rgbd_ros:
-        if left_rgbd_ros["fps"] < 10.0:
-            has_failed = True
-            failure_messages.append(f"Left RGBD ROS FPS underperforming: Realized={left_rgbd_ros['fps']:.1f} FPS (expected >= 10)")
-        if left_rgbd_ros["mean_latency_ms"] > 300.0:
-            has_failed = True
-            failure_messages.append(f"Left RGBD ROS Latency too high: Realized={left_rgbd_ros['mean_latency_ms']:.1f}ms (expected <= 300ms)")
 
     if left_right_rgbd_new:
         if left_right_rgbd_new["fps"] < 10.0:
@@ -1383,14 +832,6 @@ def test_camera_performance_regression():
             has_failed = True
             failure_messages.append(f"Left-Right RGBD Python Latency too high: Realized={left_right_rgbd_new['mean_latency_ms']:.1f}ms (expected <= 250ms)")
 
-    if left_right_rgbd_ros:
-        if left_right_rgbd_ros["fps"] < 10.0:
-            has_failed = True
-            failure_messages.append(f"Left-Right RGBD ROS FPS underperforming: Realized={left_right_rgbd_ros['fps']:.1f} FPS (expected >= 10)")
-        if left_right_rgbd_ros["mean_latency_ms"] > 300.0:
-            has_failed = True
-            failure_messages.append(f"Left-Right RGBD ROS Latency too high: Realized={left_right_rgbd_ros['mean_latency_ms']:.1f}ms (expected <= 300ms)")
-
     if left_right_center_rgbd_new:
         if left_right_center_rgbd_new["fps"] < 10.0:
             has_failed = True
@@ -1398,14 +839,6 @@ def test_camera_performance_regression():
         if left_right_center_rgbd_new["mean_latency_ms"] > 250.0:
             has_failed = True
             failure_messages.append(f"Left-Right-Center RGBD Python Latency too high: Realized={left_right_center_rgbd_new['mean_latency_ms']:.1f}ms (expected <= 250ms)")
-
-    if left_right_center_rgbd_ros:
-        if left_right_center_rgbd_ros["fps"] < 10.0:
-            has_failed = True
-            failure_messages.append(f"Left-Right-Center RGBD ROS FPS underperforming: Realized={left_right_center_rgbd_ros['fps']:.1f} FPS (expected >= 10)")
-        if left_right_center_rgbd_ros["mean_latency_ms"] > 300.0:
-            has_failed = True
-            failure_messages.append(f"Left-Right-Center RGBD ROS Latency too high: Realized={left_right_center_rgbd_ros['mean_latency_ms']:.1f}ms (expected <= 300ms)")
 
     assert not has_failed, "Performance regression or stand-alone underperformance detected:\n" + "\n".join(failure_messages)
 

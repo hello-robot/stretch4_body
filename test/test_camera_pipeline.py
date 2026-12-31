@@ -122,7 +122,7 @@ def test_show_rgb_cli_defaults(monkeypatch):
 
     # We mock parse_args to return custom values
     class MockArgs:
-        def __init__(self, left=False, right=False, center=False, left_right=False, left_right_center=False, gripper=False, camera_name=None, rerun=False, opencv=False, no_rotate=False, recording_directory=None, record_format=".mp4", show_fps=False, use_ros_for_cameras=False, rectify=False, crop=False, detect_aruco_marker_size=None, recording_chunk_seconds=DEFAULT_RECORDING_CHUNK_SECONDS):
+        def __init__(self, left=False, right=False, center=False, left_right=False, left_right_center=False, gripper=False, camera_name=None, rerun=False, opencv=False, no_rotate=False, recording_directory=None, record_format=".mp4", show_fps=False, rectify=False, crop=False, detect_aruco_marker_size=None, recording_chunk_seconds=DEFAULT_RECORDING_CHUNK_SECONDS):
             self.left = left
             self.right = right
             self.center = center
@@ -136,7 +136,6 @@ def test_show_rgb_cli_defaults(monkeypatch):
             self.recording_directory = recording_directory
             self.record_format = record_format
             self.show_fps = show_fps
-            self.use_ros_for_cameras = use_ros_for_cameras
             self.rectify = rectify
             self.crop = crop
             self.recording_chunk_seconds = recording_chunk_seconds
@@ -227,7 +226,6 @@ def test_show_rgb_cli_recording_options(monkeypatch, tmp_path):
             self.opencv = False
             self.no_rotate = False
             self.show_fps = False
-            self.use_ros_for_cameras = False
             self.rectify = False
             self.crop = False
             self.detect_aruco_marker_size = None
@@ -550,7 +548,6 @@ def test_recording_turns_the_display_off(monkeypatch, tmp_path):
             self.rerun = rerun
             self.opencv = opencv
             self.no_rotate = self.rectify = self.crop = self.show_fps = False
-            self.use_ros_for_cameras = False
             self.detect_aruco_marker_size = None
             self.record_format = ".mp4"
             self.recording_chunk_seconds = DEFAULT_RECORDING_CHUNK_SECONDS

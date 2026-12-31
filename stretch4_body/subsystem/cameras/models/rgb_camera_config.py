@@ -4,7 +4,7 @@
 every camera on the robot. `RGBCameras.<camera>.config` is how the rest of the codebase reads them.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING
 
 from stretch4_body.subsystem.cameras.enums.distortion_models import DistortionModels
@@ -32,6 +32,27 @@ class RGBCameraConfig:
     iso: int | None = None
     sync_threshold_ms: int = 15
     stereo_max_range_mm: int = 10000
+
+    def to_dict(self) -> dict:
+        """The configuration as plain JSON types, e.g. to send it to the Stretch Body Server. `camera_type` is
+        the name of the uncompressed camera, since whether frames are compressed is `is_compressed`."""
+        data = {field.name: getattr(self, field.name) for field in fields(self)}
+        data["camera_type"] = self.camera_type.base.name
+        data["distortion_model"] = None if self.distortion_model is None else self.distortion_model.name
+        data["image_size"] = list(self.image_size)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "RGBCameraConfig":
+        """The inverse of `to_dict()`."""
+        from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
+
+        data = dict(data)
+        data["camera_type"] = RGBCameras[data["camera_type"]]
+        if data.get("distortion_model") is not None:
+            data["distortion_model"] = DistortionModels[data["distortion_model"]]
+        data["image_size"] = tuple(data["image_size"])
+        return cls(**data)
 
 
 CAMERA_CONFIGS: dict[str, dict] = {
