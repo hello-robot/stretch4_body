@@ -21,6 +21,7 @@ import datetime
 class GripperCameraLuxonis(SyncedCamera):
     """Start a stream with the gripper left/right stereo cameras and the point cloud pipeline."""
     def __init__(self, left: RGBCameraConfig, right: RGBCameraConfig, enable_pointcloud: bool = False):
+        self._camera_health = {}
         self.do_sync_frames = True
         self.enable_pointcloud = enable_pointcloud
 
@@ -140,10 +141,12 @@ class GripperCameraLuxonis(SyncedCamera):
                     sequence_num = frame_depth_msg.getSequenceNum()
                     if frame_left_msg:
                         left_frame = LuxonisCameraAdapter.dai_message_to_image_frame(frame_left_msg)
+                        LuxonisCameraAdapter.record_health(self, left_frame, self.left)
                     else:
                         left_frame = empty_left_or_right_frame
                     if frame_right_msg:
                         right_frame = LuxonisCameraAdapter.dai_message_to_image_frame(frame_right_msg)
+                        LuxonisCameraAdapter.record_health(self, right_frame, self.right)
                     else:
                         right_frame = empty_left_or_right_frame
                     
