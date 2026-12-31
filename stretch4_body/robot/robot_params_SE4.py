@@ -1711,10 +1711,8 @@ nominal_params={
             'EOAStatusThread_Hz': 15.0,
             'BodyStatusThread_Hz': 25.0,
             'SystemMonitorThread_Hz': 15.0,
-            'SystemMonitorThread_monitor_downrate_int': 2,
             'SystemMonitorThread_trace_downrate_int': 1,
             'SystemMonitorThread_sentry_downrate_int': 1,
-            'use_monitor': 0,
             'use_trace': 0,
             'use_sentries': 1},
         'server': {
@@ -1729,8 +1727,6 @@ nominal_params={
             'enable_network_access': None,
         },
     },
-    'robot_monitor':{
-        'monitor_runstop': 1,},
     'robot_sentry':{
         'omnibase':{
             'fast_motion_allowed_on_stow':0},

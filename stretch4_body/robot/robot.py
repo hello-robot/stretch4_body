@@ -1,9 +1,6 @@
 #!/usr/bin/env python3
-import importlib
 import threading
 import signal
-import os
-import sys
 import traceback
 from serial import SerialException
 import time
@@ -400,15 +397,13 @@ class SystemMonitorThread(threading.Thread):
     """
     This thread runs at 25Hz.
     It updates the status data of the Devices.
-    It also steps the Sentry, Monitor functions
+    It also steps the Sentry and Trace functions
     """
 
     def __init__(self, robot, target_rate_hz=25.0):
         threading.Thread.__init__(self, name=self.__class__.__name__)
         self.robot = robot
         self.robot_update_rate_hz = target_rate_hz
-        self.monitor_downrate_int = int(robot.params['direct'][
-                                            'SystemMonitorThread_monitor_downrate_int'])  # Step the monitor at every Nth iteration
         self.trace_downrate_int = int(
             robot.params['direct']['SystemMonitorThread_trace_downrate_int'])  # Step the trace at every Nth iteration
         self.sentry_downrate_int = int(
@@ -422,9 +417,6 @@ class SystemMonitorThread(threading.Thread):
     def step(self):
         self.titr = self.titr + 1
         self.stats.mark_loop_start()
-        if self.robot.params['direct']['use_monitor']:
-            if (self.titr % self.monitor_downrate_int) == 0:
-                self.robot.monitor.step()
         if self.robot.params['direct']['use_trace']:
             if (self.titr % self.trace_downrate_int) == 0:
                 self.robot.trace.step()
