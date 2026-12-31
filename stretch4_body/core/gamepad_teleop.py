@@ -320,7 +320,7 @@ class GamePadTeleop(Device):
                         state['bottom_pad_pressed']
                     )
                     if is_movement_attempt:
-                        play_sound(get_sounds_dir()+f'/homing_required.wav')
+                        play_sound(get_sounds_dir()+('/missing_tool.wav' if tool_message else '/homing_required.wav'))
                         self.gamepad_controller.vibrate(duration_ms=400, strong_magnitude=1.0, weak_magnitude=1.0)
 
             if self.controller_state is None: # No control if gamepad not being controlled
@@ -673,6 +673,7 @@ class GamePadTeleop(Device):
                     return
                 tool_message = self._tool_message(robot)
                 if tool_message:
+                    play_sound(get_sounds_dir()+f'/missing_tool.wav')
                     self.logger.warning(tool_message)
                     return
                 self.do_single_beep(robot)
