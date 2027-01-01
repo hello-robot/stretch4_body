@@ -119,6 +119,9 @@ class SensorSource(ABC):
             # The driver is blocked waiting for a frame that is not coming. Closing the device unblocks it.
             self._close_device()
             self._thread.join(timeout=5.0)
+            if self._thread.is_alive():
+                logger.error(f"The {self.description} did not stop. It may keep its device until the Stretch Body "
+                             "Server restarts.")
         self._thread = None
 
     def _run(self, on_batch: Callable[[Batch], None], is_idle: Callable[[], bool]):

@@ -3,6 +3,7 @@ Adapter for connecting and controlling the Luxonis Short-Range stereo camera pai
 """
 
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
 import depthai as dai
@@ -40,9 +41,21 @@ class GripperCameraLuxonis(SyncedCamera):
         self.left_rectify_maps: RectifyMaps | None = None
         self.right_rectify_maps: RectifyMaps | None = None
 
+        self.has_imu = False
+        self._imu_stopped = threading.Event()
+        """Set once the camera starts closing, so IMU readings that still arrive are dropped instead of handed on."""
+
         self.pipeline, self.device = LuxonisCameraAdapter.create_pipeline(left.camera_device)
         self.camera = self.pipeline
+        try:
+            self._build_and_start(on_imu)
+        except Exception:
+            # The device is booted and claimed by now. Left open, it stays unavailable until this process exits.
+            self.stop()
+            raise
 
+    def _build_and_start(self, on_imu: Callable[[ImuSample], None] | None):
+        left, right = self.left, self.right
         self.left_camera_node, node_left, node_left_compressed = LuxonisCameraAdapter.create_camera_node(pipeline=self.pipeline, camera_config=left)
         self.right_camera_node, node_right, node_right_compressed = LuxonisCameraAdapter.create_camera_node(pipeline=self.pipeline, camera_config=right)
 
@@ -125,6 +138,8 @@ class GripperCameraLuxonis(SyncedCamera):
         imu.setMaxBatchReports(1)
 
         def handle(message: dai.IMUData):
+            if self._imu_stopped.is_set():
+                return
             for packet in message.packets:
                 acceleration, gyroscope, rotation = packet.acceleroMeter, packet.gyroscope, packet.rotationVector
                 on_imu(ImuSample(
@@ -205,8 +220,20 @@ class GripperCameraLuxonis(SyncedCamera):
                     logger.warning("No depth frame received.")
 
     def stop(self):
-        self.pipeline.stop()
-        self.device.close()
+        """Closes the device, even if stopping the pipeline fails. Safe to call more than once, and after
+        `__init__()` failed part way."""
+        # The IMU callback is not removed with removeCallback(), which could deadlock against a reading
+        # that is waiting for the GIL. It just stops handing readings on.
+        self._imu_stopped.set()
+        try:
+            self.pipeline.stop()
+        except Exception as error:
+            logger.warning(f"Could not stop the gripper camera pipeline cleanly: {error}")
+        finally:
+            try:
+                self.device.close()
+            except Exception as error:
+                logger.warning(f"Could not close the gripper camera device cleanly: {error}")
 
 
     def focus_roi(self, roi: list[int], camera_type: RGBCameras | None = None):
