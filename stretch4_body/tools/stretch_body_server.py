@@ -87,6 +87,35 @@ def print_sensor_status(sensors:dict|None):
         print(f"  {client_id}  {client['program']} (pid {client['pid']} on {client['host']}): {client['streams']}")
 
 
+def release_sensors() -> bool:
+    """Closes the cameras and lidars that the server keeps open but no program streams. Returns False if any stay open."""
+    from stretch4_body.subsystem.sensors.server_connection import SensorStatusQuery
+
+    query = SensorStatusQuery()
+    try:
+        return print_release_result(query.release())
+    finally:
+        query.close()
+
+
+def print_release_result(result:dict|None) -> bool:
+    """Prints what `SensorStatusQuery.release()` did. Returns False if a device is still open, or it failed."""
+    if result is None:
+        print(Fore.YELLOW + 'The sensor process is not responding.' + Style.RESET_ALL)
+        return False
+    if 'error' in result:
+        print(Fore.RED + f"Could not release the sensors: {result['error']}" + Style.RESET_ALL)
+        return False
+    if result['released']:
+        print(f"Released: {', '.join(result['released'])}. A camera can take a few seconds to be ready to open again.")
+    for device, programs in result['in_use'].items():
+        print(Fore.YELLOW + f"Left open, since it is being streamed: {device}, by {', '.join(programs) or 'a program'}."
+              + Style.RESET_ALL)
+    if not result['released'] and not result['in_use']:
+        print('No sensors were open.')
+    return not result['in_use']
+
+
 def init_logs(log_file:str):
 
     # Create all parent directories
@@ -557,6 +586,10 @@ def _parse_args():
     
     group.add_argument("--ping", help="Ping a running server",action="store_true")
     group.add_argument("--status", help="Prints status of the running server",action="store_true")
+    group.add_argument("--release_sensors", help="Close the cameras and lidars the server keeps open after the last "
+                                                 "program stops streaming them, e.g. to open one directly. Ones still "
+                                                 "being streamed stay open, and make this exit with 1.",
+                       action="store_true")
 
     parser.add_argument("--print", "--log", "--logs", dest="print", action="store_true",
                         help="Show the server log: follows it live while a server runs, otherwise opens the last session's full log")
@@ -762,6 +795,9 @@ def main() -> int:
 
     if args.status:
         print_status(robot_client)
+
+    if args.release_sensors:
+        return 0 if release_sensors() else 1
 
     ok = True
     try: 

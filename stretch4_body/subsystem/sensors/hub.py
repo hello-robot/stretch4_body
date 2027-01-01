@@ -244,6 +244,28 @@ class SensorHub:
             devices[name] = device
         return devices
 
+    def release(self) -> tuple[list[str], list[str]]:
+        """Closes every open device that no stream wants, without waiting `idle_close_s`, e.g. so that a program can
+        open one directly. A device that a stream wants stays open, since that stream would only open it again.
+
+        Returns the names of the devices it closed, and of the open ones it left open because they are wanted.
+        """
+        released, in_use = [], []
+        with self._open_lock:
+            wanted = {device_of(channel) for channel in self._wanted_channels()}
+            for name, source in self._sources.items():
+                if not source.running:
+                    continue
+                if name in wanted:
+                    in_use.append(name)
+                    continue
+                logger.info(f"Closing the {source.description}, since it was asked to release the sensors.")
+                source.close()
+                released.append(name)
+            if not any(source.running for source in self._sources.values()):
+                self._joint_states.stop()
+        return released, in_use
+
     def rest(self):
         """Stops recording joint states once no sensor is open. The next request starts it again."""
         if self._open_lock.acquire(blocking=False):

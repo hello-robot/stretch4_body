@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 import zmq
@@ -20,7 +21,7 @@ from stretch4_body.subsystem.sensors.errors import SensorTimeoutError
 from stretch4_body.subsystem.sensors.hub import IDLE_CLOSE_S, SensorHub
 from stretch4_body.subsystem.sensors.payloads import compress_for_network
 from stretch4_body.subsystem.sensors.server_connection import LEASE_TTL_S, PROTOCOL_VERSION, SensorStatusQuery
-from stretch4_body.subsystem.sensors.streams import StreamSpec
+from stretch4_body.subsystem.sensors.streams import StreamSpec, device_of
 from stretch4_body.subsystem.sensors.wire import pack, unpack
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,10 @@ class SensorServer:
                 self._client_streams[owner] = (streams, details)
             if request["kind"] == "status":
                 self._socket.send_multipart([identity, *pack({"kind": "status", "id": request_id, "status": self.status()})])
+            elif request["kind"] == "release":
+                # Closing a camera can take seconds, so it is not done on this thread, which serves every client.
+                self._in_flight[(identity, request_id)] = None
+                self._workers.submit(self._release, identity, request_id)
             elif request["kind"] == "next":
                 specs = [StreamSpec.from_dict(spec) for spec in request["specs"]]
                 after = {str(channel): float(timestamp) for channel, timestamp in request["after"].items()}
@@ -151,6 +156,23 @@ class SensorServer:
         except Exception as error:
             if not self._stop.is_set():
                 logger.warning(f"Could not answer a request for {', '.join(spec.name for spec in specs)}: {error}")
+            frames = pack(_error_reply(request_id, error))
+        with self._reply_lock:
+            self._reply_sender.send_multipart([identity, str(request_id).encode(), *frames], copy=False)
+
+    def _release(self, identity: bytes, request_id: int):
+        """Answers a request to release the sensors. See `SensorHub.release()`. `in_use` says which programs
+        use each device that was left open, as `name (pid N on host)`."""
+        try:
+            released, in_use = self._hub.release()
+            programs = defaultdict(list)
+            for streams, details in list(self._client_streams.values()):
+                for device in sorted({device_of(channel) for spec in streams for channel in spec.channels}):
+                    programs[device].append(f"{details['program']} (pid {details['pid']} on {details['host']})")
+            frames = pack({"kind": "released", "id": request_id, "released": released,
+                           "in_use": {device: programs[device] for device in in_use}})
+        except Exception as error:
+            logger.warning(f"Could not release the sensors: {error}")
             frames = pack(_error_reply(request_id, error))
         with self._reply_lock:
             self._reply_sender.send_multipart([identity, str(request_id).encode(), *frames], copy=False)

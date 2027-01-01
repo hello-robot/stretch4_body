@@ -23,7 +23,8 @@ from stretch4_body.subsystem.sensors.wire import pack, unpack
 
 logger = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
+"""Raise it whenever the client and server would misunderstand each other, e.g. when `StreamSpec.key` changes."""
 
 LEASE_TTL_S = 10.0
 """The server closes a client's sensors if it has not heard from it for this long."""
@@ -32,6 +33,8 @@ SERVER_SILENCE_S = 5.0
 """The server reports at least once a second while it works on a request, so this long means it is gone."""
 READ_AHEAD_S = 1.0
 """Keep fetching newer sets in the background for this long after the last `next()`."""
+RELEASE_TIMEOUT_S = 30.0
+"""Closing a Luxonis camera can take several seconds, and there are two."""
 
 
 def client_details() -> dict:
@@ -252,7 +255,8 @@ class ServerConnection:
 
 
 class SensorStatusQuery:
-    """Asks the sensor server which devices are open and which clients use them. Not thread safe.
+    """Asks the sensor server which devices are open and which clients use them, or to release the ones no client
+    uses. Not thread safe.
 
     The Stretch Body Server uses it to put that in `status['server']['sensors']`.
     """
@@ -269,18 +273,37 @@ class SensorStatusQuery:
 
     def fetch(self, timeout_s: float = 1.0) -> dict | None:
         """The server's answer, as `SensorServer.status()` gives it, or None if it did not answer in time."""
+        reply = self._request("status", timeout_s)
+        return reply.get("status") if reply is not None and reply.get("kind") == "status" else None
+
+    def release(self, timeout_s: float = RELEASE_TIMEOUT_S) -> dict | None:
+        """Closes the open devices that no client uses, right away. See `SensorHub.release()`.
+
+        Returns `{"released": [device, ...], "in_use": {device: [program, ...]}}`, or `{"error": message}`, or None if
+        the server did not answer in time.
+        """
+        reply = self._request("release", timeout_s)
+        if reply is None:
+            return None
+        if reply.get("kind") == "released":
+            return {"released": list(reply["released"]), "in_use": dict(reply["in_use"])}
+        return {"error": str(reply.get("message", reply))}
+
+    def _request(self, kind: str, timeout_s: float) -> dict | None:
+        """Sends a request, and returns the server's answer, or None if it did not answer in time."""
         if self._socket is None:
             self._socket = self._context.socket(zmq.DEALER)
             self._socket.connect(self._address)
         self._request_id += 1
         self._socket.send_multipart(pack({
-            "version": PROTOCOL_VERSION, "kind": "status", "owner": self._owner, "streams": [],
+            "version": PROTOCOL_VERSION, "kind": kind, "owner": self._owner, "streams": [],
             "id": self._request_id}))
         deadline = time.monotonic() + timeout_s
         while (remaining_s := deadline - time.monotonic()) > 0 and self._socket.poll(remaining_s * 1000):
             reply = unpack(self._socket.recv_multipart())
-            if reply.get("id") == self._request_id:  # Not a late answer to an earlier request.
-                return reply.get("status") if reply.get("kind") == "status" else None
+            # Not a late answer to an earlier request, nor word that the server is still working on this one.
+            if reply.get("id") == self._request_id and reply.get("kind") != "working":
+                return reply
         # Drops the request, so a server that comes back does not answer it to a later one.
         self._socket.close(linger=0)
         self._socket = None

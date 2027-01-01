@@ -1,4 +1,5 @@
 """The streams `SensorClient` offers, and the sensor channels each one is made of."""
+import functools
 import json
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -141,10 +142,14 @@ class StreamSpec:
         """The channels this stream wants captured as JPEG."""
         return frozenset(self.camera_channels) if self.is_compressed else frozenset()
 
-    @property
+    @functools.cached_property
     def key(self) -> str:
-        """Names the stream's payload. Streams that differ only in `is_compressed` get the same payload."""
-        return f"{self.name}|{','.join(self.lidars)}"
+        """Names the stream's payload, which streams with the same key share. Streams that differ only in
+        `is_compressed` get the same payload. Streams that differ in how their images are rotated do not, since the
+        rotation comes with the payload (`rotate_k`)."""
+        rotations = ",".join(f"{channel}:{json.loads(config).get('rotate_number_of_times')}"
+                             for channel, config in self.configs)
+        return f"{self.name}|{','.join(self.lidars)}|{rotations}"
 
     def to_dict(self) -> dict:
         return {"name": self.name, "lidars": list(self.lidars),

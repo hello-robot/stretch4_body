@@ -74,6 +74,7 @@ class FakeSource(SensorSource):
             # Level, accelerating to the right (x in the optical frame), with the reading number as its rate of turn.
             return ImuSample(0.0, np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, number]), LEVEL_OPTICAL_ORIENTATION)
         image = np.zeros((4, 6, 3), dtype=np.uint8)
+        image[0, 0] = 255  # Marks the top left corner, to tell rotations apart.
         if channel in self.compressed:
             jpeg = cv2.imencode(".jpg", image)[1].ravel()
             return SimpleNamespace(image=jpeg, frame_number=number, is_compressed=lambda: True)
@@ -479,6 +480,18 @@ def test_streams_may_differ_in_what_is_done_on_the_computer(client, sources):
     assert len(sources["head"].opened_with) == 1
 
 
+def test_streams_of_one_client_may_differ_in_rotation(client, sources):
+    unrotated = client.camera_left(config=RGBCameras.head_left.config_with(rotate_number_of_times=0))
+    turned = client.camera_left(config=RGBCameras.head_left.config_with(rotate_number_of_times=2))
+    for first, second, default in itertools.islice(zip(unrotated, turned, client.camera_left()), 3):
+        assert first.sync_id == second.sync_id == default.sync_id
+        assert first.data.image.shape == second.data.image.shape == (4, 6, 3)
+        assert first.data.image[0, 0, 0] == 255  # As captured.
+        assert second.data.image[-1, -1, 0] == 255  # Half a turn.
+        assert default.data.image.shape == (6, 4, 3) and default.data.image[-1, 0, 0] == 255  # A quarter turn.
+    assert len(sources["head"].opened_with) == 1
+
+
 def test_compression_round_trips_and_defaults_to_raw():
     spec = StreamSpec(SensorStreams.camera_left, is_compressed=True)
     assert StreamSpec.from_dict(spec.to_dict()) == spec
@@ -726,6 +739,46 @@ def test_sensor_process_reports_the_status_of_its_server(start_server, monkeypat
     finally:
         process.stop()
     assert not process.status["responding"]
+
+
+def test_release_closes_unused_sensors_right_away(start_server, sources):
+    start_server(idle_close_s=60.0)
+    query = server_connection.SensorStatusQuery()
+    try:
+        with SensorClient() as client:
+            stream, lidar = client.camera_left(), client.lidar_left()
+            next(zip(stream, lidar))
+            lidar.close()
+            time.sleep(0.2)  # For the lease to reach the server.
+            assert query.release() == {"released": ["lidar_left"], "in_use": {
+                "head": [f"{server_connection.client_details()['program']} (pid {os.getpid()} on {socket.gethostname()})"]}}
+            assert sources["head"].running and not sources["lidar_left"].running
+
+            stream.close()
+            time.sleep(0.2)  # For the lease to reach the server.
+            assert query.release() == {"released": ["head"], "in_use": {}}
+            assert not sources["head"].running
+            assert query.release() == {"released": [], "in_use": {}}
+
+            # Streaming again opens it again. The first frame may be one the client read ahead before the release.
+            frames = list(itertools.islice(client.camera_left(), 3))
+            assert frames[-1].data.image.shape == (6, 4, 3)
+            assert len(sources["head"].opened_with) == 2
+    finally:
+        query.close()
+
+
+def test_body_server_prints_what_was_released(capsys):
+    from stretch4_body.tools.stretch_body_server import print_release_result
+
+    assert print_release_result({"released": ["head", "lidar_left"], "in_use": {}})
+    assert "Released: head, lidar_left." in capsys.readouterr().out
+    assert not print_release_result({"released": [], "in_use": {"gripper": ["demo.py (pid 1234 on robot)"]}})
+    assert "Left open, since it is being streamed: gripper, by demo.py (pid 1234 on robot)." in capsys.readouterr().out
+    assert print_release_result({"released": [], "in_use": {}})
+    assert "No sensors were open." in capsys.readouterr().out
+    assert not print_release_result(None)
+    assert "not responding" in capsys.readouterr().out
 
 
 def test_body_server_prints_the_sensor_status(capsys):
