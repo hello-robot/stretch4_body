@@ -108,6 +108,7 @@ There are a few differences when the frames come from the server:
 * A camera can only be open with one configuration. A custom `config` or `configs` is passed on to the server, which raises an error while another program is streaming that camera with a different configuration.
 * `enable_pointcloud` isn't available from the server. If you pass it, the camera is opened directly and a warning is logged. This fails while another program is using that camera through the server.
 * The server keeps a camera open for 60 seconds after the last program stops streaming it, so streaming it again soon after doesn't wait for it to reopen. Opening it directly (`is_direct=True` or `enable_pointcloud`) fails during that time. Change the delay with `robot.server.sensor_idle_close_s` in `stretch_user_params.yaml`.
+* `stretch_body_server --status` shows which sensors the server has open, how long until an unused one closes, and which programs are streaming them. `stretch_status --fields robot.server.sensors` shows the same, and `RobotClient` has it in `status['server']['sensors']`.
 
 Pass `is_direct=True` to always open the camera yourself.
 

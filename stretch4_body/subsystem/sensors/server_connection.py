@@ -4,9 +4,13 @@ The client asks for each set of frames, rather than the server publishing them. 
 group is ever in flight, and a slow network lowers the frame rate instead of building up a delay.
 """
 import logging
+import os
 import queue
+import socket as net
+import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -28,6 +32,14 @@ SERVER_SILENCE_S = 5.0
 """The server reports at least once a second while it works on a request, so this long means it is gone."""
 READ_AHEAD_S = 1.0
 """Keep fetching newer sets in the background for this long after the last `next()`."""
+
+
+def client_details() -> dict:
+    """Who a client is, so that the Stretch Body Server's status can say which programs use the sensors."""
+    program = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] not in ("", "-c") else "python"
+    if program == "__main__.py":  # Run with `python -m package`.
+        program = os.path.basename(os.path.dirname(sys.argv[0]))
+    return {"program": program, "pid": os.getpid(), "host": net.gethostname()}
 
 
 @dataclass
@@ -78,6 +90,7 @@ class ServerConnection:
     def __init__(self, owner: str, ip_address: str | None):
         self._owner = owner
         self._ip_address = ip_address
+        self._details = client_details()
         if ip_address is None:
             self._address = f"ipc://{client_server.PORT_SENSORS}"
         else:
@@ -196,7 +209,7 @@ class ServerConnection:
 
     def _send(self, socket: zmq.Socket, kind: str, **fields):
         socket.send_multipart(pack({
-            "version": PROTOCOL_VERSION, "kind": kind, "owner": self._owner,
+            "version": PROTOCOL_VERSION, "kind": kind, "owner": self._owner, "client": self._details,
             "streams": [spec.to_dict() for spec in self._specs], **fields}))
 
     def _handle_reply(self, reply: dict):
@@ -236,3 +249,42 @@ class ServerConnection:
             if failed:
                 self._updated.notify_all()
         return failed
+
+
+class SensorStatusQuery:
+    """Asks the sensor server which devices are open and which clients use them. Not thread safe.
+
+    The Stretch Body Server uses it to put that in `status['server']['sensors']`.
+    """
+
+    def __init__(self, ip_address: str | None = None):
+        if ip_address is None:
+            self._address = f"ipc://{client_server.PORT_SENSORS}"
+        else:
+            self._address = f"tcp://{ip_address}:{client_server.TCP_PORT_SENSORS}"
+        self._owner = f"status-{uuid.uuid4().hex}"
+        self._context = zmq.Context()
+        self._socket: zmq.Socket | None = None
+        self._request_id = 0
+
+    def fetch(self, timeout_s: float = 1.0) -> dict | None:
+        """The server's answer, as `SensorServer.status()` gives it, or None if it did not answer in time."""
+        if self._socket is None:
+            self._socket = self._context.socket(zmq.DEALER)
+            self._socket.connect(self._address)
+        self._request_id += 1
+        self._socket.send_multipart(pack({
+            "version": PROTOCOL_VERSION, "kind": "status", "owner": self._owner, "streams": [],
+            "id": self._request_id}))
+        deadline = time.monotonic() + timeout_s
+        while (remaining_s := deadline - time.monotonic()) > 0 and self._socket.poll(remaining_s * 1000):
+            reply = unpack(self._socket.recv_multipart())
+            if reply.get("id") == self._request_id:  # Not a late answer to an earlier request.
+                return reply.get("status") if reply.get("kind") == "status" else None
+        # Drops the request, so a server that comes back does not answer it to a later one.
+        self._socket.close(linger=0)
+        self._socket = None
+        return None
+
+    def close(self):
+        self._context.destroy(linger=0)

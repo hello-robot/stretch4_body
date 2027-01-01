@@ -177,6 +177,27 @@ class SensorHub:
             cursor={channel: sample.timestamp for channel, sample in samples.items()},
         )
 
+    def device_status(self) -> dict[str, dict]:
+        """Each device's state, by name, for the Stretch Body Server's status.
+
+        `open`: Whether it is open. `channels`: What it delivers while open. `in_use`: Whether a stream wants it.
+        `closes_in_s`: For a device that is open and no longer wanted, how long it stays open. `error`: Why it
+        stopped, if it stopped on its own.
+        """
+        wanted = {device_of(channel) for channel in self._wanted_channels()}
+        now = time.monotonic()
+        devices = {}
+        for name, source in self._sources.items():
+            device = {"open": source.running, "channels": ", ".join(sorted(source.channels)), "in_use": name in wanted}
+            if source.running and name not in wanted:
+                with self._updated:
+                    idle_s = now - self._last_needed.get(name, now)
+                device["closes_in_s"] = round(max(self._idle_close_s - idle_s, 0.0), 1)
+            if source.error is not None:
+                device["error"] = str(source.error)
+            devices[name] = device
+        return devices
+
     def rest(self):
         """Stops recording joint states once no sensor is open. The next request starts it again."""
         if self._open_lock.acquire(blocking=False):

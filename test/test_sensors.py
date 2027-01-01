@@ -1,6 +1,7 @@
 """SensorClient and the sensor server, with fake devices: no robot or ROS needed."""
 import itertools
 import json
+import os
 import socket
 import threading
 import time
@@ -554,3 +555,103 @@ def test_sensor_process_is_restarted_if_it_crashes(monkeypatch):
     assert running.poll() is not None
     time.sleep(0.2)
     assert len(commands) == 2  # Stopping it on purpose does not bring it back.
+
+
+def test_status_lists_open_devices_and_the_clients_using_them(start_server, sources):
+    start_server(idle_close_s=5.0)
+    query = server_connection.SensorStatusQuery()
+    try:
+        with SensorClient() as client:
+            camera, lidars = client.camera_left(), client.lidar_both()
+            next(zip(camera, lidars))
+            status = query.fetch()
+            assert status["responding"] and status["num_clients"] == 1
+            assert status["devices"]["head"] == {"open": True, "channels": "head_left, head_right", "in_use": True}
+            assert status["devices"]["gripper"] == {"open": False, "channels": "", "in_use": False}
+            (details,) = status["clients"].values()
+            assert details["pid"] == os.getpid() and details["host"] == socket.gethostname()
+            assert details["streams"] == "camera_left, lidar_both"
+
+            camera.close()
+            lidars.close()
+            time.sleep(0.2)  # For the lease to reach the server.
+            status = query.fetch()
+            assert status["num_clients"] == 0
+            assert not status["devices"]["head"]["in_use"]
+            assert 0.0 < status["devices"]["head"]["closes_in_s"] <= 5.0  # Kept open for a while.
+    finally:
+        query.close()
+
+
+def test_status_names_the_lidar_of_a_head_rgbd_stream(client, start_server):
+    rgbd = client.rgbd_left(use_right_lidar=False)  # Leased, though not read: fake images make no RGB-D.
+    next(client.lidar_left(sync=False))
+    query = server_connection.SensorStatusQuery()
+    try:
+        (details,) = query.fetch()["clients"].values()
+        assert details["streams"] == "rgbd_left (left lidar), lidar_left"
+        rgbd.close()
+    finally:
+        query.close()
+
+
+def test_status_of_a_client_that_sends_no_details(client, tmp_path):
+    context = zmq.Context()
+    dealer = context.socket(zmq.DEALER)
+    dealer.connect(f"ipc://{tmp_path / 'sensors'}")
+    dealer.send_multipart(pack({"version": server_connection.PROTOCOL_VERSION, "kind": "lease", "owner": "old",
+                                "streams": [{"name": "lidar_left", "lidars": []}]}))
+    query = server_connection.SensorStatusQuery()
+    try:
+        for _ in range(20):
+            status = query.fetch()
+            if "old" in status["clients"]:
+                break
+        assert status["clients"]["old"] == {"program": "unknown", "pid": -1, "host": "unknown", "streams": "lidar_left"}
+    finally:
+        query.close()
+        context.destroy(linger=0)
+
+
+def test_status_query_without_a_server(monkeypatch, tmp_path):
+    monkeypatch.setattr("stretch4_body.core.client_server.PORT_SENSORS", str(tmp_path / "nobody"))
+    query = server_connection.SensorStatusQuery()
+    try:
+        assert query.fetch(timeout_s=0.1) is None
+    finally:
+        query.close()
+
+
+def test_sensor_process_reports_the_status_of_its_server(start_server, monkeypatch):
+    monkeypatch.setattr(sensor_server_module, "STATUS_PERIOD_S", 0.05)
+    monkeypatch.setattr(SensorServerProcess, "_launch", lambda self: setattr(
+        self, "_process", sensor_server_module.subprocess.Popen(["sleep", "60"])))
+    process = SensorServerProcess(host=None)
+    assert not process.status["responding"]
+    start_server()
+    process.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while not process.status["responding"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert process.status["responding"]
+    finally:
+        process.stop()
+    assert not process.status["responding"]
+
+
+def test_body_server_prints_the_sensor_status(capsys):
+    from stretch4_body.tools.stretch_body_server import print_sensor_status
+
+    print_sensor_status({
+        "responding": True, "num_clients": 1,
+        "devices": {"head": {"open": True, "channels": "head_left, head_right", "in_use": False, "closes_in_s": 42.0},
+                    "gripper": {"open": False, "channels": "", "in_use": False}},
+        "clients": {"3f2a9c1b": {"program": "demo.py", "pid": 1234, "host": "robot", "streams": "lidar_both"}},
+    })
+    printed = capsys.readouterr().out
+    assert "open (head_left, head_right), unused, closes in 42 s" in printed
+    assert "3f2a9c1b  demo.py (pid 1234 on robot): lidar_both" in printed
+
+    print_sensor_status({"responding": False, "num_clients": 0, "devices": {}, "clients": {}})
+    assert "not responding" in capsys.readouterr().out

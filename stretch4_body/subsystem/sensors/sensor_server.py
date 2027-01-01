@@ -19,7 +19,7 @@ from stretch4_body.core import client_server
 from stretch4_body.subsystem.sensors.errors import SensorTimeoutError
 from stretch4_body.subsystem.sensors.hub import IDLE_CLOSE_S, SensorHub
 from stretch4_body.subsystem.sensors.payloads import compress_for_network
-from stretch4_body.subsystem.sensors.server_connection import LEASE_TTL_S, PROTOCOL_VERSION
+from stretch4_body.subsystem.sensors.server_connection import LEASE_TTL_S, PROTOCOL_VERSION, SensorStatusQuery
 from stretch4_body.subsystem.sensors.streams import StreamSpec
 from stretch4_body.subsystem.sensors.wire import pack, unpack
 
@@ -29,6 +29,11 @@ PROGRESS_PERIOD_S = 1.0
 MAX_TIMEOUT_S = 60.0
 """Bounds how long one request can keep a worker busy."""
 RESTART_DELAY_S = 5.0
+STATUS_PERIOD_S = 1.0
+"""How often the Stretch Body Server asks the sensor process for its status."""
+STATUS_TIMEOUT_S = 1.0
+NOT_RESPONDING = {"responding": False, "num_clients": 0, "devices": {}, "clients": {}}
+"""The status of a sensor process that is not running, or did not answer."""
 NICENESS = 10
 """Lowers the priority of the sensor process, so the control loop gets the CPU first."""
 
@@ -47,6 +52,9 @@ class SensorServer:
         self._workers = ThreadPoolExecutor(max_workers=16, thread_name_prefix="SensorRequest")
         self._in_flight: dict[tuple[bytes, int], None] = {}
         self._clients: dict[str, float] = {}
+        """When each client that has streams was last heard from, by owner."""
+        self._client_streams: dict[str, tuple[list[StreamSpec], dict]] = {}
+        """The streams each client in `_clients` asked for last, and the `client_details()` it sent."""
 
         self._context = zmq.Context()
         self._socket = self._context.socket(zmq.ROUTER)
@@ -98,12 +106,17 @@ class SensorServer:
                 raise ValueError("The client and this robot have different versions of stretch4_body. Update both.")
             owner = str(request["owner"])
             streams = [StreamSpec.from_dict(spec) for spec in request["streams"]]
+            details = _client_details(request.get("client"))
             if streams and owner not in self._clients:
-                logger.info(f"Client {owner[:8]} connected.")
+                logger.info(f"Client {owner[:8]} ({details['program']}, pid {details['pid']} on {details['host']}) connected.")
             self._hub.set_lease(owner, streams, ttl_s=LEASE_TTL_S)
             if streams:
                 self._clients[owner] = time.monotonic()
-            if request["kind"] == "next":
+            if owner in self._clients:
+                self._client_streams[owner] = (streams, details)
+            if request["kind"] == "status":
+                self._socket.send_multipart([identity, *pack({"kind": "status", "id": request_id, "status": self.status()})])
+            elif request["kind"] == "next":
                 specs = [StreamSpec.from_dict(spec) for spec in request["specs"]]
                 after = {str(channel): float(timestamp) for channel, timestamp in request["after"].items()}
                 timeout_s = min(float(request["timeout_s"]), MAX_TIMEOUT_S)
@@ -113,6 +126,20 @@ class SensorServer:
         except Exception as error:
             logger.warning(f"Ignored a bad request: {error!r}")
             self._socket.send_multipart([identity, *pack(_error_reply(request_id, error))])
+
+    def status(self) -> dict:
+        """What the Stretch Body Server reports in `status['server']['sensors']`.
+
+        `devices` is `SensorHub.device_status()`. `clients` has every program with streams open, by the start of
+        its id, with the program's name, its process id and the computer it runs on, and its streams.
+        """
+        clients = {}
+        for owner in self._clients:
+            streams, details = self._client_streams.get(owner, ([], {}))
+            if streams:
+                clients[owner[:8]] = {**details, "streams": ", ".join(dict.fromkeys(_describe(spec) for spec in streams))}
+        return {"responding": True, "num_clients": len(clients), "devices": self._hub.device_status(),
+                "clients": clients}
 
     def _answer(self, identity: bytes, request_id: int, specs: list[StreamSpec], after: dict[str, float],
                 timeout_s: float, is_over_network: bool):
@@ -133,8 +160,24 @@ class SensorServer:
             if time.monotonic() - last_heard > LEASE_TTL_S:
                 logger.info(f"Client {owner[:8]} disconnected.")
                 del self._clients[owner]
+                self._client_streams.pop(owner, None)
         if not self._clients:
             self._hub.rest()
+
+
+def _client_details(details) -> dict:
+    """The `client_details()` a client sent, checked, since it may come from another computer."""
+    try:
+        return {"program": str(details["program"])[:64], "pid": int(details["pid"]), "host": str(details["host"])[:64]}
+    except (KeyError, TypeError, ValueError):
+        return {"program": "unknown", "pid": -1, "host": "unknown"}  # A client from before these were sent.
+
+
+def _describe(spec: StreamSpec) -> str:
+    """A stream as the status lists it: its name, and the lidars a head RGB-D stream uses if not both."""
+    if spec.lidars and len(spec.lidars) < 2:
+        return f"{spec.name} ({spec.lidars[0]} lidar)"
+    return spec.name
 
 
 def _error_reply(request_id: int, error: Exception) -> dict:
@@ -149,6 +192,9 @@ class SensorServerProcess:
         self._stopping = threading.Event()
         self._process: subprocess.Popen | None = None
         self._supervisor: threading.Thread | None = None
+        self._stop_polling = threading.Event()
+        self.status: dict = NOT_RESPONDING
+        """The sensor process's latest `SensorServer.status()`, refreshed every `STATUS_PERIOD_S`."""
 
     @property
     def pid(self) -> int | None:
@@ -159,9 +205,14 @@ class SensorServerProcess:
         self._launch()
         self._supervisor = threading.Thread(target=self._supervise, name="SensorServerSupervisor", daemon=True)
         self._supervisor.start()
+        self._stop_polling = threading.Event()  # Its own, so a poller that has not noticed a stop() yet still ends.
+        threading.Thread(target=self._poll_status, args=(self._stop_polling,), name="SensorServerStatus",
+                         daemon=True).start()
 
     def stop(self):
         self._stopping.set()
+        self._stop_polling.set()
+        self.status = NOT_RESPONDING
         if self._process is None:
             return
         self._process.terminate()
@@ -180,6 +231,20 @@ class SensorServerProcess:
         if self._host is not None:
             command += ["--host", self._host.strip()]
         self._process = subprocess.Popen(command)
+
+    def _poll_status(self, stop: threading.Event):
+        query = SensorStatusQuery()
+        try:
+            while not stop.wait(STATUS_PERIOD_S):
+                try:
+                    status = query.fetch(STATUS_TIMEOUT_S)
+                except Exception as error:
+                    logger.debug(f"Could not get the sensor process's status: {error!r}")
+                    status = None
+                if not stop.is_set():
+                    self.status = status if status is not None else NOT_RESPONDING
+        finally:
+            query.close()
 
     def _supervise(self):
         process = self._process

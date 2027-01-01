@@ -52,10 +52,37 @@ def print_status(robot_client):
     print('Running on user:    ' +f'{StretchBodyServer.get_server_owning_user()}')
     print('Running as a daemon: ' + f'{"Yes" if daemon_is_running() else "No"}')
     print('Daemon is installed: ' + f'{"Yes" if daemon_is_installed() else "No"}')
+    print("")
+    print_sensor_status(robot_client.status['server'].get('sensors'))
 
     print("")
     print("Use `stretch_body_server --logs` to view the latest logs.")
     print("")
+
+
+def print_sensor_status(sensors:dict|None):
+    """Prints status['server']['sensors']: the devices the sensor process has open, and the programs streaming them."""
+    print('---- Sensors ----')
+    if sensors is None:
+        print('Not reported by this version of the server.')
+        return
+    if not sensors['responding']:
+        print(Fore.YELLOW + 'The sensor process is not responding.' + Style.RESET_ALL)
+        return
+    print('Devices:')
+    for name, device in sensors['devices'].items():
+        if device['open']:
+            state = f"open ({device['channels']})"
+            if 'closes_in_s' in device:
+                state += f", unused, closes in {device['closes_in_s']:.0f} s"
+        elif 'error' in device:
+            state = Fore.RED + f"stopped: {device['error']}" + Style.RESET_ALL
+        else:
+            state = 'opening' if device['in_use'] else 'closed'
+        print(f'  {name:<12} {state}')
+    print(f"Clients: {sensors['num_clients']}")
+    for client_id, client in sensors['clients'].items():
+        print(f"  {client_id}  {client['program']} (pid {client['pid']} on {client['host']}): {client['streams']}")
 
 
 def init_logs(log_file:str):
@@ -157,7 +184,8 @@ Each line is formatted as:
 
 On the robot itself, `stretch_body_server --logs` follows the log of the running
 session (or opens the last session's log when no server is running), and
-`stretch_body_server --status` shows the server's control loop rate and daemon state.
+`stretch_body_server --status` shows the server's control loop rate, daemon state, and which sensors
+are open and the programs streaming them.
 
 For a full diagnostics bundle -- these logs plus system checks, the robot's USB
 device listing and the `stretch_status` telemetry history -- run:

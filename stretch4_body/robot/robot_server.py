@@ -88,7 +88,8 @@ class RobotServer(RobotCore):
                                 'state': self.state, 
                                 'lease_holder': self.server.lease_holder_id, 
                                 'lease_holder_priority': self.server.lease_holder_priority,
-                                'lease_expiry': self.server.lease_expiry}
+                                'lease_expiry': self.server.lease_expiry,
+                                'sensors': self.sensor_process.status} # Devices open in the sensor process, and the programs using them
         self.status['routines']=self.routine_manager.status
         self.status['server']['status_id'] =0
         self.status['safety_layer']={
@@ -329,6 +330,7 @@ class RobotServer(RobotCore):
         self.status['server']['lease_holder'] = str(self.server.lease_holder_id)
         self.status['server']['lease_holder_priority'] = str(self.server.lease_holder_priority)
         self.status['server']['lease_expiry'] = self.server.lease_expiry
+        self.status['server']['sensors'] = self.sensor_process.status
         
         self.server.publish_status(self.status)
 
