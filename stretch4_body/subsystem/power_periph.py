@@ -856,6 +856,8 @@ class PowerPeriphBase(PowerPeriphPowerMgmt,PowerPeriphPeriphControl,PowerPeriphT
             self.logger.error('Failed to start PowerPeriph')
             return False
         except Exception as e:
+            # stop() does nothing unless hw_valid: close the port and release its lock now
+            self.transport.stop()
             self.hw_valid = False
             self.logger.error('Failed to start PowerPeriph: %s', e)
             return False

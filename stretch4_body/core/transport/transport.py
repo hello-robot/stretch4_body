@@ -48,25 +48,46 @@ class Transport(TransportPySerial):
             self.transport_c = None
 
         self.device_name=self.port_name[self.port_name.rfind('/')+1:]
+        # Whether this transport took the device's transport_filelock, so stop() releases only its own
+        self._holds_filelock = False
+
+    def _take_filelock(self):
+        """Take the device's transport_filelock. Returns True if this transport now holds it."""
+        if not hello_utils.acquire_transport_filelock(self.device_name):
+            return False
+        self._holds_filelock = True
+        return True
 
     def startup(self):
-        if not hello_utils.acquire_transport_filelock(self.device_name):
+        if not self._take_filelock():
             self.logger.error(f"""Unable for {self.device_name} to acquire transport_filelock.
 Server or other process may already be running.
 Try running stretch_body_server --kill""")
             return False
 
-        success = TransportPySerial.startup(self)
-        if self.use_c_backend:
-            x=self.transport_c.startup()
-            success = success and x
-            if success:
-                y=self.transport_c.start_nonblocking_thread()
-                success = success and y
+        # A device that fails to start is not stopped by its owner (e.g. Stepper.stop() returns when
+        # not hw_valid), so close what was opened and release the lock here: otherwise this process
+        # keeps the device from every other one, e.g. a stretch_body_server started after a failed
+        # open of a board that was briefly off USB.
+        try:
+            success = TransportPySerial.startup(self)
+            if self.use_c_backend:
+                x=self.transport_c.startup()
+                success = success and x
+                if success:
+                    y=self.transport_c.start_nonblocking_thread()
+                    success = success and y
+        except BaseException:
+            self.stop()
+            raise
+        if not success:
+            self.stop()
         return success
 
     def stop(self):
-        hello_utils.free_transport_filelock(self.device_name)
+        if self._holds_filelock:
+            hello_utils.free_transport_filelock(self.device_name)
+            self._holds_filelock = False
         TransportPySerial.stop(self)
         if self.use_c_backend:
             self.transport_c.stop_nonblocking_thread()
