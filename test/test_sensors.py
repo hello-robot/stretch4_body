@@ -30,7 +30,8 @@ from stretch4_body.subsystem.sensors.joint_states import extract_joint_states
 from stretch4_body.subsystem.sensors.frames import SyncedImageFrame
 from stretch4_body.subsystem.sensors.payloads import ImageDecoder, ImageOptions
 from stretch4_body.subsystem.sensors.sensor_server import SensorServer, SensorServerProcess
-from stretch4_body.subsystem.sensors.sources import LidarPoints, SensorSource
+from stretch4_body.subsystem.sensors.sources import Jpeg, LidarPoints, SensorSource
+from stretch4_body.subsystem.sensors.streams import SensorStreams, StreamSpec
 from stretch4_body.subsystem.sensors.sync import LidarClock, Sample, select_synced, system_clock_offset, to_monotonic
 from stretch4_body.subsystem.sensors.wire import pack, unpack
 
@@ -48,12 +49,14 @@ class FakeSource(SensorSource):
         self.always, self.optional, self.rate_hz = frozenset(always), frozenset(optional), rate_hz
         self.opened_with = []
         self.configs_opened_with = []
+        self.jpeg_opened_with = []
         self.fail_with = None
         self.frozen = False
 
-    def _open_device(self, channels, configs):
+    def _open_device(self, channels, configs, jpeg):
         self.opened_with.append(self.always | (channels & self.optional))
         self.configs_opened_with.append(configs)
+        self.jpeg_opened_with.append({channel: settings for channel, settings in jpeg.items() if channel in self.opened_with[-1]})
         return self.opened_with[-1]
 
     def _read(self):
@@ -64,14 +67,16 @@ class FakeSource(SensorSource):
             now = time.monotonic()
             yield None if self.frozen else [(channel, now, self._frame(channel, number)) for channel in self.channels]
 
-    @staticmethod
-    def _frame(channel, number):
+    def _frame(self, channel, number):
         if channel.startswith("lidar_"):
             return LidarPoints(np.full((5, 3), number, dtype=np.float32), np.zeros(5, dtype=np.uint8))
         if channel == "gripper_imu":
             # Level, accelerating to the right (x in the optical frame), with the reading number as its rate of turn.
             return ImuSample(0.0, np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, number]), LEVEL_OPTICAL_ORIENTATION)
         image = np.zeros((4, 6, 3), dtype=np.uint8)
+        if channel in self.compressed:
+            jpeg = cv2.imencode(".jpg", image)[1].ravel()
+            return SimpleNamespace(image=jpeg, frame_number=number, is_compressed=lambda: True)
         return SimpleNamespace(image=image, frame_number=number, is_compressed=lambda: False)
 
     def _close_device(self):
@@ -414,6 +419,75 @@ def test_configuration_must_fit_the_stream(client):
         client.camera_left_right(configs={RGBCameras.head_left: RGBCameras.head_right.config})
 
 
+def test_cameras_are_captured_raw_unless_a_stream_wants_jpeg(client, sources):
+    frame = next(client.camera_left(is_run_pipeline=False))
+    assert frame.data.image.shape == (4, 6, 3)
+    assert sources["head"].jpeg_opened_with == [{}]
+
+
+def test_compressed_stream_gets_jpeg_from_the_camera(client, sources):
+    frame = next(client.camera_left_compressed(is_run_pipeline=False))
+    assert frame.data.is_compressed() and frame.data.image.ndim == 1
+    # Only the camera that was asked for is compressed. The other head camera stays raw.
+    assert sources["head"].jpeg_opened_with == [{"head_left": Jpeg(is_lossless=False, quality=90)}]
+
+
+def test_jpeg_takes_priority_and_raw_returns_once_no_stream_wants_jpeg(client, sources):
+    raw = client.camera_left(is_run_pipeline=False)
+    next(raw)
+    with SensorClient() as other:
+        compressed = other.camera_left_compressed(is_run_pipeline=False)
+        assert next(compressed).data.is_compressed()
+        assert set(sources["head"].jpeg_opened_with[-1]) == {"head_left"}
+        frame = next(raw)  # Decoded from the JPEG the other program asked for.
+        assert not frame.data.is_compressed() and frame.data.image.shape == (4, 6, 3)
+        compressed.close()
+        time.sleep(0.5)  # The other client lets go of the camera in the background.
+        next(raw)
+    assert sources["head"].jpeg_opened_with == [{}, {"head_left": Jpeg(False, 90)}, {}]
+
+
+def test_raw_and_compressed_streams_of_one_client_share_the_jpeg(client, sources):
+    raw, compressed = next(zip(client.camera_left(is_run_pipeline=False), client.camera_left_compressed(is_run_pipeline=False)))
+    assert raw.data.image.shape == (4, 6, 3) and compressed.data.image.ndim == 1
+    assert raw.stream == "camera_left" and compressed.stream == "camera_left_compressed"
+    assert len(sources["head"].opened_with) == 1
+
+
+def test_best_jpeg_quality_wins(client, sources):
+    with SensorClient() as other:
+        low = client.camera_left_compressed(config=RGBCameras.head_left.config_with(jpeg_quality=70))
+        next(low)
+        high = other.camera_left_compressed(config=RGBCameras.head_left.config_with(jpeg_quality=95))
+        next(high)
+        # A raw stream's JPEG settings are not used, since it did not ask for JPEG.
+        next(other.camera_left(config=RGBCameras.head_left.config_with(is_lossless=True)))
+        assert sources["head"].jpeg_opened_with == [{"head_left": Jpeg(False, 70)}, {"head_left": Jpeg(False, 95)}]
+        high.close()
+        time.sleep(0.5)  # The other client lets go of the camera in the background.
+        next(low)
+    assert sources["head"].jpeg_opened_with[-1] == {"head_left": Jpeg(False, 70)}
+
+
+def test_streams_may_differ_in_what_is_done_on_the_computer(client, sources):
+    with SensorClient() as other:
+        unrotated = client.camera_left(config=RGBCameras.head_left.config_with(rotate_number_of_times=0))
+        assert next(unrotated).data.image.shape == (4, 6, 3)
+        assert next(other.camera_left()).data.image.shape == (6, 4, 3)
+        assert next(other.camera_left(is_rotate=False)).data.image.shape == (4, 6, 3)
+        assert next(unrotated).data.image.shape == (4, 6, 3)
+    assert len(sources["head"].opened_with) == 1
+
+
+def test_compression_round_trips_and_defaults_to_raw():
+    spec = StreamSpec(SensorStreams.camera_left, is_compressed=True)
+    assert StreamSpec.from_dict(spec.to_dict()) == spec
+    old = {"name": "camera_left", "lidars": [], "configs": []}  # From a client that predates compression.
+    assert not StreamSpec.from_dict(old).is_compressed
+    with pytest.raises(ValueError, match="no camera to compress"):
+        StreamSpec(SensorStreams.lidar_left, is_compressed=True)
+
+
 def _image_payload(camera="head_left", shape=(100, 200), is_compressed=True):
     image = np.random.default_rng(0).integers(0, 255, (*shape, 3), dtype=np.uint8)
     pixels = cv2.imencode(".jpg", image)[1].ravel() if is_compressed else image
@@ -489,7 +563,7 @@ def test_wire_round_trip_sends_shared_arrays_once():
     assert decoded["d"] == 1.5 and decoded["e"] is None
 
 
-def test_streams_over_the_network(start_server):
+def test_streams_over_the_network(start_server, sources):
     start_server(host="127.0.0.1")
     with SensorClient("127.0.0.1") as client:
         streams = client.camera_left(), client.camera_gripper_depth(), client.lidar_both(), client.imu_gripper()
@@ -501,6 +575,8 @@ def test_streams_over_the_network(start_server):
             assert left.data.image.shape == (6, 4, 3)
             assert lidar.data.left.points.shape == (5, 3)
             assert "lift" in left.joint_states
+    # Raw images would not fit through the network.
+    assert set(sources["head"].jpeg_opened_with[-1]) == {"head_left"}
 
 
 def test_network_access_is_off_by_default(start_server, monkeypatch):
@@ -583,6 +659,18 @@ def test_status_lists_open_devices_and_the_clients_using_them(start_server, sour
         query.close()
 
 
+def test_status_shows_which_cameras_are_jpeg(client, start_server):
+    next(client.camera_left_compressed())
+    query = server_connection.SensorStatusQuery()
+    try:
+        status = query.fetch()
+        assert status["devices"]["head"]["jpeg"] == "head_left (quality 90)"
+        (details,) = status["clients"].values()
+        assert details["streams"] == "camera_left_compressed"
+    finally:
+        query.close()
+
+
 def test_status_names_the_lidar_of_a_head_rgbd_stream(client, start_server):
     rgbd = client.rgbd_left(use_right_lidar=False)  # Leased, though not read: fake images make no RGB-D.
     next(client.lidar_left(sync=False))
@@ -645,12 +733,13 @@ def test_body_server_prints_the_sensor_status(capsys):
 
     print_sensor_status({
         "responding": True, "num_clients": 1,
-        "devices": {"head": {"open": True, "channels": "head_left, head_right", "in_use": False, "closes_in_s": 42.0},
+        "devices": {"head": {"open": True, "channels": "head_left, head_right", "in_use": False, "closes_in_s": 42.0,
+                             "jpeg": "head_left (quality 90)"},
                     "gripper": {"open": False, "channels": "", "in_use": False}},
         "clients": {"3f2a9c1b": {"program": "demo.py", "pid": 1234, "host": "robot", "streams": "lidar_both"}},
     })
     printed = capsys.readouterr().out
-    assert "open (head_left, head_right), unused, closes in 42 s" in printed
+    assert "open (head_left, head_right), JPEG: head_left (quality 90), unused, closes in 42 s" in printed
     assert "3f2a9c1b  demo.py (pid 1234 on robot): lidar_both" in printed
 
     print_sensor_status({"responding": False, "num_clients": 0, "devices": {}, "clients": {}})

@@ -56,15 +56,22 @@ def _to_image_frame(payload: dict, _decoded: dict) -> ImageFrame:
     )
 
 
+def _is_compressed(camera_type: RGBCameras, config: RGBCameraConfig | None) -> bool:
+    """Whether opening the camera directly would give JPEG: a `*_compressed` camera, or a configuration that says so."""
+    return camera_type.config_or(config).is_compressed
+
+
 def _open_stream(client: SensorClient, camera_type: RGBCameras, sync: bool, config: RGBCameraConfig | None) -> SensorStream[ImageFrame]:
+    """Asks for JPEG only for cameras that would give JPEG if opened directly."""
     configs = {camera_type.base: config} if config is not None else None
     return client._stream(SENSOR_STREAMS[camera_type.base], sync=sync, timeout=10.0, configs=configs,
-                          decoder=_to_image_frame)
+                          decoder=_to_image_frame, is_compressed=_is_compressed(camera_type, config))
 
 
-def _uncompress_if_needed(frame: ImageFrame, camera_type: RGBCameras) -> ImageFrame:
-    """The server always captures JPEG. Decodes it for cameras that are normally captured raw."""
-    if frame.is_compressed() and not camera_type.config.is_compressed:
+def _uncompress_if_needed(frame: ImageFrame, is_compressed: bool) -> ImageFrame:
+    """The frame as opening the camera directly gives it. The server sends JPEG while any program wants the camera
+    compressed, so frames of a camera that was not asked for compressed may need decoding."""
+    if frame.is_compressed() and not is_compressed:
         frame.uncompress()
     return frame
 
@@ -75,6 +82,7 @@ class SensorClientCameraAdapter(CameraAdapter):
     def open(self):
         self.client = SensorClient()
         self.camera_type = self.camera_config.camera_type
+        self.is_compressed = _is_compressed(self.camera_type, self.camera_config)
         self.stream = _open_stream(self.client, self.camera_type, sync=False, config=self.camera_config)
 
     def is_open(self):
@@ -87,7 +95,7 @@ class SensorClientCameraAdapter(CameraAdapter):
 
     def get_frames(self) -> Generator[ImageFrame, None, None]:
         for frame in self.stream:
-            yield _uncompress_if_needed(frame.data, self.camera_type)
+            yield _uncompress_if_needed(frame.data, self.is_compressed)
 
 
 class SensorClientSyncedCamera(SyncedCamera):
@@ -102,6 +110,7 @@ class SensorClientSyncedCamera(SyncedCamera):
         left, right = ((RGBCameras.gripper_left, RGBCameras.gripper_right) if self.is_gripper
                        else (RGBCameras.left(), RGBCameras.right()))
         self.camera_types = [camera_type.matching_variant_of(camera) for camera in (left, right)]
+        self.is_compressed = [_is_compressed(camera, configs.get(camera.base)) for camera in self.camera_types]
         self.streams = [_open_stream(self.client, camera, sync=True, config=configs.get(camera.base))
                         for camera in self.camera_types]
         if self.is_gripper:
@@ -113,6 +122,7 @@ class SensorClientSyncedCamera(SyncedCamera):
         self.center_type = self.center_stream = None
         if camera_type.base == RGBCameras.synced_left_right_center():
             self.center_type = camera_type.matching_variant_of(RGBCameras.center())
+            self.is_center_compressed = _is_compressed(self.center_type, configs.get(self.center_type.base))
             self.center_stream = _open_stream(self.client, self.center_type, sync=False,
                                               config=configs.get(self.center_type.base))
 
@@ -143,7 +153,7 @@ class SensorClientSyncedCamera(SyncedCamera):
     def get_frames(self) -> Generator[SyncedImageFrame, None, None]:
         for frames in zip(*self.streams):
             left, right = self.decoders.map(
-                _uncompress_if_needed, [frame.data for frame in frames[:2]], self.camera_types)
+                _uncompress_if_needed, [frame.data for frame in frames[:2]], self.is_compressed)
 
             if self.is_gripper:
                 yield SyncedImageFrame(timestamp=right.timestamp, left=left, right=right, depth=frames[2].data)
@@ -163,7 +173,7 @@ class SensorClientSyncedCamera(SyncedCamera):
         if self.center_being_decoded is None:
             frame = self.center_stream.poll()
             if frame is not None:
-                self.center_being_decoded = self.decoders.submit(_uncompress_if_needed, frame.data, self.center_type)
+                self.center_being_decoded = self.decoders.submit(_uncompress_if_needed, frame.data, self.is_center_compressed)
         return center
 
 

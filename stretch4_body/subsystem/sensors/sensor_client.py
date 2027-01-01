@@ -20,7 +20,7 @@ from stretch4_body.subsystem.sensors.frames import (
     SyncedImageFrame,
     SyncedLidarFrame,
 )
-from stretch4_body.subsystem.sensors.streams import LIDARS, SensorStreams, StreamSpec
+from stretch4_body.subsystem.sensors.streams import CAMERA_CHANNELS, LIDARS, SensorStreams, StreamSpec
 
 if TYPE_CHECKING:
     from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
@@ -186,9 +186,13 @@ class SensorClient:
 
     Devices open when the first frame is read, and close once no stream has used them for
     `robot.server.sensor_idle_close_s` (60 s by default, in the robot parameters). The
-    Stretch Body Server owns them, so any number of programs can use the same sensor at once. It captures
-    every camera as JPEG, so images from the streams without `_compressed` have been through JPEG
-    compression as well, at the configuration's `jpeg_quality`.
+    Stretch Body Server owns them, so any number of programs can use the same sensor at once.
+
+    A camera is captured as JPEG, encoded on the camera, while any `*_compressed()` stream of it is open, in
+    any program. The streams of it without `_compressed` then get that JPEG decoded, so their images have been
+    through JPEG compression at the configuration's `jpeg_quality`. While no stream wants it compressed, it is
+    captured raw. The camera reopens when that changes, which takes a few seconds. A client on another computer
+    (`ip_address`) always asks for JPEG, since raw images are too much for the network.
 
     `ip_address` is the robot to connect to, or None for this computer. A `SensorClient` also works without
     a `RobotClient`, and on computers that are not set up as a robot.
@@ -353,7 +357,8 @@ class SensorClient:
             is_run_pipeline=is_run_pipeline,
         )
         name = f"{stream.name}{COMPRESSED_SUFFIX}" if is_compressed else stream.name
-        return self._stream(stream, sync, timeout, configs=configs, decoder=ImageDecoder(options), name=name)
+        return self._stream(stream, sync, timeout, configs=configs, decoder=ImageDecoder(options), name=name,
+                            is_compressed=is_compressed)
 
     def _start_rgbd(self, stream: SensorStreams, config: "RGBCameraConfig|None", is_rotate: bool, use_left_lidar: bool, use_right_lidar: bool, sync: bool, timeout: float) -> SensorStream[RGBDFrame]:
         return self._stream(stream, sync, timeout, is_rotate=is_rotate, use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, configs=_configs_of(config))
@@ -361,11 +366,16 @@ class SensorClient:
     def _stream(self, stream: SensorStreams, sync: bool, timeout: float, is_rotate: bool = True,
                 use_left_lidar: bool = False, use_right_lidar: bool = False,
                 configs: "dict[RGBCameras, RGBCameraConfig] | None" = None,
-                decoder: Callable[[dict, dict], T] | None = None, name: str | None = None) -> SensorStream:
+                decoder: Callable[[dict, dict], T] | None = None, name: str | None = None,
+                is_compressed: bool = False) -> SensorStream:
         """`decoder` turns a payload into `SensorFrame.data`, for code that needs something else than the usual
-        frames. `name` is what the frames say they came from, if not `stream`."""
+        frames. `name` is what the frames say they came from, if not `stream`. `is_compressed` asks for the
+        cameras to be captured as JPEG. See `StreamSpec.is_compressed`."""
         lidars = tuple(side for side, used in zip(LIDARS, (use_left_lidar, use_right_lidar)) if used)
-        spec = StreamSpec(stream, lidars=lidars, configs=_spec_configs(configs))
+        has_camera = any(channel in CAMERA_CHANNELS for channel in stream.channels)
+        # Across the network, raw images would take far more bandwidth than there is.
+        is_compressed = has_camera and (is_compressed or self.ip_address is not None)
+        spec = StreamSpec(stream, lidars=lidars, configs=_spec_configs(configs), is_compressed=is_compressed)
         # A stream that is not synced to the others is simply in a group by itself.
         group = self._sync_group if sync else _SyncGroup(self)
         if decoder is None:

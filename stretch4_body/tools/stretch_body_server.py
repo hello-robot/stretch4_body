@@ -73,6 +73,8 @@ def print_sensor_status(sensors:dict|None):
     for name, device in sensors['devices'].items():
         if device['open']:
             state = f"open ({device['channels']})"
+            if 'jpeg' in device:
+                state += f", JPEG: {device['jpeg']}"
             if 'closes_in_s' in device:
                 state += f", unused, closes in {device['closes_in_s']:.0f} s"
         elif 'error' in device:

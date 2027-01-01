@@ -95,6 +95,10 @@ class StreamSpec:
     configs: tuple[tuple[str, str], ...] = ()
     """The cameras opened with a configuration of their own, as (channel, `RGBCameraConfig.to_dict()` in JSON)
     pairs sorted by channel. The others use the one in `CAMERA_CONFIGS`."""
+    is_compressed: bool = False
+    """Whether the stream wants its cameras captured as JPEG. A camera is captured as JPEG while any stream of it
+    wants that, and raw otherwise, whatever `is_compressed` its configuration says. Streams of it that did not ask
+    for JPEG then get the JPEG decoded."""
 
     def __post_init__(self):
         if not isinstance(self.stream, SensorStreams):
@@ -112,6 +116,8 @@ class StreamSpec:
                 raise ValueError(f"The configuration given for {channel} is for another camera.")
         if len({channel for channel, _ in self.configs}) != len(self.configs):
             raise ValueError(f"{self.name} was given more than one configuration for the same camera.")
+        if self.is_compressed and not self.camera_channels:
+            raise ValueError(f"{self.name} has no camera to compress.")
 
     @property
     def name(self) -> str:
@@ -131,12 +137,18 @@ class StreamSpec:
         return dict(self.configs).get(channel)
 
     @property
+    def compressed_channels(self) -> frozenset[str]:
+        """The channels this stream wants captured as JPEG."""
+        return frozenset(self.camera_channels) if self.is_compressed else frozenset()
+
+    @property
     def key(self) -> str:
+        """Names the stream's payload. Streams that differ only in `is_compressed` get the same payload."""
         return f"{self.name}|{','.join(self.lidars)}"
 
     def to_dict(self) -> dict:
         return {"name": self.name, "lidars": list(self.lidars),
-                "configs": [list(pair) for pair in self.configs]}
+                "configs": [list(pair) for pair in self.configs], "is_compressed": self.is_compressed}
 
     @classmethod
     def from_dict(cls, data: dict) -> "StreamSpec":
@@ -144,4 +156,5 @@ class StreamSpec:
         if name not in SensorStreams.__members__:
             raise ValueError(f"Unknown sensor stream {name!r}. Is stretch4_body up to date on both computers?")
         return cls(stream=SensorStreams[name], lidars=tuple(data["lidars"]),
-                   configs=tuple((str(channel), str(config)) for channel, config in data.get("configs", [])))
+                   configs=tuple((str(channel), str(config)) for channel, config in data.get("configs", [])),
+                   is_compressed=bool(data.get("is_compressed", False)))

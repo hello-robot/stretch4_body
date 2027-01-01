@@ -174,10 +174,12 @@ def _client_details(details) -> dict:
 
 
 def _describe(spec: StreamSpec) -> str:
-    """A stream as the status lists it: its name, and the lidars a head RGB-D stream uses if not both."""
+    """A stream as the status lists it: its name, `_compressed` if it wants JPEG, and the lidars a head RGB-D stream
+    uses if not both."""
+    name = f"{spec.name}_compressed" if spec.is_compressed else spec.name
     if spec.lidars and len(spec.lidars) < 2:
-        return f"{spec.name} ({spec.lidars[0]} lidar)"
-    return spec.name
+        return f"{name} ({spec.lidars[0]} lidar)"
+    return name
 
 
 def _error_reply(request_id: int, error: Exception) -> dict:

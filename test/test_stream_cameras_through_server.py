@@ -10,6 +10,7 @@ import pytest
 from stretch4_body.subsystem.cameras import (
     stream_gripper_camera,
     stream_left_camera,
+    stream_left_camera_compressed,
     stream_left_right_center_camera,
 )
 from stretch4_body.subsystem.cameras import stream_cameras
@@ -96,3 +97,14 @@ def test_custom_configuration_goes_through_the_server(client, sources):
     assert json.loads(sources["head"].configs_opened_with[-1]["head_left"])["fps"] == 10
     next(stream_left_right_center_camera(configs={RGBCameras.head_center: RGBCameras.head_center.config_with(fps=5)}))
     assert json.loads(sources["head"].configs_opened_with[-1]["head_center"])["fps"] == 5
+
+
+def test_only_compressed_functions_ask_for_jpeg(client, sources):
+    raw = stream_left_camera(is_run_pipeline=False)
+    assert next(raw).image.shape == (4, 6, 3)
+    assert sources["head"].jpeg_opened_with == [{}]
+    compressed = stream_left_camera_compressed(is_run_pipeline=False)
+    assert next(compressed).is_compressed()
+    assert set(sources["head"].jpeg_opened_with[-1]) == {"head_left"}
+    frame = next(raw)  # Still raw, as when the camera is opened directly.
+    assert not frame.is_compressed() and frame.image.shape == (4, 6, 3)

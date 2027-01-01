@@ -1,7 +1,8 @@
 """Reads each physical sensor on its own thread and hands its frames to the `SensorHub`.
 
 A source yields batches of `(channel, monotonic timestamp, data)`. Camera data is an unprocessed
-`subsystem.cameras` `ImageFrame`, still JPEG compressed, so frames nobody asks for are never decoded.
+`subsystem.cameras` `ImageFrame`: a JPEG bitstream for the cameras the device was opened to compress, and raw
+pixels, decoded on the device, for the others. It is not decoded here, so JPEG that nobody asks to see never is.
 """
 import json
 import logging
@@ -9,8 +10,8 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -30,6 +31,16 @@ class LidarPoints:
     intensity: np.ndarray
 
 
+class Jpeg(NamedTuple):
+    """How a camera's on-device encoder compresses it. Compares by quality, so `max()` picks the best."""
+
+    is_lossless: bool
+    quality: int
+
+    def __str__(self) -> str:
+        return "lossless" if self.is_lossless else f"quality {self.quality}"
+
+
 class SensorSource(ABC):
     """One device, opened with a set of channels. `SensorHub` serializes calls to `open()` and `close()`."""
 
@@ -42,6 +53,8 @@ class SensorSource(ABC):
         """The channels the device is open with. Empty when it is closed."""
         self.configs: dict[str, str] = {}
         """The camera configurations it was last opened with, by channel. See `hub.resolve_config()`."""
+        self.jpeg: dict[str, Jpeg] = {}
+        """The channels it captures as JPEG, among `channels`, and how. The other cameras are captured raw."""
         self.error: Exception | None = None
         """Why the source stopped, if it stopped on its own."""
         self.opened_at = 0.0
@@ -51,9 +64,10 @@ class SensorSource(ABC):
         self._thread: threading.Thread | None = None
 
     @abstractmethod
-    def _open_device(self, channels: frozenset[str], configs: dict[str, str]) -> frozenset[str]:
+    def _open_device(self, channels: frozenset[str], configs: dict[str, str], jpeg: dict[str, Jpeg]) -> frozenset[str]:
         """Opens the device so it delivers at least `channels`, and returns the channels it will deliver.
-        `configs` has the configuration of the cameras that need one, by channel."""
+        `configs` has the configuration of the cameras that need one, by channel. `jpeg` has the cameras to
+        capture as JPEG, and how. The rest are captured raw. Both override what `configs` says about JPEG."""
 
     @abstractmethod
     def _read(self) -> Iterator[Batch | None]:
@@ -64,12 +78,18 @@ class SensorSource(ABC):
         """Releases the device. Must cope with `_open_device()` having failed part way."""
 
     @property
+    def compressed(self) -> frozenset[str]:
+        """The channels it captures as JPEG."""
+        return frozenset(self.jpeg)
+
+    @property
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive() and self.error is None
 
-    def open(self, channels: frozenset[str], configs: dict[str, str], on_batch: Callable[[Batch], None],
-             is_idle: Callable[[], bool]):
-        """Blocks until the device is open. `is_idle` is polled to let the device close itself once unused."""
+    def open(self, channels: frozenset[str], configs: dict[str, str], jpeg: dict[str, Jpeg],
+             on_batch: Callable[[Batch], None], is_idle: Callable[[], bool]):
+        """Blocks until the device is open. `jpeg` has the cameras to capture as JPEG, and how. `is_idle` is polled
+        to let the device close itself once unused."""
         self._stop.clear()
         self.error = None
         self._on_batch = on_batch
@@ -77,7 +97,8 @@ class SensorSource(ABC):
         retry_until = self._closed_at + self.reopen_wait_s
         while True:
             try:
-                self.channels = self._open_device(channels, self.configs)
+                self.channels = self._open_device(channels, self.configs, dict(jpeg))
+                self.jpeg = {channel: settings for channel, settings in jpeg.items() if channel in self.channels}
                 break
             except Exception as error:
                 self._close_device()
@@ -118,6 +139,7 @@ class SensorSource(ABC):
         finally:
             self._close_device()
             self.channels = frozenset()
+            self.jpeg = {}
             self._closed_at = time.monotonic()
             on_batch([])  # Wakes anyone waiting, so they notice the source stopped.
 
@@ -132,17 +154,30 @@ class _LuxonisSource(SensorSource):
         super().__init__()
         self._controller = None
 
-    def _open_controller(self, camera_type, configs: dict[str, str], **kwargs):
+    def _open_controller(self, camera_type, cameras: frozenset[str], configs: dict[str, str],
+                         jpeg: dict[str, Jpeg], **kwargs):
+        """Opens `camera_type`, the synced camera that delivers `cameras`. Each of them gets a configuration here,
+        including the ones with none in `configs`, so that it is captured as JPEG exactly when it is in `jpeg`:
+        the on-device encoder is only used for cameras a stream wants compressed."""
         from stretch4_body.subsystem.cameras.controllers.camera_pipeline_controller import RGBPipelineController
         from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
         from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
 
+        camera_configs = {}
+        for channel in sorted(cameras):
+            camera = RGBCameras[channel]
+            config = RGBCameraConfig.from_dict(json.loads(configs[channel])) if channel in configs else camera.config
+            settings = jpeg.get(channel)
+            if settings is None:
+                camera_configs[camera] = replace(config, is_compressed=False)
+            else:
+                camera_configs[camera] = replace(config, is_compressed=True, is_lossless=settings.is_lossless,
+                                                 jpeg_quality=settings.quality)
+
         self._controller = RGBPipelineController(
             camera_type=camera_type, recording_directory=None, show_image_in=None, is_rotate=False,
             is_rectify=False, is_crop=False, ai_models_to_use=[], detect_aruco_marker_size=None,
-            camera_configs={RGBCameras[channel]: RGBCameraConfig.from_dict(json.loads(config))
-                            for channel, config in configs.items()},
-            **kwargs)
+            camera_configs=camera_configs, **kwargs)
 
     def _close_device(self):
         controller, self._controller = self._controller, None
@@ -161,14 +196,16 @@ class HeadCameraSource(_LuxonisSource):
 
     description = "head cameras"
 
-    def _open_device(self, channels, configs):
+    def _open_device(self, channels, configs, jpeg):
         from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 
         if "head_center" in channels:
-            self._open_controller(RGBCameras.synced_left_right_center().compressed, configs)
-            return frozenset({"head_left", "head_right", "head_center"})
-        self._open_controller(RGBCameras.synced_left_right().compressed, configs)
-        return frozenset({"head_left", "head_right"})
+            cameras = frozenset({"head_left", "head_right", "head_center"})
+            self._open_controller(RGBCameras.synced_left_right_center(), cameras, configs, jpeg)
+            return cameras
+        cameras = frozenset({"head_left", "head_right"})
+        self._open_controller(RGBCameras.synced_left_right(), cameras, configs, jpeg)
+        return cameras
 
     def _read(self):
         for frame in self._controller.get_frame_synced(is_run_pipeline=False):
@@ -184,12 +221,13 @@ class GripperCameraSource(_LuxonisSource):
 
     description = "gripper camera"
 
-    def _open_device(self, channels, configs):
+    def _open_device(self, channels, configs, jpeg):
         from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 
         # IMU readings skip _read(), so they do not wait for the next image.
-        self._open_controller(RGBCameras.gripper_rgbd.compressed, configs, on_imu=lambda sample: self._on_batch(
-            [("gripper_imu", to_monotonic(sample.timestamp), sample)]))
+        self._open_controller(
+            RGBCameras.gripper_rgbd, frozenset({"gripper_left", "gripper_right"}), configs, jpeg,
+            on_imu=lambda sample: self._on_batch([("gripper_imu", to_monotonic(sample.timestamp), sample)]))
         images = frozenset({"gripper_left", "gripper_right", "gripper_depth"})
         if self._controller.camera.has_imu:
             return images | {"gripper_imu"}
@@ -220,7 +258,7 @@ class LidarSource(SensorSource):
         self.description = f"{side} lidar"
         self._stream = None
 
-    def _open_device(self, channels, configs):
+    def _open_device(self, channels, configs, jpeg):
         from stretch4_pyhesai_wrapper import stream_lidar_left, stream_lidar_right
 
         self._stream = stream_lidar_left() if self.side == "left" else stream_lidar_right()

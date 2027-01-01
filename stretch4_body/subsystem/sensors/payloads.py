@@ -182,7 +182,8 @@ def _by_name(spec: StreamSpec, samples: dict[str, Sample]) -> dict[str, Sample]:
 
 
 def compress_for_network(payload: dict) -> dict:
-    """Encodes depth maps as PNG, which is lossless. Color is already JPEG."""
+    """Encodes depth maps as PNG, which is lossless. Color is already JPEG, since a client on another computer asks
+    for its cameras compressed."""
     if "depth" not in payload:
         return payload
     compressed = {key: value for key, value in payload.items() if key != "depth"}

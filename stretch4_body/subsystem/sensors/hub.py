@@ -11,7 +11,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from stretch4_body.subsystem.sensors.errors import SensorError, SensorTimeoutError
 from stretch4_body.subsystem.sensors.joint_states import JointStateHistory
@@ -20,6 +20,7 @@ from stretch4_body.subsystem.sensors.sources import (
     Batch,
     GripperCameraSource,
     HeadCameraSource,
+    Jpeg,
     LidarSource,
     SensorSource,
 )
@@ -66,24 +67,66 @@ class _Lease:
     channels: frozenset[str]
     configs: frozenset[tuple[str, str]]
     """(channel, configuration) for every camera the owner streams, resolved by `resolve_config()`."""
+    jpeg: dict[str, Jpeg]
+    """The cameras the owner wants captured as JPEG, and how. See `_jpeg_of()`."""
     expiry: float
 
 
+PER_STREAM_FIELDS = ("rotate_number_of_times", "distortion_model", "sensor_pixel_size_mm")
+"""`RGBCameraConfig` fields that only matter to the stream asking, since they are applied on the computer and not
+by the camera. Streams of one camera may differ on them. Each stream's own come with its images, as `rotate_k`."""
+JPEG_FIELDS = ("is_compressed", "is_lossless", "jpeg_quality")
+"""`RGBCameraConfig` fields that the hub works out from every stream of a camera. See `_jpeg_of()`."""
+
+
 @functools.lru_cache(maxsize=64)
-def resolve_config(channel: str, config: str | None) -> str:
-    """The configuration a camera is opened with, as canonical JSON, so that two streams asking for the same one
-    compare equal. `config` is a `StreamSpec` configuration, or None for the one in `CAMERA_CONFIGS`."""
+def _parse_config(channel: str, config: str | None):
+    """A `StreamSpec` configuration as an `RGBCameraConfig` for `channel`, or the one in `CAMERA_CONFIGS` for None."""
     from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
     from stretch4_body.subsystem.cameras.models.rgb_camera_config import RGBCameraConfig
 
     camera = RGBCameras[channel]
     try:
-        resolved = camera.config if config is None else RGBCameraConfig.from_dict(json.loads(config))
-        # Every camera is captured as JPEG here. See HeadCameraSource.
-        resolved = camera.compressed.config_or(resolved)
+        return camera.config_or(None if config is None else RGBCameraConfig.from_dict(json.loads(config)))
     except (KeyError, TypeError, ValueError) as error:
         raise SensorError(f"Invalid camera configuration for {channel}: {error!r}") from error
+
+
+@functools.lru_cache(maxsize=64)
+def resolve_config(channel: str, config: str | None) -> str:
+    """The configuration a camera is opened with, as canonical JSON, so that two streams asking for the same one
+    compare equal. `config` is a `StreamSpec` configuration, or None for the one in `CAMERA_CONFIGS`.
+
+    Only what the camera itself does is compared. So `PER_STREAM_FIELDS` and `JPEG_FIELDS` are reset to the
+    defaults here, and two streams that differ only in those share the camera without an error."""
+    from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
+
+    default = RGBCameras[channel].config
+    resolved = replace(_parse_config(channel, config),
+                       **{name: getattr(default, name) for name in PER_STREAM_FIELDS + JPEG_FIELDS})
     return json.dumps(resolved.to_dict(), sort_keys=True)
+
+
+def _jpeg_of(specs: Iterable[StreamSpec]) -> dict[str, Jpeg]:
+    """The cameras that some stream in `specs` wants captured as JPEG, and how. Where those streams ask for different
+    JPEG settings, the best quality wins. Streams that did not ask for JPEG have no say, since their configuration's
+    JPEG settings only apply to JPEG they asked for."""
+    jpeg: dict[str, Jpeg] = {}
+    for spec in specs:
+        for channel in spec.compressed_channels:
+            config = _parse_config(channel, spec.config_of(channel))
+            settings = Jpeg(bool(config.is_lossless), int(config.jpeg_quality))
+            jpeg[channel] = max(jpeg.get(channel, settings), settings)
+    return jpeg
+
+
+def _merge_jpeg(*jpegs: dict[str, Jpeg]) -> dict[str, Jpeg]:
+    """The best settings for each camera in any of `jpegs`."""
+    merged: dict[str, Jpeg] = {}
+    for jpeg in jpegs:
+        for channel, settings in jpeg.items():
+            merged[channel] = max(merged.get(channel, settings), settings)
+    return merged
 
 
 def _differences(config: str, other: str) -> str:
@@ -132,10 +175,10 @@ class SensorHub:
         channels = frozenset(channel for spec in specs for channel in spec.channels)
         if channels:
             try:
-                configs = self._configs_of(specs)
+                configs, jpeg = self._configs_of(specs), _jpeg_of(specs)
             except SensorError:
-                configs = {}  # next_bundle() reports it.
-            self._leases[owner] = _Lease(channels, frozenset(configs.items()), time.monotonic() + ttl_s)
+                configs, jpeg = {}, {}  # next_bundle() reports it.
+            self._leases[owner] = _Lease(channels, frozenset(configs.items()), jpeg, time.monotonic() + ttl_s)
         else:
             self._leases.pop(owner, None)
 
@@ -181,14 +224,17 @@ class SensorHub:
         """Each device's state, by name, for the Stretch Body Server's status.
 
         `open`: Whether it is open. `channels`: What it delivers while open. `in_use`: Whether a stream wants it.
-        `closes_in_s`: For a device that is open and no longer wanted, how long it stays open. `error`: Why it
-        stopped, if it stopped on its own.
+        `closes_in_s`: For a device that is open and no longer wanted, how long it stays open. `jpeg`: For a
+        device that is open, the cameras it captures as JPEG and how, if any. `error`: Why it stopped, if it
+        stopped on its own.
         """
         wanted = {device_of(channel) for channel in self._wanted_channels()}
         now = time.monotonic()
         devices = {}
         for name, source in self._sources.items():
             device = {"open": source.running, "channels": ", ".join(sorted(source.channels)), "in_use": name in wanted}
+            if source.running and source.jpeg:
+                device["jpeg"] = ", ".join(f"{channel} ({settings})" for channel, settings in sorted(source.jpeg.items()))
             if source.running and name not in wanted:
                 with self._updated:
                     idle_s = now - self._last_needed.get(name, now)
@@ -231,29 +277,41 @@ class SensorHub:
                 raise SensorError("The sensors were stopped.")
             self._joint_states.start()
             wanted_configs = self._wanted_configs()
+            # JPEG wins: a camera is compressed on the device while any stream wants it that way, and the streams that
+            # did not ask for JPEG get it decoded. Only when none does is it captured raw.
+            wanted_jpeg = _merge_jpeg(_jpeg_of(specs), self._wanted_jpeg())
             for name, needed in by_source.items():
                 source = self._sources[name]
                 configs = {channel: config for channel, config in requested.items() if device_of(channel) == name}
+                jpeg = {channel: settings for channel, settings in wanted_jpeg.items() if device_of(channel) == name}
                 reconfigured = self._check_configs(source, configs, wanted_configs)
-                if source.running and needed <= source.channels and not reconfigured:
+                recompressed = (frozenset(channel for channel in source.channels if source.jpeg.get(channel) != jpeg.get(channel))
+                                if source.running else frozenset())
+                if source.running and needed <= source.channels and not reconfigured and not recompressed:
                     continue
                 # Open with everything that is wanted, not just what is being read at this moment.
                 wanted = frozenset(needed | {c for c in self._wanted_channels() if device_of(c) == name})
                 if reconfigured:
                     logger.info(f"Reopening the {source.description} with a new configuration for {', '.join(sorted(reconfigured))}.")
+                elif recompressed:
+                    logger.info(f"Reopening the {source.description} to capture {_describe_jpeg(recompressed, jpeg)}.")
                 elif source.running:
                     logger.info(f"Reopening the {source.description} to add {', '.join(sorted(needed - source.channels))}.")
                 opened_with = source.channels
+                # Between raw and JPEG, rather than just another quality.
+                flipped = recompressed & (source.compressed ^ frozenset(jpeg))
                 source.close()
                 with self._updated:
                     self._last_needed[name] = time.monotonic()
                     if reconfigured:
                         for channel in opened_with:
                             self._history.pop(channel, None)  # Frames in the old configuration.
+                    for channel in flipped:
+                        self._history.pop(channel, None)  # So a compressed stream does not get a raw frame, or the other way round.
                 # Cameras that others still use keep their configuration, and the rest get the one they are wanted with.
                 kept = {channel: config for channel, config in source.configs.items() if (channel, config) in wanted_configs}
                 from_leases = {channel: config for channel, config in sorted(wanted_configs) if channel in wanted}
-                source.open(wanted, {**from_leases, **kept, **configs}, self._on_batch,
+                source.open(wanted, {**from_leases, **kept, **configs}, jpeg, self._on_batch,
                             lambda name=name: self._is_idle(name))
 
     @staticmethod
@@ -295,6 +353,9 @@ class SensorHub:
 
     def _wanted_configs(self) -> set[tuple[str, str]]:
         return {pair for lease in self._live_leases() for pair in lease.configs}
+
+    def _wanted_jpeg(self) -> dict[str, Jpeg]:
+        return _merge_jpeg(*(lease.jpeg for lease in self._live_leases()))
 
     def _is_idle(self, name: str) -> bool:
         """Whether a source has gone unused for long enough to close."""
@@ -379,6 +440,13 @@ class SensorHub:
                          for channel in sorted(channels))
         return (f"No frames were captured within {MAX_SYNC_SKEW_S} s of each other. "
                 f"Age of the newest frame of each: {ages}.")
+
+
+def _describe_jpeg(changed: frozenset[str], jpeg: dict[str, Jpeg]) -> str:
+    """What a reopen changes about compression, for the log."""
+    parts = [f"{channel} as JPEG ({jpeg[channel]})" if channel in jpeg
+             else f"{channel} raw, since no stream wants it as JPEG anymore" for channel in sorted(changed)]
+    return " and ".join(parts)
 
 
 def _primary_channels(spec: StreamSpec) -> tuple[str, ...]:
