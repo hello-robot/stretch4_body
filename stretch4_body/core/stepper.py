@@ -737,6 +737,8 @@ class StepperBase(StepperMotion, StepperCalibration, StepperTrace, StepperHelper
                 return True
             return False
         except KeyError:
+            # stop() does nothing unless hw_valid: close the port and release its lock now
+            self.transport.stop()
             self.hw_valid =False
             return False
 
