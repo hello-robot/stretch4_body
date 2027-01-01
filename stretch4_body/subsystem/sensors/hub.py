@@ -338,10 +338,12 @@ class SensorHub:
 
     @staticmethod
     def _configs_of(specs: list[StreamSpec]) -> dict[str, str]:
-        """The configuration of every camera in `specs`, resolved. Raises if they ask for different ones."""
+        """The configuration of every camera in `specs` that needs one, resolved. Raises if they ask for different
+        ones. A camera that no stream pins (see `StreamSpec.pinned_camera_channels`) is left out, so it is used
+        with whatever configuration it is open with."""
         configs: dict[str, str] = {}
         for spec in specs:
-            for channel in spec.camera_channels:
+            for channel in spec.pinned_camera_channels:
                 config = resolve_config(channel, spec.config_of(channel))
                 if configs.setdefault(channel, config) != config:
                     raise SensorError(f"Two streams ask for {channel} with different configurations: "

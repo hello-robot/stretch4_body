@@ -133,6 +133,17 @@ class StreamSpec:
         """The channels of this stream that a configuration applies to."""
         return tuple(channel for channel in self.channels if channel in CAMERA_CHANNELS)
 
+    @property
+    def pinned_camera_channels(self) -> tuple[str, ...]:
+        """The cameras this stream needs in a particular configuration: its own, or else the one in `CAMERA_CONFIGS`.
+
+        An RGB-D stream without a configuration of its own for a camera takes that camera as it is already open, so
+        that adding depth to a camera that is streaming uses the same images instead of reopening it. Only while no
+        other stream needs it is the camera opened with the one in `CAMERA_CONFIGS`."""
+        if not self.stream.is_rgbd:
+            return self.camera_channels
+        return tuple(channel for channel in self.camera_channels if self.config_of(channel) is not None)
+
     def config_of(self, channel: str) -> str | None:
         """The configuration asked for `channel`, or None for the one in `CAMERA_CONFIGS`."""
         return dict(self.configs).get(channel)

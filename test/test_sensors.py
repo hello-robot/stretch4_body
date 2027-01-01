@@ -20,6 +20,7 @@ from stretch4_body.subsystem.sensors import (
     SensorTimeoutError,
 )
 from stretch4_body.subsystem.sensors import hub as hub_module
+from stretch4_body.subsystem.sensors import payloads
 from stretch4_body.subsystem.sensors import sensor_server as sensor_server_module
 from stretch4_body.subsystem.sensors import server_connection
 from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
@@ -542,6 +543,53 @@ def test_center_is_not_cropped_with_the_others():
 def test_rgbd_needs_a_lidar(client):
     with pytest.raises(ValueError):
         client.rgbd_left(use_left_lidar=False, use_right_lidar=False)
+
+
+@pytest.fixture
+def head_rgbd_as_image(monkeypatch):
+    """Head RGB-D payloads without the calibration they need, which the fake devices do not have: just the image."""
+    def image_only(builder, spec, by_name, clock_offset, points_base):
+        camera = spec.stream.channels[0]
+        return {"kind": "image", "image": builder._image(camera, by_name[camera], clock_offset, spec)}
+
+    monkeypatch.setattr(payloads.PayloadBuilder, "_head_rgbd", image_only)
+    monkeypatch.setattr(payloads.PayloadBuilder, "merge_clouds", lambda builder, lidars, spec, samples: None)
+
+
+def test_rgbd_uses_a_camera_as_another_program_opened_it(client, sources, head_rgbd_as_image):
+    with SensorClient() as other:
+        camera = other.camera_left(config=RGBCameras.head_left.config_with(fps=15))
+        next(camera)
+        next(client.rgbd_left())
+        next(camera)
+    assert len(sources["head"].opened_with) == 1
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_rgbd_uses_a_camera_as_the_same_client_opened_it(client, sources, head_rgbd_as_image, sync):
+    camera = client.camera_left(config=RGBCameras.head_left.config_with(fps=15))
+    next(camera)
+    rgbd = client.rgbd_left(sync=sync)
+    for _ in range(3):
+        next(rgbd)
+        next(camera)
+    assert len(sources["head"].opened_with) == 1
+
+
+def test_rgbd_with_a_configuration_of_its_own_needs_it(client, head_rgbd_as_image):
+    with SensorClient() as other:
+        next(other.camera_left(config=RGBCameras.head_left.config_with(fps=15)))
+        with pytest.raises(SensorError, match="fps 30 instead of 15"):
+            next(client.rgbd_left(config=RGBCameras.head_left.config))
+
+
+def test_rgbd_does_not_hold_a_camera_to_its_default_configuration(client, sources, head_rgbd_as_image):
+    rgbd = client.rgbd_left()
+    next(rgbd)
+    with SensorClient() as other:
+        next(other.camera_left(config=RGBCameras.head_left.config_with(fps=15)))
+        next(rgbd)
+    assert json.loads(sources["head"].configs_opened_with[-1]["head_left"])["fps"] == 15
 
 
 def test_robot_client_has_sensors_for_its_address():

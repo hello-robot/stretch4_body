@@ -184,6 +184,11 @@ class SensorClient:
       them. The `*_compressed()` streams then keep the JPEG bitstream (`ImageFrame.is_compressed()`), which
       is cheap to pass on, and `ImageFrame.uncompress()` decodes it.
 
+    The RGB-D streams take `config` too. Without one, they use the camera as it is already open, with the
+    configuration of the streams using it, also in other programs. So adding depth to a camera that is
+    streaming uses its images instead of reopening it. Only a camera that no other stream uses is opened with
+    its default configuration. Head RGB-D still needs the camera at its calibrated resolution.
+
     Devices open when the first frame is read, and close once no stream has used them for
     `robot.server.sensor_idle_close_s` (60 s by default, in the robot parameters). The
     Stretch Body Server owns them, so any number of programs can use the same sensor at once.
