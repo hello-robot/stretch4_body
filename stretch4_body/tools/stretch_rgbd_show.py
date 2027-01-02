@@ -47,18 +47,6 @@ def _parse_args():
         help="Show the FPS of the stream. Default: False.",
     )
 
-    parser.add_argument(
-        "--use_ros_for_lidars",
-        action="store_true",
-        help="Use ros2 to subscribe to lidar points. (Default: False)",
-    )
-
-    parser.add_argument(
-        "--use_ros_for_cameras",
-        action="store_true",
-        help="Use ros2 to subscribe to camera images, instead of using the python camera API. (Default: False)",
-    )
-
     return parser.parse_args()
 
 
@@ -97,9 +85,6 @@ def main():
     use_left_right = args.left_right
     use_left_right_center = args.left_right_center
     use_gripper = args.gripper
-
-    use_ros_for_cameras = args.use_ros_for_cameras
-    use_ros_for_lidars = args.use_ros_for_lidars
 
     if not (use_left or use_right or use_center or use_left_right or use_left_right_center or use_gripper):
         use_left_right = True
@@ -188,28 +173,28 @@ def main():
         loop_timer.start_of_iteration()
     try:
         if use_left_right:
-            for synced_frame in stream_left_right_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_cameras=use_ros_for_cameras, use_ros_for_lidars=use_ros_for_lidars):
+            for synced_frame in stream_left_right_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar):
                 if synced_frame.left: render_rgbd("left", synced_frame.left)
                 if synced_frame.right: render_rgbd("right", synced_frame.right)
                 print_loop_timer()
         elif use_left_right_center:
-            for synced_frame in stream_left_right_center_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_cameras=use_ros_for_cameras, use_ros_for_lidars=use_ros_for_lidars):
+            for synced_frame in stream_left_right_center_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar):
                 if synced_frame.left: render_rgbd("left", synced_frame.left)
                 if synced_frame.right: render_rgbd("right", synced_frame.right)
                 if synced_frame.center: render_rgbd("center", synced_frame.center)
                 print_loop_timer()
         elif use_left:
-            for frame in stream_left_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_cameras=use_ros_for_cameras, use_ros_for_lidars=use_ros_for_lidars):
+            for frame in stream_left_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar):
                 render_rgbd("left", frame)
                 print_loop_timer()
 
         elif use_right:
-            for frame in stream_right_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_cameras=use_ros_for_cameras, use_ros_for_lidars=use_ros_for_lidars):
+            for frame in stream_right_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar):
                 render_rgbd("right", frame)
                 print_loop_timer()
 
         elif use_center:
-            for frame in stream_center_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_cameras=use_ros_for_cameras, use_ros_for_lidars=use_ros_for_lidars):
+            for frame in stream_center_rgbd(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar):
                 # The center camera logging in rerun is really slow,
                 # when logging is disabled, you should be able to get full 10hz rgbd
                 # but with logging, this may drop to 3hz-5hz
@@ -217,7 +202,7 @@ def main():
                 print_loop_timer()
 
         elif use_gripper:
-            for frame in stream_gripper_rgbd(use_ros_for_cameras=use_ros_for_cameras):
+            for frame in stream_gripper_rgbd():
                 render_rgbd("gripper", frame)
                 print_loop_timer()
 

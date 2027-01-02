@@ -9,6 +9,7 @@ from stretch4_body.behavior.sentries.sentry_manager import SentryManager
 from stretch4_body.behavior.routines.routine_manager import RoutineManager
 from stretch4_body.subsystem.line_sensor.line_sensor_loop import LineSensorLoop
 from stretch4_body.subsystem.power_periph import PowerPeriphDefn
+from stretch4_body.subsystem.sensors.sensor_server import SensorServerProcess
 from stretch4_body.utils.freeable_file_lock import FreeableFileLock
 from stretch4_body.utils.version_info import get_version_info
 
@@ -63,6 +64,9 @@ class RobotServer(RobotCore):
         self.server = StretchBodyServer(
             enable_network_access=self.params['server'].get('enable_network_access', None))
 
+        # Needs the sockets that self.server opens, so it is started after it
+        self.sensor_process = SensorServerProcess(self.server.enable_network_access)
+
         self.do_exit = False
         self.reinit_requested = False # Set to restart the server in place, eg. to load a new tool. See SentryToolSwap
         self.state = LOOP_STATE_INVALID
@@ -84,7 +88,8 @@ class RobotServer(RobotCore):
                                 'state': self.state, 
                                 'lease_holder': self.server.lease_holder_id, 
                                 'lease_holder_priority': self.server.lease_holder_priority,
-                                'lease_expiry': self.server.lease_expiry}
+                                'lease_expiry': self.server.lease_expiry,
+                                'sensors': self.sensor_process.status} # Devices open in the sensor process, and the programs using them
         self.status['routines']=self.routine_manager.status
         self.status['server']['status_id'] =0
         self.status['safety_layer']={
@@ -111,6 +116,7 @@ class RobotServer(RobotCore):
                 self.logger.warning(f"RobotServer started successfully, but {warning}")
             else:
                 self.logger.info("RobotServer started successfully.")
+            self.sensor_process.start()
             self.state = LOOP_STATE_RUNNING
             self._turn_off_eyes_if_animations_disabled()
             return True
@@ -324,6 +330,7 @@ class RobotServer(RobotCore):
         self.status['server']['lease_holder'] = str(self.server.lease_holder_id)
         self.status['server']['lease_holder_priority'] = str(self.server.lease_holder_priority)
         self.status['server']['lease_expiry'] = self.server.lease_expiry
+        self.status['server']['sensors'] = self.sensor_process.status
         
         self.server.publish_status(self.status)
 
@@ -353,6 +360,13 @@ class RobotServer(RobotCore):
             if hasattr(self, 'line_sensor_loop') and self.line_sensor_loop.pjr_process:
                 try:
                     self.psutil_processes['line_sensor'] = psutil.Process(self.line_sensor_loop.pjr_process.pid)
+                except psutil.NoSuchProcess:
+                    pass
+
+            # Sensors
+            if self.sensor_process.pid is not None:
+                try:
+                    self.psutil_processes['sensors'] = psutil.Process(self.sensor_process.pid)
                 except psutil.NoSuchProcess:
                     pass
 
@@ -490,6 +504,8 @@ Use `stretch_status --rate 10` to view the status of the robot.
         RobotCore.stop(self)
         if hasattr(self, 'server') and hasattr(self.server, 'stop'):
             self.server.stop()
+        # Last, since closing the sensors can take a few seconds and the robot should not wait for it
+        self.sensor_process.stop()
 
 
 

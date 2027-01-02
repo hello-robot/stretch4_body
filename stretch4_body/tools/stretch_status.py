@@ -11,7 +11,15 @@ from datetime import datetime
 
 init(autoreset=True)
 
-def is_field_selected(path, selected_fields):
+DEFAULT_HIDDEN_FIELDS = ('robot.server.sensors',)
+"""Left out of the default selection, though under a field in it. Select them with --fields, the menu or 'all'."""
+
+def is_hidden(path, hidden_fields):
+    return any(path == h or path.startswith(h + '.') for h in hidden_fields)
+
+def is_field_selected(path, selected_fields, hidden_fields=()):
+    if is_hidden(path, hidden_fields):
+        return False
     if not selected_fields or 'all' in selected_fields:
         return True
     for sf in selected_fields:
@@ -53,8 +61,8 @@ def flatten_status(d, parent_key='robot', sep='.'):
             items.append((new_key, v))
     return dict(items)
 
-def filter_dict_by_fields(d, selected_fields, current_path="robot"):
-    if not selected_fields or 'all' in selected_fields:
+def filter_dict_by_fields(d, selected_fields, current_path="robot", hidden_fields=()):
+    if (not selected_fields or 'all' in selected_fields) and not hidden_fields:
         return d
         
     filtered = {}
@@ -63,6 +71,17 @@ def filter_dict_by_fields(d, selected_fields, current_path="robot"):
             continue
             
         new_path = f"{current_path}.{k}" if current_path else k
+        if is_hidden(new_path, hidden_fields):
+            continue
+        if any(h.startswith(new_path + '.') for h in hidden_fields) and isinstance(v, dict):
+            # Something under it is hidden, so go through it field by field
+            filtered_sub = filter_dict_by_fields(v, selected_fields, new_path, hidden_fields)
+            if filtered_sub:
+                filtered[k] = filtered_sub
+            continue
+        if not selected_fields or 'all' in selected_fields:
+            filtered[k] = v
+            continue
         
         match = False
         full_match = False
@@ -83,7 +102,7 @@ def filter_dict_by_fields(d, selected_fields, current_path="robot"):
             if full_match:
                 filtered[k] = v
             elif isinstance(v, dict):
-                filtered_sub = filter_dict_by_fields(v, selected_fields, new_path)
+                filtered_sub = filter_dict_by_fields(v, selected_fields, new_path, hidden_fields)
                 if filtered_sub:
                     filtered[k] = filtered_sub
                     
@@ -106,8 +125,10 @@ def print_status_pretty(d, depth=0):
         else:
             print(f"{prefix}{k}: {v}")
 
-def log_selected_fields(flat_status, selected_fields):
+def log_selected_fields(flat_status, selected_fields, hidden_fields=()):
     for path, value in flat_status.items():
+        if is_hidden(path, hidden_fields):
+            continue
         match = False
         if selected_fields:
             for sf in selected_fields:
@@ -717,6 +738,7 @@ Examples:
         rr.spawn(memory_limit="5GB")
 
     selected_fields = args.fields
+    hidden_fields = () # DEFAULT_HIDDEN_FIELDS when showing the default selection
     menu_shown = False
 
     if args.import_file is not None:
@@ -818,6 +840,7 @@ Examples:
                                     selected_fields = ['all']
                                 else:
                                     selected_fields = get_default_fields(rs)
+                                    hidden_fields = DEFAULT_HIDDEN_FIELDS
 
                                 if fields_x and fields_y:
                                     validate_xy_fields_or_exit(rs, fields_x, fields_y)
@@ -833,7 +856,7 @@ Examples:
                                 t = rs.get("timestamp", time.time())
                                 flat_status = flatten_status(rs)
                                 for path, value in flat_status.items():
-                                    if is_field_selected(path, selected_fields):
+                                    if is_field_selected(path, selected_fields, hidden_fields):
                                         if isinstance(value, bool):
                                             val = 1.0 if value else 0.0
                                         elif isinstance(value, (int, float)):
@@ -850,7 +873,7 @@ Examples:
 
                             else:
                                 print("\n=== Status ===")
-                                filtered_rs = filter_dict_by_fields(rs, selected_fields)
+                                filtered_rs = filter_dict_by_fields(rs, selected_fields, hidden_fields=hidden_fields)
                                 print_status_pretty(filtered_rs)
 
                             imported_count += 1
@@ -898,6 +921,7 @@ Examples:
                         selected_fields = build_recursive_menu(rs)
                     else:
                         selected_fields = get_default_fields(rs)
+                        hidden_fields = DEFAULT_HIDDEN_FIELDS
                     
                     if fields_x and fields_y:
                         validate_xy_fields_or_exit(rs, fields_x, fields_y)
@@ -910,14 +934,14 @@ Examples:
                     _session.update(args=args, fields=selected_fields)
 
                 print("\n=== Status ===")
-                filtered_rs = filter_dict_by_fields(rs, selected_fields)
+                filtered_rs = filter_dict_by_fields(rs, selected_fields, hidden_fields=hidden_fields)
                 print_status_pretty(filtered_rs)
                 
                 if args.rerun:
                     t = rs.get("timestamp", time.time())
                     rr.set_time("log_time", timestamp=t)
                     flat_status = flatten_status(rs)
-                    log_selected_fields(flat_status, selected_fields)
+                    log_selected_fields(flat_status, selected_fields, hidden_fields)
                     if fields_x and fields_y:
                         log_xy_fields(flat_status, fields_x, fields_y)
                 

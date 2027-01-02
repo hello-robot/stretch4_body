@@ -52,10 +52,68 @@ def print_status(robot_client):
     print('Running on user:    ' +f'{StretchBodyServer.get_server_owning_user()}')
     print('Running as a daemon: ' + f'{"Yes" if daemon_is_running() else "No"}')
     print('Daemon is installed: ' + f'{"Yes" if daemon_is_installed() else "No"}')
+    print("")
+    print_sensor_status(robot_client.status['server'].get('sensors'))
 
     print("")
     print("Use `stretch_body_server --logs` to view the latest logs.")
     print("")
+
+
+def print_sensor_status(sensors:dict|None):
+    """Prints status['server']['sensors']: the devices the sensor process has open, and the programs streaming them."""
+    print('---- Sensors ----')
+    if sensors is None:
+        print('Not reported by this version of the server.')
+        return
+    if not sensors['responding']:
+        print(Fore.YELLOW + 'The sensor process is not responding.' + Style.RESET_ALL)
+        return
+    print('Devices:')
+    for name, device in sensors['devices'].items():
+        if device['open']:
+            state = f"open ({device['channels']})"
+            if 'jpeg' in device:
+                state += f", JPEG: {device['jpeg']}"
+            if 'closes_in_s' in device:
+                state += f", unused, closes in {device['closes_in_s']:.0f} s"
+        elif 'error' in device:
+            state = Fore.RED + f"stopped: {device['error']}" + Style.RESET_ALL
+        else:
+            state = 'opening' if device['in_use'] else 'closed'
+        print(f'  {name:<12} {state}')
+    print(f"Clients: {sensors['num_clients']}")
+    for client_id, client in sensors['clients'].items():
+        print(f"  {client_id}  {client['program']} (pid {client['pid']} on {client['host']}): {client['streams']}")
+
+
+def release_sensors() -> bool:
+    """Closes the cameras and lidars that the server keeps open but no program streams. Returns False if any stay open."""
+    from stretch4_body.subsystem.sensors.server_connection import SensorStatusQuery
+
+    query = SensorStatusQuery()
+    try:
+        return print_release_result(query.release())
+    finally:
+        query.close()
+
+
+def print_release_result(result:dict|None) -> bool:
+    """Prints what `SensorStatusQuery.release()` did. Returns False if a device is still open, or it failed."""
+    if result is None:
+        print(Fore.YELLOW + 'The sensor process is not responding.' + Style.RESET_ALL)
+        return False
+    if 'error' in result:
+        print(Fore.RED + f"Could not release the sensors: {result['error']}" + Style.RESET_ALL)
+        return False
+    if result['released']:
+        print(f"Released: {', '.join(result['released'])}. A camera can take a few seconds to be ready to open again.")
+    for device, programs in result['in_use'].items():
+        print(Fore.YELLOW + f"Left open, since it is being streamed: {device}, by {', '.join(programs) or 'a program'}."
+              + Style.RESET_ALL)
+    if not result['released'] and not result['in_use']:
+        print('No sensors were open.')
+    return not result['in_use']
 
 
 def init_logs(log_file:str):
@@ -157,7 +215,8 @@ Each line is formatted as:
 
 On the robot itself, `stretch_body_server --logs` follows the log of the running
 session (or opens the last session's log when no server is running), and
-`stretch_body_server --status` shows the server's control loop rate and daemon state.
+`stretch_body_server --status` shows the server's control loop rate, daemon state, and which sensors
+are open and the programs streaming them.
 
 For a full diagnostics bundle -- these logs plus system checks, the robot's USB
 device listing and the `stretch_status` telemetry history -- run:
@@ -527,6 +586,10 @@ def _parse_args():
     
     group.add_argument("--ping", help="Ping a running server",action="store_true")
     group.add_argument("--status", help="Prints status of the running server",action="store_true")
+    group.add_argument("--release_sensors", help="Close the cameras and lidars the server keeps open after the last "
+                                                 "program stops streaming them, e.g. to open one directly. Ones still "
+                                                 "being streamed stay open, and make this exit with 1.",
+                       action="store_true")
 
     parser.add_argument("--print", "--log", "--logs", dest="print", action="store_true",
                         help="Show the server log: follows it live while a server runs, otherwise opens the last session's full log")
@@ -732,6 +795,9 @@ def main() -> int:
 
     if args.status:
         print_status(robot_client)
+
+    if args.release_sensors:
+        return 0 if release_sensors() else 1
 
     ok = True
     try: 

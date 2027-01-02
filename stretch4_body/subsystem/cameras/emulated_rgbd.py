@@ -9,10 +9,10 @@ import cv2
 
 from stretch4_body.subsystem.cameras.models.camera_calibration import RGBCameraCalibration
 from stretch4_body.subsystem.cameras.detectors.detector_ai_models import AIModelWrapper
+from stretch4_body.subsystem.cameras.adapters.sensor_client_camera_adapter import is_sensor_server_running
 from stretch4_body.subsystem.cameras.enums.rgb_camera import RGBCameras
 from stretch4_body.subsystem.cameras import (
     stream_gripper_camera,
-    stream_gripper_camera_compressed,
 )
 from stretch4_body.subsystem.cameras.models.image_frame import (
     ImageFrame,
@@ -42,26 +42,7 @@ class SyncedRGBDFrame:
     right: RGBDFrame|None = None
     center: RGBDFrame|None = None
 
-def get_lidar_stream(use_left_lidar:bool=True, use_right_lidar:bool=True, use_ros_for_lidars:bool=False):
-
-    if use_ros_for_lidars:
-        try:
-            from stretch_python_bridge import stream_lidar_points_left as stream_lidar_left, stream_lidar_points_right as stream_lidar_right, StreamManager
-        except ImportError:
-            raise ImportError("stretch_python_bridge not found. Did you colcon build? Please source ROS 2 workspace.")
-
-        stream_manager = StreamManager()
-        if use_left_lidar and use_right_lidar:
-            def _stream_lidar_both():
-                yield from zip(stream_lidar_left(stream_manager=stream_manager), stream_lidar_right(stream_manager=stream_manager))
-            return _stream_lidar_both()
-        elif use_left_lidar:
-            return stream_lidar_left(stream_manager=stream_manager)
-        elif use_right_lidar:
-            return stream_lidar_right(stream_manager=stream_manager)
-        
-        raise ValueError("Must specify use_right and/or use_left.")
-        
+def get_lidar_stream(use_left_lidar:bool=True, use_right_lidar:bool=True):
     from stretch4_pyhesai_wrapper import stream_lidar_left, stream_lidar_right, stream_lidar_both
 
     if use_left_lidar and use_right_lidar:
@@ -111,85 +92,130 @@ def apply_shadow_filter(sparse_depth_image: np.ndarray, window_size: int=5, dept
     filtered_depth[shadowed] = 0.0
     return filtered_depth, shadowed
 
+def transform_points(points: np.ndarray, T: np.ndarray) -> np.ndarray:
+    """(N, 3) points moved by a 4x4 transform, in the same dtype they came in.
+
+    Not `points @ R.T`, because NumPy hands that to a multithreaded BLAS. Its threads busy-wait between calls,
+    which for clouds of this size used ten times the CPU of the work itself.
+    """
+    if len(points) == 0:
+        return points.copy()
+    return cv2.transform(points.reshape(-1, 1, 3), T[:3].astype(np.float64)).reshape(-1, 3)
+
+
+@dataclass
+class DepthProjection:
+    """Points projected into a camera. `rows`, `columns` and both point arrays line up, one entry per pixel with depth."""
+    depth_image: np.ndarray
+    rows: np.ndarray
+    columns: np.ndarray
+    points_cam: np.ndarray
+    points_base: np.ndarray
+
+
+def project_points_to_depth(pts_base:np.ndarray, T_base_to_cam:np.ndarray, calib:RGBCameraCalibration, image_shape:tuple[int, int]) -> DepthProjection:
+    """Projects points in the base frame into a camera's raw image, keeping the nearest point per pixel."""
+    h, w = image_shape
+    no_pixels = np.zeros(0, dtype=np.intp)
+    no_points = np.zeros((0, 3), dtype=pts_base.dtype)
+    empty = DepthProjection(np.zeros((h, w), dtype=np.float32), no_pixels, no_pixels, no_points, no_points)
+
+    pts_cam = transform_points(pts_base, T_base_to_cam)
+    in_front = pts_cam[:, 2] > 0
+    pts_cam = pts_cam[in_front]
+    pts_base = pts_base[in_front]
+    if len(pts_cam) == 0:
+        return empty
+
+    img_pts = project_points(
+        pts_cam, np.zeros(3), np.zeros(3), calib.camera_matrix, calib.distortion_coefficients, calib.distortion_model
+    ).reshape(-1, 2)
+    u, v = np.rint(img_pts).astype(int).T
+
+    in_image = np.flatnonzero((u >= 0) & (u < w) & (v >= 0) & (v < h))
+    if len(in_image) == 0:
+        return empty
+
+    # Write the farthest points first, so that the nearest point on each pixel is the one that stays.
+    far_to_near = in_image[np.argsort(-pts_cam[in_image, 2])]
+    pixels = v[far_to_near] * w + u[far_to_near]
+    depth_img = np.zeros(h * w, dtype=np.float32)
+    depth_img[pixels] = pts_cam[far_to_near, 2]
+    point_of_pixel = np.empty(h * w, dtype=np.intp)
+    point_of_pixel[pixels] = far_to_near
+
+    # Apply high-speed sparsity shadow filter
+    depth_img, _ = apply_shadow_filter(depth_img.reshape(h, w), window_size=5, depth_threshold=0.3)
+
+    surviving_pixels = np.flatnonzero(depth_img)
+    surviving_points = point_of_pixel[surviving_pixels]
+
+    return DepthProjection(
+        depth_image=depth_img,
+        rows=surviving_pixels // w,
+        columns=surviving_pixels % w,
+        points_cam=pts_cam[surviving_points],
+        points_base=pts_base[surviving_points],
+    )
+
+
 def create_rgbd_frame(camera_type:RGBCameras, frame:ImageFrame, pts_base:np.ndarray, T_base_to_cam:np.ndarray, calib:RGBCameraCalibration) -> RGBDFrame:
-    pts_cam_all = pts_base @ T_base_to_cam[:3, :3].T + T_base_to_cam[:3, 3]
-
-    valid_idx = pts_cam_all[:, 2] > 0
-    pts_cam_valid = pts_cam_all[valid_idx]
-    pts_base_valid = pts_base[valid_idx]
-
-    depth_img = np.zeros(frame.image_raw.shape[:2], dtype=np.float32)
-
-    pts_cam = np.zeros((0, 3))
-    pts_world = np.zeros((0, 3))
-    cols = np.zeros((0, 3))
-
-    if len(pts_cam_valid) > 0:
-        rvec = np.zeros(3)
-        tvec = np.zeros(3)
-        img_pts = project_points(
-            pts_cam_valid, rvec, tvec, calib.camera_matrix, calib.distortion_coefficients, calib.distortion_model
-        ).reshape(-1, 2)
-
-        h, w = frame.image_raw.shape[:2]
-
-        img_pts_int = np.round(img_pts).astype(int)
-        u = img_pts_int[:, 0]
-        v = img_pts_int[:, 1]
-
-        valid_uv = (u >= 0) & (u < w) & (v >= 0) & (v < h)
-
-        u_valid = u[valid_uv]
-        v_valid = v[valid_uv]
-
-        if len(v_valid) > 0:
-            z_vals = pts_cam_valid[valid_uv, 2]
-            sort_idx = np.argsort(z_vals)[::-1]
-            v_sorted = v_valid[sort_idx]
-            u_sorted = u_valid[sort_idx]
-            z_sorted = z_vals[sort_idx]
-            
-            orig_indices = np.arange(len(v_valid))[sort_idx]
-            
-            depth_img[v_sorted, u_sorted] = z_sorted
-            
-            index_img = np.full((h, w), -1, dtype=np.int32)
-            index_img[v_sorted, u_sorted] = orig_indices
-            
-            # Apply high-speed sparsity shadow filter
-            depth_img, shadowed = apply_shadow_filter(depth_img, window_size=5, depth_threshold=0.3)
-            
-            valid_mask = depth_img > 0
-            surviving_indices = index_img[valid_mask]
-            
-            pts_cam = pts_cam_valid[valid_uv][surviving_indices]
-            pts_world = pts_base_valid[valid_uv][surviving_indices]
-            
-            v_filtered, u_filtered = np.where(valid_mask)
-            colors_bgr = frame.image_raw[v_filtered, u_filtered]
-            cols = colors_bgr[:, ::-1]  # BGR to RGB
+    projection = project_points_to_depth(pts_base, T_base_to_cam, calib, frame.image_raw.shape[:2])
+    colors_bgr = frame.image_raw[projection.rows, projection.columns]
 
     return RGBDFrame(
         timestamp=frame.timestamp,
         image_frame=frame,
         camera_type=camera_type,
-        pointcloud=pts_cam,
-        pointcloud_base=pts_world,
-        pointcloud_colors=cols,
-        depth_image=depth_img,
+        pointcloud=projection.points_cam,
+        pointcloud_base=projection.points_base,
+        pointcloud_colors=colors_bgr[:, ::-1],  # BGR to RGB
+        depth_image=projection.depth_image,
     )
 
-def stream_rgbd(camera_type: RGBCameras, use_left_lidar:bool=True, use_right_lidar:bool=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False, is_rotate:bool=True,) -> Generator[RGBDFrame, None, None]:
+def _stream_rgbd_from_sensor_client(camera_types: list[RGBCameras], use_left_lidar: bool, use_right_lidar: bool, is_rotate: bool) -> Generator[list[RGBDFrame], None, None]:
+    """Frames from the Stretch Body Server, which match each other and the lidars in time."""
+    from stretch4_body.subsystem.sensors import SensorClient
+    from stretch4_body.subsystem.sensors.sync import system_clock_offset
+
+    def convert(camera_type: RGBCameras, frame) -> RGBDFrame:
+        image = frame.image_frame
+        # The other camera functions use monotonic timestamps.
+        image_frame = ImageFrame(
+            timestamp=image.timestamp - system_clock_offset(), frame_number=image.frame_number, image=image.image)
+        image_frame.image_raw = image.image_raw
+        return RGBDFrame(
+            timestamp=image_frame.timestamp,
+            image_frame=image_frame,
+            camera_type=camera_type,
+            pointcloud=frame.pointcloud,
+            pointcloud_base=frame.pointcloud_base,
+            pointcloud_colors=frame.pointcloud_colors,
+            depth_image=frame.depth_image,
+        )
+
+    with SensorClient() as sensors:
+        streams = [
+            getattr(sensors, camera_type.base.name.replace("head_", "rgbd_"))(
+                use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, is_rotate=is_rotate)
+            for camera_type in camera_types
+        ]
+        for frames in zip(*streams):
+            yield [convert(camera_type, frame.data) for camera_type, frame in zip(camera_types, frames)]
+
+
+def stream_rgbd(camera_type: RGBCameras, use_left_lidar:bool=True, use_right_lidar:bool=True, is_rotate:bool=True) -> Generator[RGBDFrame, None, None]:
     if camera_type.is_synced_camera_type():
         raise RuntimeError(f"{camera_type} is a synced camera, use stream_rgbd_synced()")
 
-    def _lidar_camera_stream():
-        lidar_stream = get_lidar_stream(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_lidars=use_ros_for_lidars)
+    if is_sensor_server_running():
+        for frames in _stream_rgbd_from_sensor_client([camera_type], use_left_lidar, use_right_lidar, is_rotate):
+            yield frames[0]
+        return
 
-        # Over ROS 2 the camera node publishes MJPEG, so ask for the compressed variant instead of
-        # making the node decode frames back to raw just to serve this subscriber.
-        stream_camera_type = camera_type.compressed if use_ros_for_cameras else camera_type
-        camera_stream = stream_camera_type.start_camera_stream(use_ros_for_cameras=use_ros_for_cameras, is_rotate=is_rotate)
+    def _lidar_camera_stream():
+        lidar_stream = get_lidar_stream(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar)
+        camera_stream = camera_type.start_camera_stream(is_rotate=is_rotate)
 
         yield from zip(lidar_stream, camera_stream)
 
@@ -242,18 +268,22 @@ def stream_rgbd(camera_type: RGBCameras, use_left_lidar:bool=True, use_right_lid
         )
 
 
-def stream_rgbd_synced(camera_type: RGBCameras, use_left_lidar:bool=True, use_right_lidar:bool=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False, is_rotate:bool=True) -> Generator[SyncedRGBDFrame, None, None]:
+def stream_rgbd_synced(camera_type: RGBCameras, use_left_lidar:bool=True, use_right_lidar:bool=True, is_rotate:bool=True) -> Generator[SyncedRGBDFrame, None, None]:
     
     if not camera_type.is_synced_camera_type():
         raise RuntimeError(f"{camera_type} is not a synced camera, use stream_rgbd()")
+
+    if is_sensor_server_running():
+        camera_types = [RGBCameras.left(), RGBCameras.right()]
+        if camera_type.base == RGBCameras.synced_left_right_center():
+            camera_types.append(RGBCameras.center())
+        for frames in _stream_rgbd_from_sensor_client(camera_types, use_left_lidar, use_right_lidar, is_rotate):
+            yield SyncedRGBDFrame(frames[0].timestamp, *frames)
+        return
     
     def _lidar_camera_stream():
-        lidar_stream = get_lidar_stream(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar, use_ros_for_lidars=use_ros_for_lidars)
-
-        # Over ROS 2 the camera node publishes MJPEG, so ask for the compressed variant instead of
-        # making the node decode frames back to raw just to serve this subscriber.
-        stream_camera_type = camera_type.compressed if use_ros_for_cameras else camera_type
-        camera_stream = stream_camera_type.start_camera_stream(use_ros_for_cameras=use_ros_for_cameras, is_rotate=is_rotate)
+        lidar_stream = get_lidar_stream(use_left_lidar=use_left_lidar, use_right_lidar=use_right_lidar)
+        camera_stream = camera_type.start_camera_stream(is_rotate=is_rotate)
 
         yield from zip(lidar_stream, camera_stream)
 
@@ -340,52 +370,42 @@ def stream_rgbd_synced(camera_type: RGBCameras, use_left_lidar:bool=True, use_ri
 
 
 
-def stream_left_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False) -> Generator[RGBDFrame, None, None]:
+def stream_left_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True) -> Generator[RGBDFrame, None, None]:
     yield from stream_rgbd(RGBCameras.left(), 
         use_left_lidar=use_left_lidar,
         use_right_lidar=use_right_lidar,
-        use_ros_for_lidars=use_ros_for_lidars,
-        use_ros_for_cameras=use_ros_for_cameras,
         is_rotate=is_rotate,)
 
 
-def stream_right_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False) -> Generator[RGBDFrame, None, None]:
+def stream_right_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True) -> Generator[RGBDFrame, None, None]:
     yield from stream_rgbd(RGBCameras.right(),
     use_left_lidar=use_left_lidar,
     use_right_lidar=use_right_lidar,
-    use_ros_for_lidars=use_ros_for_lidars,
-    use_ros_for_cameras=use_ros_for_cameras,
     is_rotate=is_rotate,)
 
 
-def stream_center_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False) -> Generator[RGBDFrame, None, None]:
+def stream_center_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True) -> Generator[RGBDFrame, None, None]:
     yield from stream_rgbd(RGBCameras.center(),
     use_left_lidar=use_left_lidar,
     use_right_lidar=use_right_lidar,
-    use_ros_for_lidars=use_ros_for_lidars,
-    use_ros_for_cameras=use_ros_for_cameras,
     is_rotate=is_rotate,)
 
 
-def stream_left_right_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False) -> Generator[SyncedRGBDFrame, None, None]:
+def stream_left_right_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True) -> Generator[SyncedRGBDFrame, None, None]:
     yield from stream_rgbd_synced(RGBCameras.synced_left_right(),
     use_left_lidar=use_left_lidar,
     use_right_lidar=use_right_lidar,
-    use_ros_for_lidars=use_ros_for_lidars,
-    use_ros_for_cameras=use_ros_for_cameras,
     is_rotate=is_rotate,)
 
 
-def stream_left_right_center_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True, use_ros_for_lidars:bool=False, use_ros_for_cameras:bool=False) -> Generator[SyncedRGBDFrame, None, None]:
+def stream_left_right_center_rgbd(*, is_rotate=True, use_left_lidar=True, use_right_lidar=True) -> Generator[SyncedRGBDFrame, None, None]:
     yield from stream_rgbd_synced(RGBCameras.synced_left_right_center(),
     use_left_lidar=use_left_lidar,
     use_right_lidar=use_right_lidar,
-    use_ros_for_lidars=use_ros_for_lidars,
-    use_ros_for_cameras=use_ros_for_cameras,
     is_rotate=is_rotate,)
 
 
-def stream_gripper_rgbd(*, is_rotate=True, use_ros_for_cameras:bool=False) -> Generator[RGBDFrame, None, None]:
+def stream_gripper_rgbd(*, is_rotate=True) -> Generator[RGBDFrame, None, None]:
     try:
         calib = RGBCameraCalibration.load_calibration_from_fleet_path(
             RGBCameras.gripper_right, is_flip_width_and_height=False
@@ -394,10 +414,7 @@ def stream_gripper_rgbd(*, is_rotate=True, use_ros_for_cameras:bool=False) -> Ge
     except Exception as e:
         raise RuntimeError(f"Could not load calibration for gripper_right: {e}. Please run `REx_camera_calibrate --gripper` first.")
 
-    # Over ROS 2 the camera node publishes MJPEG color and PNG-compressed depth, so ask for the
-    # compressed variant instead of subscribing to raw topics the node never publishes.
-    stream_gripper = stream_gripper_camera_compressed if use_ros_for_cameras else stream_gripper_camera
-    for synced_frame in stream_gripper(is_rotate=is_rotate, use_ros_for_cameras=use_ros_for_cameras, enable_pointcloud=False):
+    for synced_frame in stream_gripper_camera(is_rotate=is_rotate, enable_pointcloud=False):
         if synced_frame is None:
             continue
         image_frame = synced_frame.right

@@ -207,14 +207,20 @@ class LuxonisCameraAdapter(CameraAdapter):
         with luxonis_device_lock():
             device_port = get_device_port_by_product_name(luxonis_device_product_name)
             device = dai.Device(maxUsbSpeed=dai.UsbSpeed.SUPER_PLUS, nameOrDeviceId=device_port)
-        pipeline = dai.Pipeline(defaultDevice=device)
+        try:
+            pipeline = dai.Pipeline(defaultDevice=device)
 
-        logger.info(f"DeviceID: {device.getDeviceInfo().getDeviceId()}")
-        logger.info(f"USB Port: {device_port}")
-        logger.info(f"USB speed: {device.getUsbSpeed()}")
-        logger.info(f"Connected cameras: {device.getConnectedCameras()}")
+            logger.info(f"DeviceID: {device.getDeviceInfo().getDeviceId()}")
+            logger.info(f"USB Port: {device_port}")
+            logger.info(f"USB speed: {device.getUsbSpeed()}")
+            logger.info(f"Connected cameras: {device.getConnectedCameras()}")
 
-        pipeline.setXLinkChunkSize(0)
+            pipeline.setXLinkChunkSize(0)
+        except Exception:
+            # Otherwise the booted device stays claimed by this process, and unavailable, until it exits.
+            with contextlib.suppress(Exception):
+                device.close()
+            raise
 
         return pipeline, device
 
